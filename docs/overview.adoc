@@ -56,8 +56,8 @@ an exact per-example allocation baseline
 findings over a large world
 
 |Does this arithmetic hold for every value?
-|A xref:solve.adoc#state-unknowns-and-a-claim[`Solve`] claim
-|Unknown fixed-width integers and a claim about them
+|A xref:solve.adoc#declare-free-variables-and-a-claim[`Solve`] claim
+|Fixed-width integers as free variables, and a claim about them
 |`Proved`, or values that refute the claim or make it crash
 
 |Does it keep holding as the code changes?
@@ -76,7 +76,7 @@ Each technique stops somewhere, and the chapters state where:
   declared goal unreached is reported as `inconclusive`, not passed.
 * A model search covers only the small world you list. A fuzz target over the
   same machine reaches further, with no guarantee of completeness.
-* `Solve` works on integers of 1 to 64 bits. A claim that multiplies unknowns
+* `Solve` works on integers of 1 to 64 bits. A claim that multiplies free variables
   gets several times harder with each bit, a `Proved` answer rests on the
   solver, and as an input generator it is orders of magnitude slower than a
   hand-written one.

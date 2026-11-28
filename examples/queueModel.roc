@@ -25,22 +25,22 @@ turned = |items| items.fold([], |out, item| [item].concat(out))
 
 ## The model: the real queue beside a list of what it should hold, and at
 ## most three items of two kinds, so that a search sees every case.
-World : { queue : Queue, items : List(U8) }
+State : { queue : Queue, items : List(U8) }
 
-machine : Model.Machine(World, [Push(U8), Pop])
+machine : Model.Machine(State, [Push(U8), Pop])
 machine = {
 	init: { queue: { front: [], back: [] }, items: [] },
-	actions: |world| if (world.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
-	step: |world, action| match action {
-		Push(item) => { queue: push(world.queue, item), items: world.items.append(item) }
-		Pop => { queue: pop(world.queue).1, items: world.items.drop_first(1) }
+	enabled: |state| if (state.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
+	step: |state, event| match event {
+		Push(item) => { queue: push(state.queue, item), items: state.items.append(item) }
+		Pop => { queue: pop(state.queue).1, items: state.items.drop_first(1) }
 	},
 	rules: [
-		Model.always_step("a pop returns the oldest item", |{ before, action, after: _ }| action != Pop or pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
-		Model.always("the queue holds its items in order", |world| world.queue.front.concat(turned(world.queue.back)) == world.items),
-		Model.sometimes("the queue holds three items", |world| world.items.len() == 3),
-		Model.sometimes_step("a pop turns the back list round", |{ before, action, after: _ }| action == Pop and before.queue.front.is_empty() and !before.queue.back.is_empty()),
-		Model.sometimes_step("a pop finds the queue empty", |{ before, action, after: _ }| action == Pop and before.items.is_empty()),
+		Model.step_always("a pop returns the oldest item", |{ before, event, after: _ }| event != Pop or pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
+		Model.always("the queue holds its items in order", |state| state.queue.front.concat(turned(state.queue.back)) == state.items),
+		Model.sometimes("the queue holds three items", |state| state.items.len() == 3),
+		Model.step_sometimes("a pop turns the back list round", |{ before, event, after: _ }| event == Pop and before.queue.front.is_empty() and !before.queue.back.is_empty()),
+		Model.step_sometimes("a pop finds the queue empty", |{ before, event, after: _ }| event == Pop and before.items.is_empty()),
 	],
 }
 

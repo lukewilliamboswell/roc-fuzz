@@ -7,15 +7,15 @@ import fuzz.Model
 counter : Model.Machine(U64, [Up, Down])
 counter = {
 	init: 0,
-	actions: |n| if (n == 0) [Up] else if (n == 3) [Down] else [Up, Down],
-	step: |n, action| match action {
+	enabled: |n| if (n == 0) [Up] else if (n == 3) [Down] else [Up, Down],
+	step: |n, event| match event {
 		Up => n + 1
 		Down => n - 1
 	},
 	rules: [
 		Model.always("never above three", |n| n <= 3),
 		Model.sometimes("reaches three", |n| n == 3),
-		Model.sometimes_step("comes down from three", |{ before, action, after: _ }| action == Down and before == 3),
+		Model.step_sometimes("comes down from three", |{ before, event, after: _ }| event == Down and before == 3),
 	],
 }
 

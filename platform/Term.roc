@@ -21,10 +21,10 @@ Term := [
 	## A number of a known width: value, then width in bits.
 	Const(U64, U8),
 
-	## An unknown number: its position among the declared unknowns, then width.
+	## A free variable that is a number: its position among the declared free variables, then width.
 	Var(U64, U8),
 
-	## An unknown truth value: its position among the declared unknowns.
+	## A free variable that is a truth value: its position among the declared free variables.
 	Flag(U64),
 	Truth(Bool),
 	Arith([Plus, Minus, Times, Div, Rem, PlusWrap, MinusWrap, TimesWrap, BitAnd, BitOr, BitXor], Term, Term),
@@ -79,9 +79,9 @@ Term := [
 	is_eq : _
 
 	## Everything that can go wrong. `Overflow` and `DivByZero` are what the
-	## term does on particular values (Roc would crash). `GaveUp` means a
-	## search spent its whole budget without an answer, and carries what it
-	## spent: the question is still open. `NoSuchExtra` means a query assumed
+	## term does on particular values (Roc would crash). `GaveUp` means the
+	## solver spent its whole budget without an answer, and carries what it
+	## spent: the question is still open. `NoSuchExtra` means a question assumed
 	## an extra claim at a position the prepared claim has none at. `Solver`
 	## is an error from the SAT
 	## package and `Disagreement` means the solver returned values the
@@ -735,7 +735,7 @@ Term := [
 	# -- Evaluation ----------------------------------------------------------
 
 	## Run an elaborated term on ordinary values: `env` holds one value per
-	## declared unknown, in declaration order (0 or 1 for a truth value).
+	## declared free variable, in declaration order (0 or 1 for a truth value).
 	eval : Term, List(U64) -> Try(Value, Fault)
 	eval = |term, env| run(term, env, [])
 
