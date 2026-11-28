@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Solve
+import star.Fuzz
+import star.Solve
 
 ## The midpoint of a binary search, two ways. Neither has a type annotation:
 ## `+`, `-` and `//` are method calls, so the same definition runs on `U32`s

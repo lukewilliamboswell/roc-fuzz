@@ -1,7 +1,7 @@
 import Scan
 import Profile
 
-## The bench report model (`roc-fuzz-bench/0`) as the report holds it, and
+## The bench report model (`roc-star-bench/0`) as the report holds it, and
 ## its decoder. Every key may be absent: a missing number reads as 0, a
 ## missing list as empty, and `size: null` (a scenario's case) as unsized.
 ## Unknown keys are skipped, so a later schema adds fields without breaking
@@ -337,7 +337,7 @@ Bench := [].{
 
 sample : Str
 sample =
-	\\{"schema":"roc-fuzz-bench/0","target":"t","executable":"/x",
+	\\{"schema":"roc-star-bench/0","target":"t","executable":"/x",
 	\\ "frames":[{"name":"main","module":"main","line":3,"kind":"platform"},{"name":"scan","module":"app","line":12,"kind":"roc"}],
 	\\ "stacks":[[0],[0,1],[0,7]],
 	\\ "sources":{"app":"line one\nline two","gone":null},
@@ -359,7 +359,7 @@ expect {
 	c = w.cases.first() ?? Bench.empty_case
 	ns = Bench.stat(c, "ns") ?? Bench.empty_stat
 	cpu = c.profiles.first() ?? { key: "", unit: "", total: 0, interval_ns: 0, weights: [] }
-	m.schema == "roc-fuzz-bench/0"
+	m.schema == "roc-star-bench/0"
 	and m.stacks == [[0], [0, 1], [0]]
 	and m.sources.len() == 1
 	and w.cases.len() == 2
@@ -378,6 +378,6 @@ expect {
 	and !Bench.is_sized(s)
 }
 
-expect Bench.decode("{\"schema\":\"roc-fuzz-bench/0\"}".to_utf8()).map_ok(|m| m.workloads.len()) == Ok(0)
+expect Bench.decode("{\"schema\":\"roc-star-bench/0\"}".to_utf8()).map_ok(|m| m.workloads.len()) == Ok(0)
 
 expect Bench.decode("{\"schema\":".to_utf8()).is_err()

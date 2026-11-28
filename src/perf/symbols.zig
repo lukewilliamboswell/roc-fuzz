@@ -1,4 +1,4 @@
-//! Self-symbolizer for roc-fuzz profiles.
+//! Self-symbolizer for roc-star profiles.
 //!
 //! Maps code addresses to Roc source frames using the DWARF that
 //! `roc build --debug` embeds in the executable, including the full chain of
@@ -42,7 +42,7 @@ pub const max_frames_per_pc = 64;
 pub const Function = struct { name: []const u8, module: []const u8, decl_line: u32, low_pc: usize, high_pc: usize };
 pub const LineRow = struct { pc: usize, module: []const u8, line: u32 };
 
-/// Modules that belong to the roc-fuzz platform rather than the user's app.
+/// Modules that belong to the roc-star platform rather than the user's app.
 pub const platform_modules = [_][]const u8{
     "Fuzz",   "Star",  "Target", "Arbitrary", "Binary", "Blast",  "Circuit",
     "Engine", "Bench", "Model",  "Solve",     "Term",   "solver", "main",
@@ -862,7 +862,7 @@ fn appendComponent(a: Allocator, out: *std.ArrayList(u8), comp: []const u8) !voi
 pub fn classifySymbol(name: []const u8) Kind {
     const host_prefixes = [_][]const u8{
         "roc_alloc", "roc_realloc",    "roc_dealloc",     "roc_dbg",               "roc_expect_failed", "roc_crashed",
-        "roc_fuzz_", "LLVMFuzzer",     "fuzzer::",        "std::",                 "__sanitizer",       "__libfuzzer",
+        "roc_star_", "LLVMFuzzer",     "fuzzer::",        "std::",                 "__sanitizer",       "__libfuzzer",
         "sancov.",   "__cxa",          "__cxx",           "__gxx",                 "__clang",           "_GLOBAL__",
         "operator",  "__dynamic_cast", "__abort_message", "(anonymous namespace)",
     };

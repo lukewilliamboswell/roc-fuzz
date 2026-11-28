@@ -81,7 +81,7 @@
 ## of the caller and of `inspect_frame` each take from over a minute to
 ## several minutes there, so they are not asked. Their functions stay, to be
 ## asked under `--opt=speed`.
-import fuzz.Solve
+import star.Solve
 
 ExifWalker := [].{
 	# -- The real code, copied ------------------------------------------------

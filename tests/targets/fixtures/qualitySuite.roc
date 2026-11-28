@@ -1,6 +1,6 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
-import fuzz.Fuzz
-import fuzz.Star
+app [target] { star: platform "../../../platform/main.roc" }
+import star.Fuzz
+import star.Star
 
 numbers = Fuzz.target_with({ name: "numbers", generator: Fuzz.u8, test: |_value| Fuzz.keep, show: Str.inspect, examples: [Fuzz.example({ name: "number-example", revision: "1", make: || 7.U8 })] })
 

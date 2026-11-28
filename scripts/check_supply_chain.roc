@@ -199,7 +199,7 @@ pins_compiler = |source|
 	}
 
 expect pins_compiler("app [main!] {\n\tpf: platform \"../platform/main.roc\",\n\troc: \"nightly-2026-09-29-7f11a82\",\n}\n")
-expect !pins_compiler("app [target] { fuzz: platform \"../platform/main.roc\" }\nvalue = { roc: \"body\" }\n")
+expect !pins_compiler("app [target] { star: platform \"../platform/main.roc\" }\nvalue = { roc: \"body\" }\n")
 
 is_full_sha = |value| value.to_utf8().len() == 40 and value.to_utf8().all(|byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))
 

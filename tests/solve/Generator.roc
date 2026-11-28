@@ -1,6 +1,6 @@
 ## A generator that asks one claim again and again: the claim is built and
 ## loaded once, and each call only steers and solves.
-import fuzz.Solve
+import star.Solve
 
 Generator := [].{
 	Progress(n) : { acked : n, got : n, sent : n }

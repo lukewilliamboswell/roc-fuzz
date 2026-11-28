@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 ## Allocation invariant: encoding a `U64` to JSON and parsing it back
 ## performs exactly one allocation (the encoded `Str`'s backing buffer, since

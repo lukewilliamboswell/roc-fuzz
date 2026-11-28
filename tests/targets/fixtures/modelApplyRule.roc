@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Model
+import star.Fuzz
+import star.Model
 
 # An apply target on a counter that goes past its limit when it is told to.
 # The declared example breaks no rule and reaches every goal, so `check`

@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 ## Scalar decoding owns no allocation. Large source fixtures, maker closures,
 ## the target config and raw entropy must all be dropped before the callback.

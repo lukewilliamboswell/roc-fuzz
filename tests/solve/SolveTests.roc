@@ -1,7 +1,7 @@
 ## Tests of `Solve` that use only what the platform exposes: the promises of
 ## each function, in small examples. They live outside the platform, where no
 ## application's `roc test` runs them. `roc test tests/solve/main.roc` does.
-import fuzz.Solve
+import star.Solve
 
 SolveTests := [].{}
 

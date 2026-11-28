@@ -121,7 +121,7 @@ cli_parser = Cli.assert_valid(
 			name: "build-bundle",
 			version: "development",
 			authors: [],
-			description: "Create a validated roc-fuzz platform bundle.",
+			description: "Create a validated roc-star platform bundle.",
 			text_style: Plain,
 		},
 	),

@@ -45,9 +45,9 @@ import Target
 ## saves, replays and minimises it like any other finding.
 ##
 ## ```roc
-## app [target] { fuzz: platform "PLATFORM_URL" }
+## app [target] { star: platform "PLATFORM_URL" }
 ##
-## import fuzz.Model
+## import star.Model
 ## import Index
 ##
 ## target = Model.apply_target({ name: "index", machine: Index.machine, decode: Index.path, examples: [] })

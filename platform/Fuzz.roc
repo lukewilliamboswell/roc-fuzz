@@ -18,7 +18,7 @@ prepare_input! : Fuzz.Generator(a), List(U8) => Try(a, [InvalidInput])
 	where [a.Fuzz.Parseable(errs)]
 prepare_input! = |generator, input| decode_input(generator, input)
 
-## Define typed, deterministic inputs and the pure property that roc-fuzz tests.
+## Define typed, deterministic inputs and the pure property that roc-star tests.
 ##
 ## Most targets use [`target`](#Fuzz.target), return [`keep`](#Fuzz.keep) for useful
 ## inputs, and build their input generator from `u8`, `u64`, `str`, `bytes`,

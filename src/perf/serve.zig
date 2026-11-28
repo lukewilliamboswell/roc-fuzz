@@ -16,7 +16,7 @@
 //!
 //! API (JSON unless noted; every API answer has `Cache-Control: no-store`):
 //!   GET  /api/info                    {live, target, instrumented, search_metrics, ...}
-//!   GET  /api/profile                 the full profile (roc-fuzz-profile/0)
+//!   GET  /api/profile                 the full profile (roc-star-profile/0)
 //!   GET  /api/input?name=N            {name, size, accepted, show, hex, metrics, note}
 //!   GET  /api/input/raw?name=N        the input's bytes (application/octet-stream)
 //!   POST /api/profile {inputs?, all?, passes?, seconds?, interval_us?}

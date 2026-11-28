@@ -263,7 +263,7 @@ Flame := [].{
 fixture : Profile.Model
 fixture = {
 	..Profile.empty,
-	schema: "roc-fuzz-profile/0",
+	schema: "roc-star-profile/0",
 	frames: [
 		{ name: "main", mod_name: "main", line: 1, kind: Platform, inlined: False },
 		{ name: "test!", mod_name: "app", line: 2, kind: Roc, inlined: False },

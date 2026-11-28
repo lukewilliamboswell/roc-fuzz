@@ -20,7 +20,7 @@ const capture = @import("capture.zig");
 
 const native_arch = builtin.cpu.arch;
 
-/// Set while the boundary function is inside `roc_fuzz_run`.
+/// Set while the boundary function is inside `roc_star_run`.
 pub var in_roc: bool = false;
 
 pub inline fn enter() void {

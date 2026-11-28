@@ -1,6 +1,6 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
-import fuzz.Fuzz
-import fuzz.Star
+app [target] { star: platform "../../platform/main.roc" }
+import star.Fuzz
+import star.Star
 import Collections
 import Text
 

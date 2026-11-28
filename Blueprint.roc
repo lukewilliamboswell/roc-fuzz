@@ -1,4 +1,4 @@
-# Development environment and tasks for roc-fuzz, realised by roc-blueprint with Nix.
+# Development environment and tasks for roc-star, realised by roc-blueprint with Nix.
 #
 #     blueprint run check    # everything a pull request must pass
 #     blueprint shell        # the environment, to run scripts/*.roc directly
@@ -16,7 +16,7 @@ import pf.Recipes
 import pf.System
 
 config = [
-	Name("roc-fuzz"),
+	Name("roc-star"),
 	Systems(["x86_64-linux", "aarch64-linux", "aarch64-darwin"]),
 	Packages("nix", From(NixPackages("github:NixOS/nixpkgs/nixos-unstable"))),
 	Environment(

@@ -1,10 +1,10 @@
-# roc-fuzz
+# roc-star
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lukewilliamboswell/roc-fuzz/badge)](https://scorecard.dev/viewer/?uri=github.com/lukewilliamboswell/roc-fuzz)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14753/badge)](https://www.bestpractices.dev/projects/14753)
 
-`roc-fuzz` is a Roc platform for testing pure Roc code past the examples you
-write:
+`roc-star` (informally `roc-*`) is a toolbox for the correctness and
+performance of pure Roc code, past the examples you write. It is a Roc platform:
 
 - **Fuzz targets** check a property over typed, generated inputs with
   coverage-guided search, and save any failure so it can be shown, replayed,
@@ -18,6 +18,7 @@ write:
   one.
 - **`Solve`** proves a claim about fixed-width integer arithmetic for every
   value, or returns the values that break it.
+- **`Bench`** describes performance workloads that `TARGET bench` measures.
 
 The platform supports Linux x86-64 with musl and Apple Silicon macOS 11 or newer.
 
@@ -27,7 +28,7 @@ A target builds directly into a self-contained executable:
 roc build --fuzz my_target_app.roc
 ./my_target_app check
 ./my_target_app accept   # explicitly review and accept allocation observations
-./my_target_app run --report-dir=.roc-fuzz/evidence
+./my_target_app run --report-dir=.roc-star/evidence
 ```
 
 For example, the core of this target generates `U64` values and checks that JSON
@@ -38,7 +39,7 @@ application of this kind, and the
 file:
 
 ```roc
-import fuzz.Fuzz
+import star.Fuzz
 
 test : U64 -> Fuzz.Outcome
 test = |value| {
@@ -62,7 +63,7 @@ target = Fuzz.target_with({
 })
 ```
 
-The [roc-fuzz manual](https://lukewilliamboswell.github.io/roc-fuzz/) starts by
+The [roc-star manual](https://lukewilliamboswell.github.io/roc-fuzz/) starts by
 [choosing a technique](docs/overview.adoc) and covers target design, models,
 proofs, campaigns, CI evidence, release verification, and platform development.
 The site also provides the

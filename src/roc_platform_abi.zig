@@ -1331,7 +1331,7 @@ pub extern fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void;
 
 /// Hosted symbol for Star.alloc_count!
 /// Roc signature: {} => U64
-pub extern fn roc_fuzz_alloc_count() callconv(.c) u64;
+pub extern fn roc_star_alloc_count() callconv(.c) u64;
 
 /// Hosted symbol for Star.before!
 /// Roc signature: Str, Str => {}
@@ -1339,52 +1339,52 @@ pub extern fn roc_fuzz_alloc_count() callconv(.c) u64;
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
 ///     arg1.decref(roc_host);
-pub extern fn roc_fuzz_before(arg0: RocStr, arg1: RocStr) callconv(.c) void;
+pub extern fn roc_star_before(arg0: RocStr, arg1: RocStr) callconv(.c) void;
 
 /// Hosted symbol for Star.count!
 /// Roc signature: Str, U64 => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
-pub extern fn roc_fuzz_count(arg0: RocStr, arg1: u64) callconv(.c) void;
+pub extern fn roc_star_count(arg0: RocStr, arg1: u64) callconv(.c) void;
 
 /// Hosted symbol for Star.dealloc_count!
 /// Roc signature: {} => U64
-pub extern fn roc_fuzz_dealloc_count() callconv(.c) u64;
+pub extern fn roc_star_dealloc_count() callconv(.c) u64;
 
 /// Hosted symbol for Star.forbidden!
 /// Roc signature: Str => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
-pub extern fn roc_fuzz_forbidden(arg0: RocStr) callconv(.c) void;
+pub extern fn roc_star_forbidden(arg0: RocStr) callconv(.c) void;
 
 /// Hosted symbol for Star.live_alloc_count!
 /// Roc signature: {} => U64
-pub extern fn roc_fuzz_live_alloc_count() callconv(.c) u64;
+pub extern fn roc_star_live_alloc_count() callconv(.c) u64;
 
 /// Hosted symbol for Star.mark!
 /// Roc signature: Str => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
-pub extern fn roc_fuzz_mark(arg0: RocStr) callconv(.c) void;
+pub extern fn roc_star_mark(arg0: RocStr) callconv(.c) void;
 
 /// Hosted symbol for Star.prepare_return_box!
 /// Roc signature: {} => {}
-pub extern fn roc_fuzz_prepare_return_box() callconv(.c) void;
+pub extern fn roc_star_prepare_return_box() callconv(.c) void;
 
 /// Hosted symbol for Star.realloc_count!
 /// Roc signature: {} => U64
-pub extern fn roc_fuzz_realloc_count() callconv(.c) u64;
+pub extern fn roc_star_realloc_count() callconv(.c) u64;
 
 /// Hosted symbol for Star.requested_bytes!
 /// Roc signature: {} => U64
-pub extern fn roc_fuzz_requested_bytes() callconv(.c) u64;
+pub extern fn roc_star_requested_bytes() callconv(.c) u64;
 
 /// Hosted symbol for Star.scope_finish!
 /// Roc signature: U64 => { allocs : U64, deallocs : U64, entry_live_allocs : U64, entry_live_bytes : U64, exit_live_allocs : U64, exit_live_bytes : U64, peak_live_bytes : U64, reallocs : U64, requested_bytes : U64 }
-pub extern fn roc_fuzz_scope_finish(arg0: u64) callconv(.c) __AnonStruct_2466dab754f47a46;
+pub extern fn roc_star_scope_finish(arg0: u64) callconv(.c) __AnonStruct_2466dab754f47a46;
 
 /// Hosted symbol for Star.scope_finish_return!
 /// Roc signature: U64, Box(rigid) => { stats : { allocs : U64, deallocs : U64, entry_live_allocs : U64, entry_live_bytes : U64, exit_live_allocs : U64, exit_live_bytes : U64, peak_live_bytes : U64, reallocs : U64, requested_bytes : U64 }, value : Box(rigid) }
@@ -1392,14 +1392,14 @@ pub extern fn roc_fuzz_scope_finish(arg0: u64) callconv(.c) __AnonStruct_2466dab
 /// moved into storage or into the result:
 ///     arg1 holds an opaque Roc value, which only Roc can release: pass it back to Roc.
 /// The result is owned by Roc: return exactly one owned reference.
-pub extern fn roc_fuzz_scope_finish_return(arg0: u64, arg1: RocBox) callconv(.c) __AnonStruct_b94d4088b4417d03;
+pub extern fn roc_star_scope_finish_return(arg0: u64, arg1: RocBox) callconv(.c) __AnonStruct_b94d4088b4417d03;
 
 /// Hosted symbol for Star.scope_start!
 /// Roc signature: Str => U64
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
-pub extern fn roc_fuzz_scope_start(arg0: RocStr) callconv(.c) u64;
+pub extern fn roc_star_scope_start(arg0: RocStr) callconv(.c) u64;
 
 /// Default memory management functions for Roc platforms.
 ///
@@ -1541,25 +1541,25 @@ pub fn makeRocHost(env: *RocEnv) RocHost {
 // Roc exports these symbols from the app with their natural C ABI signatures.
 
 /// Entrypoint: build_for_host
-pub extern fn roc_fuzz_build() callconv(.c) *Target;
+pub extern fn roc_star_build() callconv(.c) *Target;
 
 /// Entrypoint: example_for_host
-pub extern fn roc_fuzz_example(arg0: *Target, arg1: u64, arg2: u64) callconv(.c) __AnonStruct_fa4a9e94a9b0c16f;
+pub extern fn roc_star_example(arg0: *Target, arg1: u64, arg2: u64) callconv(.c) __AnonStruct_fa4a9e94a9b0c16f;
 
 /// Entrypoint: example_count_for_host
-pub extern fn roc_fuzz_example_count(arg0: *Target, arg1: u64) callconv(.c) u64;
+pub extern fn roc_star_example_count(arg0: *Target, arg1: u64) callconv(.c) u64;
 
 /// Entrypoint: goals_for_host
-pub extern fn roc_fuzz_goals(arg0: *Target, arg1: u64) callconv(.c) RocList(RocStr);
+pub extern fn roc_star_goals(arg0: *Target, arg1: u64) callconv(.c) RocList(RocStr);
 
 /// Entrypoint: name_for_host
-pub extern fn roc_fuzz_name(arg0: *Target, arg1: u64) callconv(.c) RocStr;
+pub extern fn roc_star_name(arg0: *Target, arg1: u64) callconv(.c) RocStr;
 
 /// Entrypoint: run_for_host!
-pub extern fn roc_fuzz_run(arg0: *Target, arg1: u64, arg2: RocListWith(u8, false)) callconv(.c) u8;
+pub extern fn roc_star_run(arg0: *Target, arg1: u64, arg2: RocListWith(u8, false)) callconv(.c) u8;
 
 /// Entrypoint: show_for_host
-pub extern fn roc_fuzz_show(arg0: *Target, arg1: u64, arg2: RocListWith(u8, false)) callconv(.c) RocStr;
+pub extern fn roc_star_show(arg0: *Target, arg1: u64, arg2: RocListWith(u8, false)) callconv(.c) RocStr;
 
 /// Entrypoint: target_count_for_host
-pub extern fn roc_fuzz_target_count(arg0: *Target) callconv(.c) u64;
+pub extern fn roc_star_target_count(arg0: *Target) callconv(.c) u64;

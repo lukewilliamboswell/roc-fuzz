@@ -1,7 +1,7 @@
-# Contributing to roc-fuzz
+# Contributing to roc-star
 
 The complete contributor guide is maintained as the
-[development chapter](docs/development.adoc) of the roc-fuzz manual. It covers
+[development chapter](docs/development.adoc) of the roc-star manual. It covers
 the toolchain, native inputs, ABI glue, validation, documentation, packaging,
 release candidates, stable releases, and design constraints.
 

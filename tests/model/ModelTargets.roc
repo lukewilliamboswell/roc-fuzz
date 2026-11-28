@@ -1,6 +1,6 @@
-import fuzz.Fuzz
-import fuzz.Model
-import fuzz.Target
+import star.Fuzz
+import star.Model
+import star.Target
 
 ## Tests of the fuzz targets `Model` makes, through the parts of a target that
 ## need no host: its name, its goals, its examples and its `show`. Running an

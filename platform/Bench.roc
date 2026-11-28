@@ -98,13 +98,13 @@ Bench := [].{
 # runner measures only between its start and the moment the result is handed
 # over. Both are stand-ins for real fields of the platform interface.
 workload_kind : Str
-workload_kind = "roc-fuzz-bench:workload"
+workload_kind = "roc-star-bench:workload"
 
 scenario_kind : Str
-scenario_kind = "roc-fuzz-bench:scenario"
+scenario_kind = "roc-star-bench:scenario"
 
 measured! : (() => b) => U8
 measured! = |body!| {
-	_ = Star.measure!("roc-fuzz-bench:run", body!)
+	_ = Star.measure!("roc-star-bench:run", body!)
 	0
 }

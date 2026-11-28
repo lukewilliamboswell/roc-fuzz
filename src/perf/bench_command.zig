@@ -2,12 +2,12 @@
 //!
 //! Runs the executable's `Bench` workloads in this process, without
 //! libFuzzer or the quality supervisor. A workload is a target whose goal
-//! inventory carries the reserved kind `roc-fuzz-bench:workload` (sized) or
-//! `roc-fuzz-bench:scenario` (one fixed case); its examples are its cases,
+//! inventory carries the reserved kind `roc-star-bench:workload` (sized) or
+//! `roc-star-bench:scenario` (one fixed case); its examples are its cases,
 //! and an example's bytes are the case's size in decimal (see
 //! platform/Bench.roc). Each run of a case calls the target once: Roc builds
 //! the input (`setup`, not measured), then runs the body inside a
-//! `Star.measure!` region labelled `roc-fuzz-bench:run`. The host's scope
+//! `Star.measure!` region labelled `roc-star-bench:run`. The host's scope
 //! hooks call `regionStart` / `regionStop` here, so only that region is
 //! timed, counted, sampled and allocation-profiled.
 //!
@@ -25,7 +25,7 @@
 //! Then, per sized workload, a log-log growth fit of each metric's median
 //! against size, and of each Roc function's inclusive cost (sample share x
 //! median instructions). Terminal summary first, then `bench.json`
-//! ("roc-fuzz-bench/0"), folded stacks per case, and `bench.app.html`.
+//! ("roc-star-bench/0"), folded stacks per case, and `bench.app.html`.
 
 const std = @import("std");
 const abi = @import("../roc_platform_abi.zig");
@@ -43,11 +43,11 @@ const symbols = @import("symbols.zig");
 const nowNs = profile_command.nowNs;
 const io = profile_command.io;
 
-pub const schema = "roc-fuzz-bench/0";
-pub const region_label = "roc-fuzz-bench:run";
-pub const workload_goal = "roc-fuzz-bench:workload";
-pub const scenario_goal = "roc-fuzz-bench:scenario";
-pub const reserved_prefix = "roc-fuzz-bench:";
+pub const schema = "roc-star-bench/0";
+pub const region_label = "roc-star-bench:run";
+pub const workload_goal = "roc-star-bench:workload";
+pub const scenario_goal = "roc-star-bench:scenario";
+pub const reserved_prefix = "roc-star-bench:";
 
 pub const Kind = enum { workload, scenario };
 
@@ -174,7 +174,7 @@ pub const Options = struct {
     interval_us: u32 = 100,
     cpu: bool = true,
     allocs: bool = true,
-    output: []const u8 = ".roc-fuzz/bench",
+    output: []const u8 = ".roc-star/bench",
     serve: bool = false,
     open_browser: bool = true,
     unwind: profile_command.UnwindChoice = .auto,
@@ -184,7 +184,7 @@ pub const Options = struct {
 const fail = struct {
     fn f(comptime fmt: []const u8, args: anytype) noreturn {
         var buffer: [4096]u8 = undefined;
-        writeFd(2, "roc-fuzz bench: ");
+        writeFd(2, "roc-star bench: ");
         writeFd(2, std.fmt.bufPrint(&buffer, fmt, args) catch "error");
         writeFd(2, "\n");
         std.c._exit(2);
@@ -273,7 +273,7 @@ fn printHelp() void {
         \\  --cpu-samples=N       samples wanted per case (default 2000)
         \\  --interval-us=N       sampling interval (default 100)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
-        \\  --output=DIR          where bench.json, bench.app.html and folded/ go (default .roc-fuzz/bench)
+        \\  --output=DIR          where bench.json, bench.app.html and folded/ go (default .roc-star/bench)
         \\  --serve               open bench.app.html in a browser afterwards (--no-open: just say where it is)
         \\
     );

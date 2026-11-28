@@ -9,12 +9,12 @@
 //!   cost high-water mark is handed to libFuzzer as new coverage, so the
 //!   input that reached it is kept and mutated further (PerfFuzz / SlowFuzz
 //!   style), and the most expensive input per metric is saved under
-//!   `.roc-fuzz/worst/`;
+//!   `.roc-star/worst/`;
 //! * `TARGET cost PATH...`: measure saved inputs in-process.
 //!
 //! Options reach every process of a campaign (supervisor, exploration worker,
 //! single-input workers, libFuzzer's minimizer re-executions) through the
-//! `ROC_FUZZ_PERF` environment variable; see `configure`.
+//! `ROC_STAR_PERF` environment variable; see `configure`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -228,7 +228,7 @@ var specs: [max_specs]Spec = undefined;
 var spec_count: usize = 0;
 var per_byte_all = false;
 var feedback = true;
-var worst_dir: []const u8 = ".roc-fuzz/worst";
+var worst_dir: []const u8 = ".roc-star/worst";
 var keep_cost: ?struct { spec: Spec, percent: u64 } = null;
 /// `--max-growth=METRIC:EXPONENT`: a complexity claim, judged at the end of
 /// a worst-case search from the fit over the worst input of each size class.
@@ -241,11 +241,11 @@ const growth_min_r2 = 0.9;
 const growth_min_classes = 6;
 var progress_fd: c_int = 2;
 
-const env_name = "ROC_FUZZ_PERF";
+const env_name = "ROC_STAR_PERF";
 
 fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
     var buffer: [512]u8 = undefined;
-    writeFd(2, "roc-fuzz: ");
+    writeFd(2, "roc-star: ");
     writeFd(2, std.fmt.bufPrint(&buffer, fmt, args) catch "invalid performance option");
     writeFd(2, "\n");
     std.c._exit(2);
@@ -357,7 +357,7 @@ pub fn forwardedArguments() []const []const u8 {
 
 /// Remove performance options from argv and remember them for every child
 /// process. A process started without them inherits the parent's through
-/// `ROC_FUZZ_PERF`. Call before any other argument handling.
+/// `ROC_STAR_PERF`. Call before any other argument handling.
 pub fn configure(argc: *c_int, argv: *[*][*:0]u8) void {
     var output: usize = 1;
     var found = false;
@@ -480,7 +480,7 @@ pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
     const limit: u64 = @intFromFloat(@max(@ceil(keep) - 1, 0));
     var flag_buffer: [128]u8 = undefined;
     const flag = budget.flag(&flag_buffer, .{ .metric = kc.spec.metric, .per_byte = kc.spec.per_byte, .limit = limit, .source = .command_line });
-    progress("roc-fuzz minimize: {s} costs {d:.1} {s}{s} ({d} bytes); keeping inputs that cost at least {d:.1} ({d}%), as the budget {s}\n", .{ path, original, metricFlag(kc.spec.metric), if (kc.spec.per_byte) " per byte" else "", bytes.len, keep, kc.percent, flag });
+    progress("roc-star minimize: {s} costs {d:.1} {s}{s} ({d} bytes); keeping inputs that cost at least {d:.1} ({d}%), as the budget {s}\n", .{ path, original, metricFlag(kc.spec.metric), if (kc.spec.per_byte) " per byte" else "", bytes.len, keep, kc.percent, flag });
     // Replace the inherited options: the children see only the derived budget.
     const text = std.fmt.bufPrintSentinel(&env_buffer, "{s}\n", .{flag}, 0) catch fatal("option too long", .{});
     _ = setenv(env_name, text.ptr, 1);
@@ -634,9 +634,9 @@ pub fn startSearch(corpus: []const u8) void {
         const text = std.fmt.bufPrint(list_buffer[used..], "{s}{s}", .{ if (i == 0) "" else ", ", specName(&name_buffer, s) }) catch break;
         used += text.len;
     }
-    progress("[roc-fuzz worst] searching for the most expensive input: {s}; cost feedback {s}; witnesses in {s}/\n", .{ list_buffer[0..used], if (feedback) "on" else "off (observing only)", worst_dir });
+    progress("[roc-star worst] searching for the most expensive input: {s}; cost feedback {s}; witnesses in {s}/\n", .{ list_buffer[0..used], if (feedback) "on" else "off (observing only)", worst_dir });
     for (specs[0..spec_count]) |s| if (s.metric == .ns) {
-        progress("[roc-fuzz worst] warning: ns is wall time; it varies with machine load by far more than the search step, so its witnesses and growth estimates are indicative only. Prefer instructions.\n", .{});
+        progress("[roc-star worst] warning: ns is wall time; it varies with machine load by far more than the search step, so its witnesses and growth estimates are indicative only. Prefer instructions.\n", .{});
         break;
     };
     _ = atexit(&summaryAtExit);
@@ -717,7 +717,7 @@ fn printBest(i: usize, label: []const u8) void {
     const st = &states[i];
     var name_buffer: [64]u8 = undefined;
     const len = st.best_input.items.len;
-    progress("[roc-fuzz worst] {s} {s}: {d:.1} for a {d}-byte input ({d:.1} per byte) at {d:.1} s, input {d}\n", .{
+    progress("[roc-star worst] {s} {s}: {d:.1} for a {d}-byte input ({d:.1} per byte) at {d:.1} s, input {d}\n", .{
         specName(&name_buffer, s),                                                label,                                        st.best,      len,
         specValue(.{ .metric = s.metric, .per_byte = true }, st.best_costs, len), @as(f64, @floatFromInt(st.best_ms)) / 1000.0, st.best_exec,
     });
@@ -746,7 +746,7 @@ fn costsJson(c: Costs) CostsJson {
 }
 
 const WitnessJson = struct {
-    format: []const u8 = "roc-fuzz-worst/0",
+    format: []const u8 = "roc-star-worst/0",
     target: []const u8,
     metric: []const u8,
     per_byte: bool,
@@ -888,7 +888,7 @@ const SummaryEntry = struct {
 const SizePoint = struct { input_length: usize, cost: f64 };
 
 const SummaryJson = struct {
-    format: []const u8 = "roc-fuzz-worst-summary/0",
+    format: []const u8 = "roc-star-worst-summary/0",
     target: []const u8,
     inputs: u64,
     seconds: f64,
@@ -908,7 +908,7 @@ fn summaryAtExit() callconv(.c) void {
     var claim_failed = false;
     var claim_buffer: [512]u8 = undefined;
     var claim_message: []const u8 = "";
-    progress("[roc-fuzz worst] summary after {d} kept inputs in {d:.1} s (cost feedback {s}):\n", .{ execs, elapsed, if (feedback) "on" else "off" });
+    progress("[roc-star worst] summary after {d} kept inputs in {d:.1} s (cost feedback {s}):\n", .{ execs, elapsed, if (feedback) "on" else "off" });
     const values = gpa.alloc(f64, reservoir_len) catch return;
     const sizes = gpa.alloc(f64, reservoir_len) catch return;
     for (specs[0..spec_count], 0..) |s, i| {
@@ -944,7 +944,7 @@ fn summaryAtExit() callconv(.c) void {
                     holds = f.exponent <= c + growth_slack;
                     if (!holds.?) {
                         claim_failed = true;
-                        claim_message = std.fmt.bufPrint(&claim_buffer, "[roc-fuzz budget exceeded] growth of {s}: the worst input of each size grows as size^{d:.2} (r2 {d:.2}, {d} size classes), claimed at most size^{d:.2} (--max-growth={s}:{d}); witness {s} ({d} bytes), points in {s}/summary.json\n", .{ metricFlag(s.metric), f.exponent, f.r2, f.points, c, metricFlag(s.metric), c, path, len, worst_dir }) catch "[roc-fuzz budget exceeded] growth\n";
+                        claim_message = std.fmt.bufPrint(&claim_buffer, "[roc-star budget exceeded] growth of {s}: the worst input of each size grows as size^{d:.2} (r2 {d:.2}, {d} size classes), claimed at most size^{d:.2} (--max-growth={s}:{d}); witness {s} ({d} bytes), points in {s}/summary.json\n", .{ metricFlag(s.metric), f.exponent, f.r2, f.points, c, metricFlag(s.metric), c, path, len, worst_dir }) catch "[roc-star budget exceeded] growth\n";
                     }
                 }
             }
@@ -1012,7 +1012,7 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
             fatal("unknown cost option: {s}", .{arg});
         } else paths.append(gpa, arg) catch fatal("out of memory", .{});
     }
-    if (paths.items.len == 0) paths.append(gpa, ".roc-fuzz/worst") catch {};
+    if (paths.items.len == 0) paths.append(gpa, ".roc-star/worst") catch {};
     want_instructions = counters.available;
     calibrate();
     enabled = true;

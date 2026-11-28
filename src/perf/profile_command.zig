@@ -2,7 +2,7 @@
 //!
 //! Runs in-process, without libFuzzer or the quality supervisor, over the
 //! target's declared examples plus every file under the given corpus
-//! directories or input files (default `.roc-fuzz/corpus` when it exists).
+//! directories or input files (default `.roc-star/corpus` when it exists).
 //! Three separate passes keep measurements from perturbing each other:
 //!
 //! 1. metrics: each input once for counters, coverage and stack depth, plus
@@ -66,7 +66,7 @@ pub const Options = struct {
     paths: std.ArrayList([]const u8) = .empty,
     time_s: ?f64 = null,
     iterations: ?u64 = null,
-    output: []const u8 = ".roc-fuzz/profile",
+    output: []const u8 = ".roc-star/profile",
     interval_us: u32 = 250,
     timer: sampler.Mode = .ticker,
     unwind: UnwindChoice = .auto,
@@ -97,7 +97,7 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 
 pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     var buffer: [4096]u8 = undefined;
-    writeFd(2, "roc-fuzz profile: ");
+    writeFd(2, "roc-star profile: ");
     writeFd(2, std.fmt.bufPrint(&buffer, fmt, args) catch "error");
     writeFd(2, "\n");
     std.c._exit(2);
@@ -203,7 +203,7 @@ var host: Host = undefined;
 pub noinline fn invoke(target: *abi.Target, index: u64, list: abi.RocListWith(u8, false), region_only: bool) u8 {
     capture.boundary_fp = @frameAddress();
     if (!region_only) sampler.enter();
-    const status = abi.roc_fuzz_run(target, index, list);
+    const status = abi.roc_star_run(target, index, list);
     if (!region_only) sampler.leave();
     return status;
 }
@@ -364,9 +364,9 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
     s.instrumented = s.cov.counters.len > 0;
     // Stack capture: the frame-pointer chain when every function that saves
     // its return address builds a frame record (the walk is then exact at
-    // call sites), else the unwind tables. `roc_fuzz_run` is Roc-generated,
+    // call sites), else the unwind tables. `roc_star_run` is Roc-generated,
     // so its prologue tells whether Roc's code keeps a chain at all.
-    s.entry_start = functionStart(image, @intFromPtr(&abi.roc_fuzz_run));
+    s.entry_start = functionStart(image, @intFromPtr(&abi.roc_star_run));
     s.boundary_bounds = image.functionOf(@intFromPtr(&invoke)) orelse .{ 0, 0 };
     s.boundary_start = functionStart(image, @intFromPtr(&invoke));
     s.unwinder = unwind.Unwinder.init(gpa, image, s.boundary_bounds);
@@ -414,7 +414,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     @memset(inputs_hit, 0);
 
     // Pass 1: metrics.
-    const debug_repeats = std.c.getenv("ROC_FUZZ_PROFILE_DEBUG") != null;
+    const debug_repeats = std.c.getenv("ROC_STAR_PROFILE_DEBUG") != null;
     var rows = arena.alloc(model.InputRow, workload.len) catch fail("out of memory", .{});
     var hw_spread_max: u64 = 0;
     var hw_exact_inputs: usize = 0;
@@ -640,12 +640,12 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             }
         }.pct;
         if (use_tables) {
-            note(&notes, arena, "cpu: {d:.1}% of stacks rooted at the Roc entry point roc_fuzz_run; {d:.1}% of unwinds reached the host boundary; mean depth {d:.1} addresses", .{
+            note(&notes, arena, "cpu: {d:.1}% of stacks rooted at the Roc entry point roc_star_run; {d:.1}% of unwinds reached the host boundary; mean depth {d:.1} addresses", .{
                 per_sample(rooted, stats.samples),
                 per_sample(stats.samples - stats.incomplete, stats.samples),
                 @as(f64, @floatFromInt(depth_total)) / @as(f64, @floatFromInt(stats.samples)),
             });
-        } else note(&notes, arena, "cpu: {d:.1}% of stacks rooted at the Roc entry point roc_fuzz_run; {d:.1}% of walks reached the host boundary; link register used for {d:.1}% (frameless leaf, prologue or epilogue), saved return slot for {d:.1}% (x30 saved without a frame record); mean depth {d:.1} addresses", .{
+        } else note(&notes, arena, "cpu: {d:.1}% of stacks rooted at the Roc entry point roc_star_run; {d:.1}% of walks reached the host boundary; link register used for {d:.1}% (frameless leaf, prologue or epilogue), saved return slot for {d:.1}% (x30 saved without a frame record); mean depth {d:.1} addresses", .{
             per_sample(rooted, stats.samples),
             per_sample(stats.samples - stats.incomplete, stats.samples),
             per_sample(lr_used, stats.samples),
@@ -690,7 +690,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         notes = kept;
     }
 
-    if (std.c.getenv("ROC_FUZZ_PROFILE_DUMP_STACKS")) |dump_path| dumpStacks(std.mem.span(dump_path), &raw, cpu_weights, image.slide);
+    if (std.c.getenv("ROC_STAR_PROFILE_DUMP_STACKS")) |dump_path| dumpStacks(std.mem.span(dump_path), &raw, cpu_weights, image.slide);
 
     const json = model.build(arena, .{
         .target = host.target_name,
@@ -743,7 +743,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
     var in_boundary: u64 = 0;
     var cpu_unwind_stats: unwind.Stats = .{};
     var stack_sizes: std.ArrayList(u32) = .empty;
-    const debug_samples = std.c.getenv("ROC_FUZZ_PROFILE_DEBUG_SAMPLES") != null;
+    const debug_samples = std.c.getenv("ROC_STAR_PROFILE_DEBUG_SAMPLES") != null;
     const boundary_start = s.boundary_start;
     if (use_tables) {
         const t0 = nowNs();
@@ -841,7 +841,7 @@ const Summary = struct { inputs: usize = 0, metrics_ns: u64 = 0, cpu_runs: u64 =
 var last_summary: Summary = .{};
 
 /// Read the workload: the target's examples, then each path (a directory's
-/// files sorted by name), else `.roc-fuzz/corpus` when it exists.
+/// files sorted by name), else `.roc-star/corpus` when it exists.
 fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]const u8) []Item {
     var items: std.ArrayList(Item) = .empty;
     const examples = host.examples(arena) catch |err| fail("cannot prepare examples: {s}", .{@errorName(err)});
@@ -850,8 +850,8 @@ fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]co
     }
     source.* = "examples";
     if (options.paths.items.len == 0) {
-        if (addPath(arena, &items, ".roc-fuzz/corpus")) |_| {
-            source.* = ".roc-fuzz/corpus";
+        if (addPath(arena, &items, ".roc-star/corpus")) |_| {
+            source.* = ".roc-star/corpus";
         } else |_| {}
     } else {
         for (options.paths.items) |path| addPath(arena, &items, path) catch |err| fail("cannot read {s}: {s}", .{ path, @errorName(err) });

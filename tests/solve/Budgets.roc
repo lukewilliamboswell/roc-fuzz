@@ -1,5 +1,5 @@
 ## A question that is too hard gets "gave up" for an answer, with the bill.
-import fuzz.Solve
+import star.Solve
 
 Budgets := [].{
 	Pair : { a : Solve.Uint, b : Solve.Uint }

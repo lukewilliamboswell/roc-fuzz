@@ -69,7 +69,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 	## the declared one for that run.
 	##
 	## The budgets travel to the runner in the goal inventory under the
-	## reserved prefix `roc-fuzz-budget:`; they are not goals.
+	## reserved prefix `roc-star-budget:`; they are not goals.
 	with_budget : Target, List([MaxInstructions(U64), MaxInstructionsPerByte(U64), MaxAllocs(U64), MaxAllocsPerByte(U64), MaxAllocBytes(U64), MaxAllocBytesPerByte(U64), MaxPeakLiveBytes(U64), MaxReallocMovedBytes(U64), MaxStackBytes(U64)]) -> Target
 	with_budget = |value, budgets| {
 		names = budgets.map(
@@ -85,7 +85,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 					MaxReallocMovedBytes(n) => "max-realloc-moved-bytes=${n.to_str()}"
 					MaxStackBytes(n) => "max-stack-bytes=${n.to_str()}"
 				}
-				"roc-fuzz-budget:${spec}"
+				"roc-star-budget:${spec}"
 			},
 		)
 		match value {

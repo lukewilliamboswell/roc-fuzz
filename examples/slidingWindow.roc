@@ -1,8 +1,8 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
-import fuzz.Solve
+import star.Fuzz
+import star.Star
+import star.Solve
 
 ## A sliding-window link counts messages in `U64`s but puts only the low 16
 ## bits of each count on the wire. The receiver works out from two wire

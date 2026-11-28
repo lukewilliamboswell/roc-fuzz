@@ -1,5 +1,5 @@
 ## A bit trick against its obvious definition.
-import fuzz.Solve
+import star.Solve
 
 BitTricks := [].{
 

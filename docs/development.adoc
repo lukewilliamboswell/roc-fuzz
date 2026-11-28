@@ -1,4 +1,4 @@
-= Contributing to roc-fuzz
+= Contributing to roc-star
 
 The platform has five layers:
 
@@ -27,7 +27,7 @@ Use the https://lukewilliamboswell.github.io/roc-automation/documentation.html#w
 
 == Toolchain
 
-roc-fuzz follows the
+roc-star follows the
 https://lukewilliamboswell.github.io/roc-automation/[roc-automation manual].
 Two Roc compilers are involved, and they are not interchangeable:
 
@@ -44,7 +44,7 @@ Two Roc compilers are involved, and they are not interchangeable:
 `roc-stable`, the Roc bundles the scripts depend on, and the programs they
 start. https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint]
 fetches the compiler archives and uses Nix for the other tools, the same way on
-a contributor's machine and on every CI runner. To work on roc-fuzz you need:
+a contributor's machine and on every CI runner. To work on roc-star you need:
 
 * https://nixos.org/download[Nix];
 * the `blueprint` command, from the roc-blueprint release that the platform URL
@@ -74,7 +74,7 @@ update. This separation means a host or Roc source change does not rebuild large
 stable runtime inputs. The builder uses `zig ar`.
 
 Repository examples use relative paths to the working-tree platform. Each
-release provides `roc-fuzz-examples-VERSION.zip` with complete applications,
+release provides `roc-star-examples-VERSION.zip` with complete applications,
 supporting modules, the cases that describe them, and that release's exact
 platform URL. Nothing else in an archived example differs from the repository.
 The `Nightly compatibility` workflow runs the latest release's archive, exactly
@@ -602,13 +602,13 @@ One immutable GitHub release per version holds:
 | The bundle, under the filename `roc bundle` emits
 | What users depend on. The filename is its content hash.
 
-| `roc-fuzz-examples-VERSION.zip`
+| `roc-star-examples-VERSION.zip`
 | The examples pinned to this release's bundle, with the cases that describe them.
 
-| `roc-fuzz-docs-VERSION.zip`
+| `roc-star-docs-VERSION.zip`
 | The manual and API reference for this version. The documentation site restores the latest release's copy.
 
-| `roc-fuzz-VERSION.pdf`
+| `roc-star-VERSION.pdf`
 | The manual.
 
 | `<bundle>.spdx.json`, `<bundle>.cdx.json`
@@ -626,7 +626,7 @@ One immutable GitHub release per version holds:
 Before dispatching a release, commit a non-empty `docs/releases/X.Y.Z.adoc`, or
 `docs/releases/X.Y.Z-rcN.adoc` for a release candidate. Keep these publisher
 inputs out of the manual's reading path. The first heading
-must be `= roc-fuzz VERSION`. Release notes are reviewed as documentation and
+must be `= roc-star VERSION`. Release notes are reviewed as documentation and
 should explain the release to users: lead with the theme, show notable features
 and compatibility changes, name the supported hosts, link to
 verification material, and give upgrade or feedback guidance.
@@ -722,13 +722,13 @@ the bindings check and by compilation.
 == Shared examples archive
 
 The examples ZIP has one root named
-`roc-fuzz-examples-VERSION`, containing `README.md`, `spec.json`, and `examples/`.
+`roc-star-examples-VERSION`, containing `README.md`, `spec.json`, and `examples/`.
 The specification derives from the published examples in `tests/targets.json`.
 Each app requests `build_args: ["--fuzz"]` and records replay and one-second
 seeded smoke cases. Cases keep exact stdout and exit expectations while
 `stderr_match: "ignore"` allows libFuzzer statistics to vary; raw stderr remains
 available for diagnosis. Seeds and local harness metadata live under
-`examples/.roc-fuzz/`. The local driver also accepts flat archives.
+`examples/.roc-star/`. The local driver also accepts flat archives.
 
 The release test jobs run the exact ZIP and bundle through the reviewed shared
 `release-package test-archive` utility before publication. Its loopback bundle

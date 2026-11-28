@@ -3,7 +3,7 @@
 == Support, feedback, and releases
 
 Use https://github.com/lukewilliamboswell/roc-fuzz/issues[GitHub issues] for
-reproducible bugs and enhancement requests. Include the roc-fuzz release, Roc
+reproducible bugs and enhancement requests. Include the roc-star release, Roc
 compiler version, operating system and architecture, target source or a minimal
 reproduction, and the relevant command output. Proposed changes use pull
 requests and follow the xref:development.adoc[contributor guide].
@@ -17,7 +17,7 @@ https://github.com/lukewilliamboswell/roc-fuzz/releases[GitHub Releases].
 
 == Origins and acknowledgments
 
-The foundational and exploratory work for roc-fuzz was created by
+The foundational and exploratory work for roc-star was created by
 https://github.com/bhansconnect[Brendan Hansknecht]. Brendan established the
 original Roc fuzzing integration, arbitrary input machinery, quality-target
 suite, and the early

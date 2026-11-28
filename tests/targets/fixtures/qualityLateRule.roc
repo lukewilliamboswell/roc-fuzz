@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 # Registering a rule after its region has emitted an event is an explicit
 # trace declaration error. Its original-run trace must preserve valid allocator

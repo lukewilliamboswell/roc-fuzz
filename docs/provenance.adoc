@@ -1,6 +1,6 @@
 = Release bundle provenance
 
-roc-fuzz does not store native archives or objects in Git. The independent
+roc-star does not store native archives or objects in Git. The independent
 `link-inputs.yml` producer builds x64-musl and Apple
 Silicon inputs on native GitHub-hosted runners, packages them without
 `libhost.a`, and tests the exact archives with fresh hosts and final bundles. It
@@ -57,7 +57,7 @@ Download a bundle from the GitHub release, then run:
 
 [source,console]
 ----
-gh attestation verify roc-fuzz-<version>.tar.zst \
+gh attestation verify roc-star-<version>.tar.zst \
   --repo lukewilliamboswell/roc-fuzz
 ----
 
@@ -71,8 +71,8 @@ For offline or archived verification, download the matching
 
 [source,console]
 ----
-gh attestation verify roc-fuzz-<version>.tar.zst \
-  --bundle roc-fuzz-<version>.tar.zst.intoto.jsonl \
+gh attestation verify roc-star-<version>.tar.zst \
+  --bundle roc-star-<version>.tar.zst.intoto.jsonl \
   --repo lukewilliamboswell/roc-fuzz
 ----
 

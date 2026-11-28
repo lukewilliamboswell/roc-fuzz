@@ -95,7 +95,7 @@ ReleaseExamples := [].{
 		names = AutomationIO.tracked!(root, ["examples"])?.concat(["tests/targets.json"])
 		Env.with_temp_dir!(
 			|temporary| {
-				archive_root = "roc-fuzz-examples-${manifest.version}"
+				archive_root = "roc-star-examples-${manifest.version}"
 				staging = Path.join(temporary, archive_root)
 				for name in names {
 					path = Path.join(root, name)
@@ -117,10 +117,10 @@ ReleaseExamples := [].{
 					}
 				}
 				AutomationIO.json!(Path.join(staging, "release.json"), manifest)?
-				Path.write_utf8!(Path.join(staging, "README.md"), "# roc-fuzz ${manifest.version} examples\n\nThese are the repository's examples at the commit of release ${manifest.version}. Each application depends on that release's platform bundle:\n\n    ${manifest.platform_url}\n\nApplication sources differ only in that dependency, and no example pins a compiler. The archive adds the shared test specification, seeds, and local harness metadata. The release was built and tested with Roc `${manifest.compiler}`.\n\n```sh\nroc build --fuzz examples/jsonRoundTrip.roc\n./examples/jsonRoundTrip run\n```\n")?
+				Path.write_utf8!(Path.join(staging, "README.md"), "# roc-star ${manifest.version} examples\n\nThese are the repository's examples at the commit of release ${manifest.version}. Each application depends on that release's platform bundle:\n\n    ${manifest.platform_url}\n\nApplication sources differ only in that dependency, and no example pins a compiler. The archive adds the shared test specification, seeds, and local harness metadata. The release was built and tested with Roc `${manifest.compiler}`.\n\n```sh\nroc build --fuzz examples/jsonRoundTrip.roc\n./examples/jsonRoundTrip run\n```\n")?
 				_ = ReleaseExamples.validate_release!(staging)?
 				# Retain the local harness metadata inside the canonical examples tree.
-				metadata = "examples/.roc-fuzz"
+				metadata = "examples/.roc-star"
 				AutomationIO.json!(Path.join(staging, "${metadata}/release.json"), manifest)?
 				AutomationIO.json!(Path.join(staging, "${metadata}/targets.json"), archived)?
 				var $apps = []
@@ -135,7 +135,7 @@ ReleaseExamples := [].{
 						seed = "${metadata}/corpus/${corpus_name}/seed"
 						AutomationIO.write!(Path.join(staging, seed), seed_bytes(item.seed_hex)?)?
 						$seeds = $seeds.append(seed)
-						corpus = "${Str.repeat("../", parent_depth)}.roc-fuzz/corpus/${corpus_name}"
+						corpus = "${Str.repeat("../", parent_depth)}.roc-star/corpus/${corpus_name}"
 						selector = if (member.name.is_empty()) [] else ["--target=${member.name}"]
 						suffix = if (member.name.is_empty()) "" else "-${member.name}"
 						code = if (member.expected_failure) 1 else 0
@@ -195,7 +195,7 @@ ReleaseExamples := [].{
 			[item] => asset_identity(item)?
 			_ => return Err(ExpectedOnePlatformBundle)
 		}
-		kits = release.assets.keep_if(|item| item.name == "roc-fuzz-examples-${release.tag_name}.zip")
+		kits = release.assets.keep_if(|item| published_names("examples", release.tag_name).contains(item.name))
 		if kits.len() > 1 or (kits.is_empty() and !legacy(release.tag_name)) {
 			return Err(ExpectedReleaseExamplesArchive)
 		}
@@ -213,7 +213,7 @@ ReleaseExamples := [].{
 			return Err(InvalidReleaseSelection)
 		}
 		release = ReleaseExamples.select_release(releases!(repository, 1, [])?)?
-		match release.assets.keep_if(|item| item.name == "roc-fuzz-docs-${release.tag_name}.zip") {
+		match release.assets.keep_if(|item| published_names("docs", release.tag_name).contains(item.name)) {
 			[item] => Ok(Published({ version: release.tag_name, archive: asset_identity(item)? }))
 			_ => Ok(NoDocsArchive(release.tag_name))
 		}
@@ -249,14 +249,16 @@ ReleaseExamples := [].{
 				return Err(InvalidReleaseArchiveRoot)
 			}
 			canonical = Path.join(destination, prefix)
+			# Releases published as roc-fuzz keep their harness metadata in .roc-fuzz.
+			harness = if (Path.exists!(Path.join(canonical, "examples/.roc-star"))?) "examples/.roc-star" else "examples/.roc-fuzz"
 			metadata : Manifest
-			metadata = Json.parse(Path.read_utf8!(Path.join(canonical, "examples/.roc-fuzz/release.json"))?)?
-			if prefix != "roc-fuzz-examples-${metadata.version}" {
+			metadata = Json.parse(Path.read_utf8!(Path.join(canonical, "${harness}/release.json"))?)?
+			if !published_names("examples", metadata.version).contains("${prefix}.zip") {
 				return Err(InvalidReleaseArchiveRoot)
 			}
 			Path.copy_dir!(Path.join(canonical, "examples"), Path.join(destination, "examples"))?
-			AutomationIO.write!(Path.join(destination, "release.json"), Path.read_bytes!(Path.join(canonical, "examples/.roc-fuzz/release.json"))?)?
-			AutomationIO.write!(Path.join(destination, "tests/targets.json"), Path.read_bytes!(Path.join(canonical, "examples/.roc-fuzz/targets.json"))?)?
+			AutomationIO.write!(Path.join(destination, "release.json"), Path.read_bytes!(Path.join(canonical, "${harness}/release.json"))?)?
+			AutomationIO.write!(Path.join(destination, "tests/targets.json"), Path.read_bytes!(Path.join(canonical, "${harness}/targets.json"))?)?
 		}
 		ReleaseExamples.validate_release!(destination)
 	}
@@ -355,6 +357,14 @@ semantic = |version| match Str.split_on(version, ".") {
 }
 
 newer = |(a, b, c), (x, y, z)| a > x or (a == x and (b > y or (b == y and c > z)))
+
+## The names a release's `kind` archive ("examples" or "docs") may be published
+## under. Releases before the platform was named roc-star used roc-fuzz.
+published_names : Str, Str -> List(Str)
+published_names = |kind, version| ["roc-star-${kind}-${version}.zip", "roc-fuzz-${kind}-${version}.zip"]
+
+expect published_names("docs", "0.8.0").contains("roc-fuzz-docs-0.8.0.zip")
+expect !published_names("examples", "0.8.0").contains("roc-star-docs-0.8.0.zip")
 
 legacy = |version| match semantic(version) {
 	Ok(value) => !newer(value, (0, 4, 1))

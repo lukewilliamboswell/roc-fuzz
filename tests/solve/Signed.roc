@@ -1,6 +1,6 @@
 ## Signed integers: a `Solve.Uint` is a row of bits, and the `_signed` forms
 ## read those bits the way `I8` to `I64` do.
-import fuzz.Solve
+import star.Solve
 
 Signed := [].{
 

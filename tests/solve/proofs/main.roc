@@ -1,1 +1,1 @@
-package [ExifWalker, FontDirectory] { fuzz: platform "../../../platform/main.roc" }
+package [ExifWalker, FontDirectory] { star: platform "../../../platform/main.roc" }

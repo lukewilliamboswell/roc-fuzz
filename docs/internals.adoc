@@ -1,5 +1,5 @@
-[#understand-roc-fuzz-internals-and-advanced-features]
-= Understand roc-fuzz internals
+[#understand-roc-star-internals-and-advanced-features]
+= Understand roc-star internals
 
 This chapter explains how the runner executes a target, how Roc resolves
 `generator_for`, the binary input format behind saved witnesses, and the

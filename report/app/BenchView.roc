@@ -361,7 +361,7 @@ BenchView := [].{
 	}
 
 	flame_model : Bench.Model -> Profile.Model
-	flame_model = |m| { ..Profile.empty, schema: "roc-fuzz-profile/0", frames: m.frames, stacks: m.stacks, debug_info: m.debug_info, instrumented: m.instrumented }
+	flame_model = |m| { ..Profile.empty, schema: "roc-star-profile/0", frames: m.frames, stacks: m.stacks, debug_info: m.debug_info, instrumented: m.instrumented }
 
 	prepare : Bench.Model -> BenchView.Prepared
 	prepare = |m| {
@@ -376,7 +376,7 @@ BenchView := [].{
 	## top functions.
 	summary_text : Bench.Model, List(BenchView.Card) -> Str
 	summary_text = |m, cards| {
-		head = "roc-fuzz bench${if (m.target.is_empty()) "" else ": ${m.target}"} (${cards.len().to_str()} workload${if (cards.len() == 1) "" else "s"})"
+		head = "roc-star bench${if (m.target.is_empty()) "" else ": ${m.target}"} (${cards.len().to_str()} workload${if (cards.len() == 1) "" else "s"})"
 		build = if (m.instrumented) ["note: a --fuzz build; coverage instrumentation distorts every number"] else []
 		body = cards.map(|c| c.text)
 		Str.join_with([head].concat(build).concat(body).concat(m.notes.map(|n| "note: ${n}")), "\n\n")
@@ -601,7 +601,7 @@ BenchView := [].{
 
 fixture_doc : Str
 fixture_doc =
-	\\{"schema":"roc-fuzz-bench/0","target":"t",
+	\\{"schema":"roc-star-bench/0","target":"t",
 	\\ "frames":[{"name":"main","module":"main","line":1,"kind":"platform"},{"name":"scan","module":"app","line":5,"kind":"roc"},{"name":"slow","module":"app","line":2,"kind":"roc"},{"name":"quick","module":"app","line":9,"kind":"roc"}],
 	\\ "stacks":[[0,1,2],[0,1,3]],
 	\\ "sources":{"app":"a\nslow = |x|\n  x\nb\nscan = 1"},

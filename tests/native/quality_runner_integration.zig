@@ -20,8 +20,8 @@ const Suite = struct {
 
     fn run(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !std.json.Value {
         var environ = try self.environ.clone(self.allocator);
-        try environ.put("ROCFUZZ_FIXTURE_CASE", mode);
-        try environ.put("ROCFUZZ_FIXTURE_COUNT", try self.path("calls.txt"));
+        try environ.put("ROCSTAR_FIXTURE_CASE", mode);
+        try environ.put("ROCSTAR_FIXTURE_COUNT", try self.path("calls.txt"));
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
@@ -43,7 +43,7 @@ const Suite = struct {
 
     fn command(self: Suite, arguments: []const []const u8, mode: []const u8, expected_exit: u8) !void {
         var environ = try self.environ.clone(self.allocator);
-        try environ.put("ROCFUZZ_FIXTURE_CASE", mode);
+        try environ.put("ROCSTAR_FIXTURE_CASE", mode);
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(self.allocator, self.fixture);
         try argv.appendSlice(self.allocator, arguments);
@@ -106,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
     const suite = Suite{ .allocator = allocator, .io = init.io, .fixture = fixture, .root = root, .environ = init.environ_map };
 
     const unbaselined = try suite.run("unbaselined", &.{"check"}, "", 0);
-    try expectString(unbaselined, "metric_version", "roc-fuzz-allocations/1");
+    try expectString(unbaselined, "metric_version", "roc-star-allocations/1");
     const default_configuration = try field(unbaselined, "configuration");
     try std.testing.expect((try field(default_configuration, "leak_detection")).bool);
     try std.testing.expectEqual(@as(i64, 10_000), (try field(default_configuration, "invocation_deadline_ms")).integer);
@@ -194,8 +194,8 @@ pub fn main(init: std.process.Init) !void {
     const campaign = try field(run, "exploration");
     try expectString(campaign, "status", "passed");
     try std.testing.expectEqual(@as(i64, 1), (try field(campaign, "accepted")).integer);
-    try std.testing.expectEqualStrings("one", try suite.read(".roc-fuzz/corpus/7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"));
-    try std.testing.expectEqualStrings("two", try suite.read(".roc-fuzz/corpus/3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"));
+    try std.testing.expectEqualStrings("one", try suite.read(".roc-star/corpus/7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"));
+    try std.testing.expectEqualStrings("two", try suite.read(".roc-star/corpus/3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3"));
     const default_run = try suite.run("default-run", &.{"--runs=5"}, "", 0);
     try expectString(default_run, "command", "run");
     try expectString(default_run, "baseline_status", "matched");
@@ -205,7 +205,7 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expect((try field(controls, "detailed_capture")).bool);
     try std.testing.expectEqual(@as(i64, 3000), (try field(controls, "invocation_deadline_ms")).integer);
     try std.testing.expectEqual(@as(i64, 10_000), (try field(controls, "campaign_deadline_ms")).integer);
-    try expectString(controls, "corpus", ".roc-fuzz/corpus");
+    try expectString(controls, "corpus", ".roc-star/corpus");
     const native_controls = try field(controls, "exploration_options");
     for ([_][]const u8{ "-max_total_time=2", "-timeout=3", "-seed=7", "-max_len=128", "-rss_limit_mb=64" }) |expected| {
         var found = false;
@@ -258,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expect(std.mem.indexOf(u8, retained.stdout, "representative(one)") != null);
     try std.testing.expectEqualStrings("one", try suite.read("witnesses/previous-crash.bin"));
     var render_crash_environment = try init.environ_map.clone(allocator);
-    try render_crash_environment.put("ROCFUZZ_FIXTURE_CASE", "show-crash");
+    try render_crash_environment.put("ROCSTAR_FIXTURE_CASE", "show-crash");
     const rendering_crash = try std.process.run(allocator, init.io, .{
         .argv = &.{ fixture, "retain", "run/example-0.bin", "--name", "render-crash", "--output", "witnesses" },
         .cwd = .{ .path = root },
@@ -329,7 +329,7 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expectEqual(@as(i64, 16), (try field(far_witness, "input_length")).integer);
     try std.testing.expectEqualStrings("original entropy", try suite.read("goals-run/goals/goal-2.bin"));
     // The report is the format the published schema describes.
-    const schema = (try std.json.parseFromSlice(std.json.Value, allocator, try std.Io.Dir.cwd().readFileAlloc(init.io, "docs/roc-fuzz-ci-report.schema.json", allocator, .limited(1024 * 1024)), .{})).value;
+    const schema = (try std.json.parseFromSlice(std.json.Value, allocator, try std.Io.Dir.cwd().readFileAlloc(init.io, "docs/roc-star-ci-report.schema.json", allocator, .limited(1024 * 1024)), .{})).value;
     const definitions = try field(schema, "$defs");
     try expectString(goals_run, "format", (try field(try field(try field(schema, "properties"), "format"), "const")).string);
     try expectSchemaShape(schema, goals_run);
@@ -382,7 +382,7 @@ pub fn main(init: std.process.Init) !void {
     try std.testing.expect(missing_measure_input.term == .exited and missing_measure_input.term.exited == 2);
     try std.testing.expect(std.mem.indexOf(u8, missing_measure_input.stderr, "ExpectedOneInput") != null);
     var preparation_crash_environment = try init.environ_map.clone(allocator);
-    try preparation_crash_environment.put("ROCFUZZ_FIXTURE_CASE", "prepare-crash");
+    try preparation_crash_environment.put("ROCSTAR_FIXTURE_CASE", "prepare-crash");
     const failed_listing = try std.process.run(allocator, init.io, .{ .argv = &.{ fixture, "examples" }, .cwd = .{ .path = root }, .environ_map = &preparation_crash_environment });
     try std.testing.expect(failed_listing.term == .exited and failed_listing.term.exited == 2);
     try std.testing.expect(std.mem.indexOf(u8, failed_listing.stderr, "infrastructure_error") != null);
@@ -409,15 +409,15 @@ pub fn main(init: std.process.Init) !void {
     if (std.c.link(original_path.ptr, hardlink_path.ptr) != 0) return error.CannotCreateAliasFixture;
     try suite.command(&.{ "minimize", "run/example-0.bin", "input-alias.bin", "--time=1" }, "", 2);
     try std.testing.expectEqualStrings("one", try suite.read("run/example-0.bin"));
-    try suite.command(&.{ "reduce-corpus", ".roc-fuzz/corpus", "reduced-corpus", "--time=1", "--report-dir=reduce-report" }, "reduce-copy", 0);
+    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1", "--report-dir=reduce-report" }, "reduce-copy", 0);
     try std.testing.expectEqualStrings("useful", try suite.read("reduced-corpus/retained"));
-    try suite.command(&.{ "reduce-corpus", ".roc-fuzz/corpus", "reduced-corpus", "--time=1" }, "", 2);
-    try suite.command(&.{ "reduce-corpus", ".roc-fuzz/corpus", ".roc-fuzz/corpus/descendant", "--time=1" }, "", 2);
-    try suite.command(&.{ "reduce-corpus", ".roc-fuzz/corpus", ".roc-fuzz", "--time=1" }, "", 2);
-    const source_path = try allocator.dupeSentinel(u8, try suite.path(".roc-fuzz/corpus"), 0);
+    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "reduced-corpus", "--time=1" }, "", 2);
+    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star/corpus/descendant", "--time=1" }, "", 2);
+    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", ".roc-star", "--time=1" }, "", 2);
+    const source_path = try allocator.dupeSentinel(u8, try suite.path(".roc-star/corpus"), 0);
     const alias_path = try allocator.dupeSentinel(u8, try suite.path("corpus-alias"), 0);
     if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
-    try suite.command(&.{ "reduce-corpus", ".roc-fuzz/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
+    try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
     std.debug.print("quality runner integration: all checks passed\n", .{});
 }
 

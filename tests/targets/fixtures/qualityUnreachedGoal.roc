@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 # Inconclusive by design: no input can reach "more than sixteen bytes", since
 # the generator makes at most sixteen. Every rule holds, so `check` and `run`

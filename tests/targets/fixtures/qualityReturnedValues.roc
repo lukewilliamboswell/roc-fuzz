@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 # A returned nominal needs no equality or codec methods to be measured.
 HeapResult := { bytes : List(U8), text : Str }

@@ -1,7 +1,7 @@
 ## A sliding-window link with 16-bit sequence numbers: a proof that a frame
 ## accepted inside the window is the awaited one, and states steered to the
 ## wrap of the sequence space.
-import fuzz.Solve
+import star.Solve
 
 ReliableLink := [].{
 	Config : { space : U64, window : U64 }

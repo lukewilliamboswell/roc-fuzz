@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # The reader of nestedDepth.roc with a declared stack budget: no kept input
 # may use more than 64 KiB of stack. Exploration fails with a
@@ -8,7 +8,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     ./stack-budget explore --time=60
 #     ./stack-budget minimize FAILURE minimal.bin
 
-import fuzz.Fuzz
+import star.Fuzz
 
 open : U8
 open = 91

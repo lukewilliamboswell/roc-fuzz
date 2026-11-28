@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fabricate roc-fuzz-bench/0 documents for exercising the report.
+"""Fabricate roc-star-bench/0 documents for exercising the report.
 
 usage: gen_bench.py OUTDIR
 Writes bench.json (a sized workload with a planted quadratic, a linear sized
@@ -233,9 +233,9 @@ def main():
     with open(os.path.join(REPO, "examples", "perf", "escapeWorkload.roc")) as fh:
         src = fh.read()
     doc = {
-        "schema": "roc-fuzz-bench/0",
+        "schema": "roc-star-bench/0",
         "target": "escape-workload",
-        "executable": "/Users/example/roc-fuzz/escape-workload",
+        "executable": "/Users/example/roc-star/escape-workload",
         "debug_info": True,
         "instrumented": False,
         "frames": d.frames,
@@ -254,7 +254,7 @@ def main():
     del one["metrics"]["cycles"]
     bare = {"label": "only", "size": None}
     degen = {
-        "schema": "roc-fuzz-bench/0",
+        "schema": "roc-star-bench/0",
         "frames": d.frames[:4],
         "stacks": [[0, 1, 2, 3]],
         "workloads": [

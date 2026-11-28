@@ -40,7 +40,7 @@ main! = |raw_args| {
 	root = Project.root!()?
 	# Roc's glue command misreports a specification under a path component
 	# containing `-` as missing, so the work directory avoids one.
-	work = Path.utf8(Script.trim(AutomationIO.text!("mktemp", ["-d", "-t", "rocfuzz_glue_XXXXXX"], root)?))
+	work = Path.utf8(Script.trim(AutomationIO.text!("mktemp", ["-d", "-t", "rocstar_glue_XXXXXX"], root)?))
 	result = check!(options, root, work)
 	AutomationIO.run!("rm", ["-rf", Path.display(work)], root)?
 	result

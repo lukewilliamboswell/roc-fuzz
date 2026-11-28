@@ -1,7 +1,7 @@
 /target
 /out
 /dist
-.roc-fuzz/
+.roc-star/
 /typedTarget
 /failureArtifact
 /.test-cache
@@ -24,3 +24,5 @@ __pycache__/
 
 # Native unit-test build and lifecycle fixture scratch files.
 /.zig-cache
+# Data from before the rename to roc-star.
+.roc-fuzz/

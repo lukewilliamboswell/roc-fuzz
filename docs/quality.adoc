@@ -6,13 +6,13 @@ writer. A consumer needs Roc and the compiled target.
 [source,sh]
 ----
 roc build --fuzz fuzz/main.roc --output=fuzz-target
-./fuzz-target run .roc-fuzz/corpus \
-  --report-dir=.roc-fuzz/evidence \
+./fuzz-target run .roc-star/corpus \
+  --report-dir=.roc-star/evidence \
   --time=60 --timeout=10 --max-input-size=4096 \
   --source-revision="$SOURCE_REVISION" \
   --roc-version="$ROC_VERSION" \
-  --platform-release="$ROC_FUZZ_RELEASE" \
-  --platform-sha256="$ROC_FUZZ_SHA256"
+  --platform-release="$ROC_STAR_RELEASE" \
+  --platform-sha256="$ROC_STAR_SHA256"
 ----
 
 `run` checks the complete declared example inventory and exact accepted baseline
@@ -37,11 +37,11 @@ changes automatically.
 
 An explicit report directory must be absent or empty. Keep it separate from
 inputs and the persistent corpus. Without an override, each invocation chooses
-a fresh directory under `.roc-fuzz/reports/`.
+a fresh directory under `.roc-star/reports/`.
 
 The directory contains:
 
-* `report.json`, following link:roc-fuzz-ci-report.schema.json[`roc-fuzz-quality/2`];
+* `report.json`, following link:roc-star-ci-report.schema.json[`roc-star-quality/2`];
 * `summary.md` and the combined child `run.log`;
 * original example inputs, worker observations and original trace snapshots;
 * exploration failure artifacts and `original-input.bin` for the last attempted
@@ -66,8 +66,8 @@ original run:
 
 [source,sh]
 ----
-./fuzz-target replay finding.bin --detailed --report-dir=.roc-fuzz/replay
-./fuzz-target measure finding.bin --report-dir=.roc-fuzz/measurement
+./fuzz-target replay finding.bin --detailed --report-dir=.roc-star/replay
+./fuzz-target measure finding.bin --report-dir=.roc-star/measurement
 ./fuzz-target retain finding.bin --name previous-crash --output=fuzz/regressions
 ----
 
@@ -98,13 +98,13 @@ failure:
 - name: Verify quality
   run: |
     roc build --fuzz fuzz/main.roc --output=fuzz-target
-    ./fuzz-target run --report-dir=.roc-fuzz/verify
+    ./fuzz-target run --report-dir=.roc-star/verify
 - name: Preserve evidence
   if: always()
   uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
   with:
     name: quality-${{ runner.os }}
-    path: .roc-fuzz/verify
+    path: .roc-star/verify
     if-no-files-found: error
 ----
 

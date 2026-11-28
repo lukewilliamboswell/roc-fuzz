@@ -1,6 +1,6 @@
-= The roc-fuzz manual
+= The roc-star manual
 :doctype: book
-:author: The roc-fuzz contributors
+:author: The roc-star contributors
 :revnumber: {docs-version}
 :revremark: Linux x86-64 with musl and Apple Silicon macOS
 :toc: left
@@ -11,24 +11,25 @@
 :source-highlighter: rouge
 
 [.lead]
-roc-fuzz is a Roc platform for testing pure Roc code past the examples you
-write. Fuzz targets check properties over typed inputs with coverage-guided
-search; goals, trace rules and allocation measurements check what a passing
-campaign exercised; `Model` searches and fuzzes a stateful component described
-as a state machine; and `Solve` proves or refutes claims about fixed-width
-integer arithmetic. Each target builds into one self-contained executable that
-checks declared examples, explores, and keeps findings for inspection, replay,
-retention and minimization.
+roc-star is a toolbox, built as a Roc platform, for the correctness and
+performance of pure Roc code past the examples you write. Fuzz targets check
+properties over typed inputs with coverage-guided search; goals, trace rules
+and allocation measurements check what a passing campaign exercised; `Model`
+searches and fuzzes a stateful component described as a state machine; `Solve`
+proves or refutes claims about fixed-width integer arithmetic; and `Bench`
+measures performance workloads. Each target builds into one self-contained
+executable that checks declared examples, explores, and keeps findings for
+inspection, replay, retention and minimization.
 
 ifdef::backend-html5[]
 link:api/index.html[Browse the generated API reference] ·
-link:roc-fuzz.pdf[Download the standalone PDF manual] ·
-https://github.com/lukewilliamboswell/roc-fuzz[View roc-fuzz on GitHub].
+link:roc-star.pdf[Download the standalone PDF manual] ·
+https://github.com/lukewilliamboswell/roc-fuzz[View roc-star on GitHub].
 endif::[]
 
 .How to use this manual
 ****
-New to roc-fuzz:: Start with <<why-fuzz-a-roc-application>> to see which
+New to roc-star:: Start with <<why-fuzz-a-roc-application>> to see which
 technique answers which question about your code, and where each one stops.
 Ready to try it:: Follow <<fuzz-your-first-function>> to fuzz a small Roc
 module and work through a saved failure.
@@ -44,11 +45,11 @@ Running campaigns:: Continue with <<run-and-maintain-fuzzing-campaigns>> for
 bounds, corpora, status output, failure diagnosis and the command reference.
 CI maintainer:: Read <<add-fuzzing-to-ci>> for a bounded GitHub Actions
 pattern and the report it leaves.
-How it works:: Read <<understand-roc-fuzz-internals-and-advanced-features>> for
+How it works:: Read <<understand-roc-star-internals-and-advanced-features>> for
 the runtime model, generator dispatch, the binary input format and raw engine
 options.
 Release verifier:: Read <<release-bundle-provenance>>.
-Platform contributor:: Read <<contributing-to-roc-fuzz>> for toolchains,
+Platform contributor:: Read <<contributing-to-roc-star>> for toolchains,
 validation, packaging, and release behavior.
 ****
 

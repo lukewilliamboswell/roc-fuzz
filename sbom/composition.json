@@ -2,8 +2,8 @@
   "profile": "blueprint-spdx-3.0-v1",
   "components": [
     {
-      "id": "roc-fuzz",
-      "name": "roc-fuzz",
+      "id": "roc-star",
+      "name": "roc-star",
       "version": "NOASSERTION",
       "producer": "Person: Luke Boswell",
       "license": "MIT",
@@ -103,7 +103,7 @@
   "relationships": [
     {
       "from": "Subject",
-      "to": "roc-fuzz",
+      "to": "roc-star",
       "relation": "contains",
       "scope": "",
       "basis": "The platform's Roc modules under platform/, and the host library built from src/"

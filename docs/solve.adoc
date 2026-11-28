@@ -13,7 +13,7 @@ the code around it. Use both on the same definition when you can: the proof
 covers every value of the term, and a fuzz target that compares the term with
 the compiled code checks that the term means what the code does.
 
-`Solve` is part of the platform, so an application that imports `fuzz.Solve`
+`Solve` is part of the platform, so an application that imports `star.Solve`
 needs nothing else, and an application that does not pays nothing for it.
 
 == Declare free variables and a claim
@@ -23,7 +23,7 @@ and run `roc test`:
 
 [source,roc]
 ----
-import fuzz.Solve
+import star.Solve
 
 naive = |lo, hi| (lo + hi) // 2
 
@@ -94,7 +94,7 @@ numbers filled in. Compare it with a literal record, as above, or take a number 
 `v.lo.value()`. Every set of values is run through a plain evaluator of terms
 before it is returned, so `Refuted` and `Crashes` never depend on the solver
 being right. `Proved` does: it says the solver ruled out every value and found
-nothing. roc-fuzz checks the solver against brute-force enumeration at small
+nothing. roc-star checks the solver against brute-force enumeration at small
 widths in its own tests.
 
 `Solve.evaluate(vars, claim, values)` runs a claim on ordinary values without

@@ -13,7 +13,7 @@ so details remain private while they are investigated.
 
 Include the affected version or commit, supported platform, impact, reproduction
 steps or a minimal testcase, and any suggested mitigation. Reports about a Roc
-compiler defect should explain how it is exposed through roc-fuzz; the
+compiler defect should explain how it is exposed through roc-star; the
 maintainer will coordinate with the Roc project when appropriate.
 
 The maintainer aims to acknowledge a vulnerability report within 3 business

@@ -1,6 +1,6 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
+import star.Fuzz
 
 Input : { bytes : List(U8), radix : U8 }
 

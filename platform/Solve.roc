@@ -4,7 +4,7 @@
 ## value.
 ##
 ## ```roc
-## import fuzz.Solve
+## import star.Solve
 ##
 ## ## The usual midpoint. Is it always between its bounds?
 ## expect Solve.prove(
@@ -112,7 +112,7 @@
 ## Every set of values this module returns has been run through a plain
 ## evaluator of terms before it is returned, so `Found`, `Refuted` and
 ## `Crashes` never depend on the solver being right. `Proved` and `None` do:
-## they say the solver found nothing. `GaveUp` claims nothing. roc-fuzz's own
+## they say the solver found nothing. `GaveUp` claims nothing. roc-star's own
 ## tests compare the solver with brute-force enumeration at small widths: the
 ## answers, the order `find_near` promises, the answers under a budget, and
 ## shared terms against the same terms written out.
@@ -501,7 +501,7 @@ Solve := [].{
 	##   is `WidthMismatch({ left: 8, right: 16 })`.
 	## - `NoSuchExtra` means an `ask` assumed an extra claim the prepared
 	##   claim does not have.
-	## - `Solver` and `Disagreement` are bugs in roc-fuzz, not in the claim.
+	## - `Solver` and `Disagreement` are bugs in roc-star, not in the claim.
 	Problem : [
 		Overflow,
 		DivByZero,
@@ -686,7 +686,7 @@ Solve := [].{
 
 	## The budget of the questions that do not take one: a million conflicts,
 	## which an optimised build spends in about a minute. When the number was
-	## chosen, the hardest proof in roc-fuzz's own tests needed 22,562.
+	## chosen, the hardest proof in roc-star's own tests needed 22,562.
 	default_budget : U64
 	default_budget = 1_000_000
 

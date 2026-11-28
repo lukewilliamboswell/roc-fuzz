@@ -1,4 +1,4 @@
-//! Render a roc-fuzz-profile/0 JSON file without a fuzz target.
+//! Render a roc-star-profile/0 JSON file without a fuzz target.
 //! usage: perf_report_tool PROFILE.json OUTDIR [BASELINE.json]
 //! Build: zig build-exe --dep report -Mroot=tests/native/perf_report_tool.zig -Mreport=src/perf/report.zig -lc
 

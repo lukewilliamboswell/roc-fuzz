@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 import Stack
 import "regressions/nonempty.bin" as regression_bytes : List(U8)
 

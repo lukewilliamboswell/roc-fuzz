@@ -111,7 +111,7 @@ cli_parser = Cli.assert_valid(
 			name: "build-platform",
 			version: "development",
 			authors: [],
-			description: "Prepare the linker inputs and host archive required by the roc-fuzz platform.",
+			description: "Prepare the linker inputs and host archive required by the roc-star platform.",
 			text_style: Plain,
 		},
 	),

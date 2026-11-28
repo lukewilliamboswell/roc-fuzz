@@ -1,6 +1,6 @@
 import Scan
 
-## The profile model (`roc-fuzz-profile/0`) as the report holds it, and its
+## The profile model (`roc-star-profile/0`) as the report holds it, and its
 ## decoder. Every top-level key except `schema`, `frames`, `stacks` and
 ## `profiles` may be absent; unknown keys are skipped. Profiles under
 ## `profiles` and numeric fields of an input are open-ended: they are kept
@@ -299,8 +299,8 @@ Profile := [].{
 
 	check : Profile.Model -> Try(Profile.Model, Str)
 	check = |m| {
-		if !m.schema.starts_with("roc-fuzz-profile/") {
-			return Err("This is not a roc-fuzz profile or bench report (schema \"${m.schema}\").")
+		if !m.schema.starts_with("roc-star-profile/") {
+			return Err("This is not a roc-star profile or bench report (schema \"${m.schema}\").")
 		}
 		nf = m.frames.len()
 		ns = m.stacks.len()
@@ -327,8 +327,8 @@ Profile := [].{
 
 sample : Str
 sample =
-	\\{"schema":"roc-fuzz-profile/0","target":"t","debug_info":false,
-	\\ "workload":{"inputs":2,"source":".roc-fuzz/corpus","wall_ns":5000000000},
+	\\{"schema":"roc-star-profile/0","target":"t","debug_info":false,
+	\\ "workload":{"inputs":2,"source":".roc-star/corpus","wall_ns":5000000000},
 	\\ "frames":[{"name":"main","module":"main","line":3,"kind":"platform","inlined":false},{"name":"test!","module":"app","line":12,"kind":"roc"}],
 	\\ "stacks":[[0],[0,1]],
 	\\ "profiles":{"cpu":{"unit":"samples","interval_ns":250000,"total":5,"weights":[[0,2],[1,3]]},"allocs":{"unit":"allocations","total":0,"weights":[]}},
@@ -345,9 +345,9 @@ expect {
 		NoCoverage => "none"
 	}
 	actual = "${m.target} ${Str.inspect(m.debug_info)} ${m.frames.len().to_str()} ${m.stacks.len().to_str()} ${Str.join_with(m.profiles.map(|p| p.key), ",")} ${(m.profiles.first() ?? { key: "", unit: "", total: 0, interval_ns: 0, weights: [] }).weights.len().to_str()} ${Str.join_with(Profile.metric_keys(m.inputs), ",")} ${cov} ${Str.join_with(m.workload.map(|f| "${f.key}=${f.value}"), ";")} ${Str.join_with(m.notes, "")}"
-	actual == "t False 2 2 cpu,allocs 2 size,ns,cycles 2/1/1 inputs=2;source=.roc-fuzz/corpus;wall_ns=5000000000 hello"
+	actual == "t False 2 2 cpu,allocs 2 size,ns,cycles 2/1/1 inputs=2;source=.roc-star/corpus;wall_ns=5000000000 hello"
 }
 
 expect Profile.decode("{\"schema\":\"x\"}".to_utf8()).is_err()
 
-expect Profile.decode("{\"schema\":\"roc-fuzz-profile/0\",\"frames\":[],\"stacks\":[[0]],\"profiles\":{}}".to_utf8()).is_err()
+expect Profile.decode("{\"schema\":\"roc-star-profile/0\",\"frames\":[],\"stacks\":[[0]],\"profiles\":{}}".to_utf8()).is_err()

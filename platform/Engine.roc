@@ -1,6 +1,6 @@
 ## From a term and its free variables to answers from the SAT solver. Internal:
 ## `Solve` wraps this in typed records, and the brute-force validation in
-## roc-fuzz's `tests/solve/validate` drives it with raw terms.
+## roc-star's `tests/solve/validate` drives it with raw terms.
 ##
 ## Every set of values returned from here has been run through `Term.holds`
 ## first. A solver answer the evaluator rejects is reported as `Disagreement`

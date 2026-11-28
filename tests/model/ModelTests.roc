@@ -1,4 +1,4 @@
-import fuzz.Model
+import star.Model
 
 ## Further tests of the platform's `Model`: rules about steps, the full report
 ## of `Model.explore`, and `Model.apply`. They use only what the platform

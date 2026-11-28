@@ -1,7 +1,7 @@
 ## A rule stated the way the code checks it: one pass that keeps a running
 ## maximum. Each step uses the maximum so far three times, so the step is
 ## marked `shared` and the term stays as long as the code is.
-import fuzz.Solve
+import star.Solve
 
 RunningMaximum := [].{
 

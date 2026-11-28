@@ -1,11 +1,11 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
 # A first model: a queue kept in two lists, checked against one plain list.
 #
 #     roc test queueModel.roc
 #     roc build --fuzz queueModel.roc --output=queue && ./queue run corpus --time=10
 
-import fuzz.Model
+import star.Model
 
 ## The code under test. `back` holds the newest item first, and `pop`
 ## turns it round when `front` runs out.

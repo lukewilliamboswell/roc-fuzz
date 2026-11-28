@@ -72,7 +72,7 @@ render_release! = |version, repository, artifact_file, compilers| {
 	source_path = Path.utf8("docs/releases/${version}.adoc")
 	Script.require_file!(source_path)?
 	source = Path.read_utf8!(source_path)?
-	expected_title = "= roc-fuzz ${version}"
+	expected_title = "= roc-star ${version}"
 	if Str.split_on(source, "\n").first().map_err(|_| EmptyReleaseNotes(version))? != expected_title {
 		return Err(InvalidReleaseNoteTitle(expected_title))
 	}
@@ -81,9 +81,9 @@ render_release! = |version, repository, artifact_file, compilers| {
 		return Err(ReleaseNotesMustUsePlatformUrl(version))
 	}
 	release_root = "https://github.com/${repository}/releases/download/${version}"
-	rendered = render(source, "${release_root}/${artifact_file}", "${release_root}/roc-fuzz-${version}.pdf")?
+	rendered = render(source, "${release_root}/${artifact_file}", "${release_root}/roc-star-${version}.pdf")?
 	bundle_url = "${release_root}/${artifact_file}"
-	Ok("${rendered}\n\n[Download the complete release examples](${release_root}/roc-fuzz-examples-${version}.zip).\n\n${sbom_section(bundle_url)}\n${compilers}")
+	Ok("${rendered}\n\n[Download the complete release examples](${release_root}/roc-star-examples-${version}.zip).\n\n${sbom_section(bundle_url)}\n${compilers}")
 }
 
 ## The record of what a release was built and tested with. No header pin makes
@@ -185,13 +185,13 @@ resolve_urls = |line, platform_url, manual_url|
 contains = |value, needle| Str.split_on(value, needle).len() > 1
 
 expect render(
-	"= roc-fuzz 1.2.3\n\n== Use this release\n\n[source,roc]\n----\napp [target] { fuzz: platform \"{platform-url}\" }\n----\n\nManual: {manual-url}\n",
+	"= roc-star 1.2.3\n\n== Use this release\n\n[source,roc]\n----\napp [target] { star: platform \"{platform-url}\" }\n----\n\nManual: {manual-url}\n",
 	"https://example.test/1.2.3/hash.tar.zst",
 	"https://example.test/1.2.3/manual.pdf",
 ) == Ok(
-	"# roc-fuzz 1.2.3\n\n## Use this release\n\n```roc\napp [target] { fuzz: platform \"https://example.test/1.2.3/hash.tar.zst\" }\n```\n\nManual: https://example.test/1.2.3/manual.pdf\n",
+	"# roc-star 1.2.3\n\n## Use this release\n\n```roc\napp [target] { star: platform \"https://example.test/1.2.3/hash.tar.zst\" }\n```\n\nManual: https://example.test/1.2.3/manual.pdf\n",
 )
 
-expect render("= roc-fuzz 1.2.3\n\n[source,roc]\nnot-a-delimiter\n", "platform", "manual") == Err(MissingSourceBlockDelimiter)
-expect render("= roc-fuzz 1.2.3\n\n[source,roc]\n----\nbody", "platform", "manual") == Err(UnclosedSourceBlock)
-expect render("= roc-fuzz 1.2.3\n{platform-url}\n", "{platform-url}", "manual") == Err(UnresolvedReleaseUrl)
+expect render("= roc-star 1.2.3\n\n[source,roc]\nnot-a-delimiter\n", "platform", "manual") == Err(MissingSourceBlockDelimiter)
+expect render("= roc-star 1.2.3\n\n[source,roc]\n----\nbody", "platform", "manual") == Err(UnclosedSourceBlock)
+expect render("= roc-star 1.2.3\n{platform-url}\n", "{platform-url}", "manual") == Err(UnresolvedReleaseUrl)

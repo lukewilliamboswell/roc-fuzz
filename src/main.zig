@@ -1,4 +1,4 @@
-//! Native adapter for the self-contained roc-fuzz executable.
+//! Native adapter for the self-contained roc-star executable.
 
 const std = @import("std");
 const abi = @import("roc_platform_abi.zig");
@@ -43,7 +43,7 @@ const max_args = 256;
 
 var roc_host: abi.RocHost = undefined;
 var host_initialized = false;
-/// The application's target, built once by `roc_fuzz_build` in `initHost`.
+/// The application's target, built once by `roc_star_build` in `initHost`.
 /// The host owns one reference for the life of the process and lends Roc one
 /// more for each call; see `heldTarget`. Everything allocated while it is
 /// built is bookkeeping, so no input and no observation sees it.
@@ -70,7 +70,7 @@ var current_input_ptr: ?[*]const u8 = null;
 var current_input_len: usize = 0;
 var friendly_run_active = false;
 var leak_detection_enabled = true;
-var artifact_directory: []const u8 = ".roc-fuzz";
+var artifact_directory: []const u8 = ".roc-star";
 /// Standalone workers report a nonzero exit; libFuzzer workers save artifacts.
 var standalone_worker = false;
 
@@ -122,7 +122,7 @@ fn initHost() void {
     // samples already includes the target. A crash here ends the process
     // before the first command runs.
     building_target = true;
-    held_target = abi.roc_fuzz_build();
+    held_target = abi.roc_star_build();
     building_target = false;
 }
 
@@ -190,7 +190,7 @@ fn invalidMetric(err: anyerror) noreturn {
 }
 
 fn observationFailure(err: anyerror) noreturn {
-    writeErr("[roc-fuzz invalid observation] ");
+    writeErr("[roc-star invalid observation] ");
     writeErr(@errorName(err));
     writeErr("\n");
     finishRocFailure();
@@ -358,22 +358,22 @@ fn hostedForbidden(label: abi.RocStr) callconv(.c) void {
 }
 
 comptime {
-    @export(&hostedScopeStart, .{ .name = "roc_fuzz_scope_start", .visibility = .hidden });
-    @export(&hostedScopeFinish, .{ .name = "roc_fuzz_scope_finish", .visibility = .hidden });
-    @export(&hostedPrepareReturnBox, .{ .name = "roc_fuzz_prepare_return_box", .visibility = .hidden });
-    @export(&hostedScopeFinishReturn, .{ .name = "roc_fuzz_scope_finish_return", .visibility = .hidden });
-    @export(&hostedMark, .{ .name = "roc_fuzz_mark", .visibility = .hidden });
-    @export(&hostedBefore, .{ .name = "roc_fuzz_before", .visibility = .hidden });
-    @export(&hostedCount, .{ .name = "roc_fuzz_count", .visibility = .hidden });
-    @export(&hostedForbidden, .{ .name = "roc_fuzz_forbidden", .visibility = .hidden });
+    @export(&hostedScopeStart, .{ .name = "roc_star_scope_start", .visibility = .hidden });
+    @export(&hostedScopeFinish, .{ .name = "roc_star_scope_finish", .visibility = .hidden });
+    @export(&hostedPrepareReturnBox, .{ .name = "roc_star_prepare_return_box", .visibility = .hidden });
+    @export(&hostedScopeFinishReturn, .{ .name = "roc_star_scope_finish_return", .visibility = .hidden });
+    @export(&hostedMark, .{ .name = "roc_star_mark", .visibility = .hidden });
+    @export(&hostedBefore, .{ .name = "roc_star_before", .visibility = .hidden });
+    @export(&hostedCount, .{ .name = "roc_star_count", .visibility = .hidden });
+    @export(&hostedForbidden, .{ .name = "roc_star_forbidden", .visibility = .hidden });
 }
 
 comptime {
-    @export(&hostedAllocCount, .{ .name = "roc_fuzz_alloc_count", .visibility = .hidden });
-    @export(&hostedLiveAllocCount, .{ .name = "roc_fuzz_live_alloc_count", .visibility = .hidden });
-    @export(&hostedReallocCount, .{ .name = "roc_fuzz_realloc_count", .visibility = .hidden });
-    @export(&hostedDeallocCount, .{ .name = "roc_fuzz_dealloc_count", .visibility = .hidden });
-    @export(&hostedRequestedBytes, .{ .name = "roc_fuzz_requested_bytes", .visibility = .hidden });
+    @export(&hostedAllocCount, .{ .name = "roc_star_alloc_count", .visibility = .hidden });
+    @export(&hostedLiveAllocCount, .{ .name = "roc_star_live_alloc_count", .visibility = .hidden });
+    @export(&hostedReallocCount, .{ .name = "roc_star_realloc_count", .visibility = .hidden });
+    @export(&hostedDeallocCount, .{ .name = "roc_star_dealloc_count", .visibility = .hidden });
+    @export(&hostedRequestedBytes, .{ .name = "roc_star_requested_bytes", .visibility = .hidden });
 }
 
 pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
@@ -437,7 +437,7 @@ fn printFailureSuggestions() void {
     writeErr(executable_name);
     writeErr(" minimize ");
     writeErr(artifact);
-    writeErr(" .roc-fuzz/minimized-crash");
+    writeErr(" .roc-star/minimized-crash");
     writeErr(budget_flags);
     writeErr("\n\n");
 }
@@ -445,7 +445,7 @@ fn printFailureSuggestions() void {
 fn finishRocFailure() noreturn {
     perf.flushWitnesses();
     if (profile_command.current_name) |name| {
-        writeErr("[roc-fuzz profile] the input that failed: ");
+        writeErr("[roc-star profile] the input that failed: ");
         writeErr(name);
         writeErr("\n");
     }
@@ -470,17 +470,17 @@ fn makeInput(bytes: []const u8) abi.RocListWith(u8, false) {
 }
 
 fn printName() void {
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     writeOut(name.asSlice());
     name.decref(&roc_host);
 }
 
 fn prepareExamples(allocator: std.mem.Allocator) ![]const quality.Example {
-    const count = abi.roc_fuzz_example_count(heldTarget(), selected_target);
+    const count = abi.roc_star_example_count(heldTarget(), selected_target);
     if (count > 4096) return error.TooManyExamples;
     const examples = try allocator.alloc(quality.Example, @intCast(count));
     for (examples, 0..) |*example, index| {
-        const prepared = abi.roc_fuzz_example(heldTarget(), selected_target, @intCast(index));
+        const prepared = abi.roc_star_example(heldTarget(), selected_target, @intCast(index));
         defer prepared.decref(&roc_host);
         if (prepared.bytes.items().len > max_input_len) return error.ExampleTooLarge;
         example.* = .{
@@ -496,7 +496,7 @@ fn prepareExamples(allocator: std.mem.Allocator) ![]const quality.Example {
 fn loadGoals() void {
     if (goals_loaded) return;
     goals_loaded = true;
-    const names = abi.roc_fuzz_goals(heldTarget(), selected_target);
+    const names = abi.roc_star_goals(heldTarget(), selected_target);
     defer names.deinit(&roc_host);
     for (names.items()) |name| {
         // `Target.with_budget` declares budgets through the goal inventory
@@ -510,7 +510,7 @@ fn loadGoals() void {
 }
 
 fn budgetInventoryError(err: anyerror, name: []const u8) noreturn {
-    writeErr("roc-fuzz: invalid budget declared by Target.with_budget: ");
+    writeErr("roc-star: invalid budget declared by Target.with_budget: ");
     writeErr(name);
     writeErr(": ");
     writeErr(@errorName(err));
@@ -556,7 +556,7 @@ fn registerGoalCoverage() void {
 }
 
 fn showInput(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    const shown = abi.roc_fuzz_show(heldTarget(), selected_target, makeInput(input));
+    const shown = abi.roc_star_show(heldTarget(), selected_target, makeInput(input));
     defer shown.decref(&roc_host);
     return allocator.dupe(u8, shown.asSlice());
 }
@@ -613,16 +613,16 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
 
 /// One call into Roc, measured when a budget or search asked for costs.
 fn runInput(input: []const u8) perf.Measured {
-    if (!perf.enabled) return .{ .status = abi.roc_fuzz_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
+    if (!perf.enabled) return .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
     return perf.measuredRun(makeInput(input));
 }
 
 fn perfRunRoc(list: abi.RocListWith(u8, false)) u8 {
-    return abi.roc_fuzz_run(heldTarget(), selected_target, list);
+    return abi.roc_star_run(heldTarget(), selected_target, list);
 }
 
 fn perfTargetName(buffer: []u8) []const u8 {
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     defer name.decref(&roc_host);
     const len = @min(name.asSlice().len, buffer.len);
     @memcpy(buffer[0..len], name.asSlice()[0..len]);
@@ -642,7 +642,7 @@ fn profileCounters() profile_command.Counters {
 /// workers; see src/perf/profile_command.zig.
 fn dispatchProfile(argc: *c_int, argv: *[*][*:0]u8) void {
     if (argc.* < 2 or !std.mem.eql(u8, std.mem.span(argv.*[1]), "profile")) return;
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     var buffer: [1024]u8 = undefined;
     const len = @min(name.asSlice().len, buffer.len);
     @memcpy(buffer[0..len], name.asSlice()[0..len]);
@@ -660,9 +660,9 @@ fn dispatchProfile(argc: *c_int, argv: *[*][*:0]u8) void {
 }
 
 /// The bench kind of a suite member: its goal inventory carries
-/// `roc-fuzz-bench:workload` or `roc-fuzz-bench:scenario` (platform/Bench.roc).
+/// `roc-star-bench:workload` or `roc-star-bench:scenario` (platform/Bench.roc).
 fn benchKind(index: u64) ?bench_command.Kind {
-    const names = abi.roc_fuzz_goals(heldTarget(), index);
+    const names = abi.roc_star_goals(heldTarget(), index);
     defer names.deinit(&roc_host);
     for (names.items()) |name| {
         if (std.mem.eql(u8, name.asSlice(), bench_command.workload_goal)) return .workload;
@@ -672,17 +672,17 @@ fn benchKind(index: u64) ?bench_command.Kind {
 }
 
 fn benchTargetCount() u64 {
-    return abi.roc_fuzz_target_count(heldTarget());
+    return abi.roc_star_target_count(heldTarget());
 }
 
 fn benchName(allocator: std.mem.Allocator, index: u64) []const u8 {
-    const name = abi.roc_fuzz_name(heldTarget(), index);
+    const name = abi.roc_star_name(heldTarget(), index);
     defer name.decref(&roc_host);
     return allocator.dupe(u8, name.asSlice()) catch outOfMemory();
 }
 
 fn benchGoals(allocator: std.mem.Allocator, index: u64) []const []const u8 {
-    const names = abi.roc_fuzz_goals(heldTarget(), index);
+    const names = abi.roc_star_goals(heldTarget(), index);
     defer names.deinit(&roc_host);
     const out = allocator.alloc([]const u8, names.items().len) catch outOfMemory();
     for (names.items(), 0..) |name, i| out[i] = allocator.dupe(u8, name.asSlice()) catch outOfMemory();
@@ -755,7 +755,7 @@ fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
 }
 
 fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     var buffer: [1024]u8 = undefined;
     const len = name.asSlice().len;
     if (len > buffer.len) {
@@ -783,7 +783,7 @@ fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
 }
 
 fn printHelp() void {
-    writeOut("roc-fuzz: pure quality checks for ");
+    writeOut("roc-star: pure quality checks for ");
     printName();
     writeOut(
         \\
@@ -800,7 +800,7 @@ fn printHelp() void {
         \\  TARGET reduce-corpus INPUT OUTPUT  retain a coverage corpus
         \\  TARGET profile [PATH...] [--time=SECONDS] [--iterations=N] [--output=DIR] [--interval-us=N]
         \\                                     profile CPU, allocations and coverage over examples and a corpus
-        \\  TARGET cost [PATH...] [--runs=N]   measure the cost of saved inputs (default .roc-fuzz/worst)
+        \\  TARGET cost [PATH...] [--runs=N]   measure the cost of saved inputs (default .roc-star/worst)
         \\  TARGET bench [WORKLOAD...] [--time=SECONDS] [--output=DIR] [--serve]
         \\                                     measure Bench workloads: per-case statistics, profiles, growth
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls
@@ -810,7 +810,7 @@ fn printHelp() void {
         \\                      instructions, allocs, alloc-bytes, peak-live-bytes, realloc-moved-bytes,
         \\                      stack-bytes or ns, optionally METRIC-per-byte, or all
         \\  --per-byte          also maximize each metric per input byte
-        \\  --worst-dir=DIR     where the worst input per metric is kept (default: .roc-fuzz/worst)
+        \\  --worst-dir=DIR     where the worst input per metric is kept (default: .roc-star/worst)
         \\  --cost-feedback=off record the worst inputs without steering the search by cost
         \\  --max-METRIC=N, --max-METRIC-per-byte=N  fail any kept input that costs more
         \\  --per-byte-floor=N  per-byte costs divide by at least N bytes (default: 32)
@@ -903,7 +903,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
             pushArg(&count, original[next]);
             next += 1;
         } else {
-            pushArg(&count, mutableLiteral(".roc-fuzz/corpus"));
+            pushArg(&count, mutableLiteral(".roc-star/corpus"));
             using_default_corpus = true;
         }
         while (next < original_count) : (next += 1) {
@@ -948,8 +948,8 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
             }
         }
         if (using_default_corpus) {
-            _ = std.c.mkdir(".roc-fuzz", 0o755);
-            _ = std.c.mkdir(".roc-fuzz/corpus", 0o755);
+            _ = std.c.mkdir(".roc-star", 0o755);
+            _ = std.c.mkdir(".roc-star/corpus", 0o755);
         }
         pushCommonFuzzArgs(&count, artifact_directory);
         if (!has_bound) pushArg(&count, mutableLiteral("-max_total_time=60"));
@@ -982,7 +982,7 @@ fn selectionError(message: []const u8) noreturn {
 
 fn listTargets(count: u64) void {
     for (0..@intCast(count)) |index| {
-        const name = abi.roc_fuzz_name(heldTarget(), @intCast(index));
+        const name = abi.roc_star_name(heldTarget(), @intCast(index));
         writeOut(name.asSlice());
         // Only workloads carry a kind, so the names of other targets read
         // as before.
@@ -996,7 +996,7 @@ fn listTargets(count: u64) void {
 // The inherited name keeps the same property selected across supervisor,
 // replay, minimization and raw libFuzzer exec workers.
 fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
-    const count = abi.roc_fuzz_target_count(heldTarget());
+    const count = abi.roc_star_target_count(heldTarget());
     if (count == 0 or count > 4096) selectionError("invalid fuzz target inventory");
     var requested: ?[]const u8 = null;
     var list = false;
@@ -1026,7 +1026,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         std.c._exit(0);
     }
     if (requested == null) {
-        if (getenv("ROC_FUZZ_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
+        if (getenv("ROC_STAR_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
     }
     if (requested == null and count > 1) {
         if (output == 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "--help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "-h"))) {
@@ -1040,7 +1040,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (requested) |wanted| {
         var found = false;
         for (0..@intCast(count)) |index| {
-            const name = abi.roc_fuzz_name(heldTarget(), @intCast(index));
+            const name = abi.roc_star_name(heldTarget(), @intCast(index));
             defer name.decref(&roc_host);
             if (std.mem.eql(u8, wanted, name.asSlice())) {
                 if (found) selectionError("ambiguous fuzz target name");
@@ -1050,14 +1050,14 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         }
         if (!found) selectionError("unknown fuzz target name");
     }
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     defer name.decref(&roc_host);
     if (name.asSlice().len > selected_name.len - 1) selectionError("fuzz target name is too long");
     @memcpy(selected_name[0..name.asSlice().len], name.asSlice());
     selected_name[name.asSlice().len] = 0;
     const argument = std.fmt.bufPrint(&target_argument, "--target={s}", .{name.asSlice()}) catch selectionError("fuzz target name is too long");
     quality.setTargetArgument(argument);
-    if (setenv("ROC_FUZZ_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
+    if (setenv("ROC_STAR_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
 }
 
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
@@ -1108,7 +1108,7 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     }
     quality.healthFinish(status == 0);
     if (!engine.complete() or !engine.trace_rules_passed or (status == 0 and engine.region_count == 0)) {
-        writeErr("[roc-fuzz observation failure] invalid metrics, unfinished region or trace rule violation\n");
+        writeErr("[roc-star observation failure] invalid metrics, unfinished region or trace rule violation\n");
         finishRocFailure();
     }
     // A budget is judged, and a cost high-water mark recorded, only for a
@@ -1129,9 +1129,9 @@ fn reportLeak(leaked: u64) void {
     var buffer: [128]u8 = undefined;
     const message = std.fmt.bufPrint(
         &buffer,
-        "[roc-fuzz leak] {d} allocation(s) from this input were never freed\n",
+        "[roc-star leak] {d} allocation(s) from this input were never freed\n",
         .{leaked},
-    ) catch "[roc-fuzz leak] allocations from this input were never freed\n";
+    ) catch "[roc-star leak] allocations from this input were never freed\n";
     writeErr(message);
     finishRocFailure();
 }

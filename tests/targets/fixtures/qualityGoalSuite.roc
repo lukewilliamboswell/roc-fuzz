@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 # Each member of a suite declares its own goals and has its own outcome:
 # `reached` passes, and `unreached` declares a goal no input can reach, so it

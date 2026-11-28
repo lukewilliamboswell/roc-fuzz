@@ -19,7 +19,7 @@ import pf.Star
 ## attributes the cost to the overwrite itself rather than to reading the
 ## pre-built inputs.
 make_key : U64 -> Str
-make_key = |n| "roc-fuzz-dict-refcount-key-${U64.to_str(n)}"
+make_key = |n| "roc-star-dict-refcount-key-${U64.to_str(n)}"
 
 overwrite_cost! : U64 => U64
 overwrite_cost! = |n| {

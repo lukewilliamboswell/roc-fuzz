@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 ## Targets the `Iter` protocol paths that `Dict.iter`/`Dict.from_iter`
 ## (roc-lang/roc#10735) branch on. Entries carry a `255` sentinel key that

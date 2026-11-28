@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/lukewilliamboswell/roc-fuzz/refs/heads/trunk/docs/roc-fuzz-ci-report.schema.json",
-  "title": "roc-fuzz quality evidence report",
+  "$id": "https://raw.githubusercontent.com/lukewilliamboswell/roc-fuzz/refs/heads/trunk/docs/roc-star-ci-report.schema.json",
+  "title": "roc-star quality evidence report",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,7 +24,7 @@
   ],
   "properties": {
     "format": {
-      "const": "roc-fuzz-quality/2"
+      "const": "roc-star-quality/2"
     },
     "target": {
       "type": "string",
@@ -94,7 +94,7 @@
       "$ref": "#/$defs/preparation"
     },
     "metric_version": {
-      "const": "roc-fuzz-allocations/1"
+      "const": "roc-star-allocations/1"
     },
     "configuration": {
       "$ref": "#/$defs/configuration"

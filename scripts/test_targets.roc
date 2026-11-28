@@ -600,7 +600,7 @@ goal_witnesses! = |executable, directory, names| {
 	report : { format : Str, goals : { status : Str, inventory : List({ name : Str, first : { source : Str, input_path : Str } }) } }
 	report = Json.parse(Path.read_utf8!(Path.join(directory, "explored/report.json"))?)?
 	log = Path.read_utf8!(Path.join(directory, "explored/run.log"))?
-	if report.format != "roc-fuzz-quality/2" or report.goals.status != "reached" or report.goals.inventory.map(|goal| goal.name) != names {
+	if report.format != "roc-star-quality/2" or report.goals.status != "reached" or report.goals.inventory.map(|goal| goal.name) != names {
 		return Err(StepFailed("exploration reported the wrong goals"))
 	}
 	if !log.contains("Loaded 2 modules") or !log.contains(", ${names.len().to_str()} [0x") {

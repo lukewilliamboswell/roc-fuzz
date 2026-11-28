@@ -10,8 +10,8 @@ Writes src/perf/assets/:
   offline.html  the shell of the saved single-file report: index.html with
                 the module script replaced by a bootstrap that inflates the
                 app from base64 script elements. The host fills the
-                `<!--roc-fuzz:FILE-->` markers with the base64 of its own
-                embedded .gz assets and `<!--roc-fuzz:profile-->` with the
+                `<!--roc-star:FILE-->` markers with the base64 of its own
+                embedded .gz assets and `<!--roc-star:profile-->` with the
                 profile JSON, so the binary carries the app once;
   STAMP         what was embedded ("placeholder" when nothing was).
 
@@ -29,9 +29,9 @@ FILES = ["index.html", "app.wasm", "runtime.mjs", "startup.mjs", "environment.mj
 MODULES = ["runtime", "startup", "environment", "worker"]
 
 PLACEHOLDER_PAGE = b"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>roc-fuzz profile</title>
+<html lang="en"><head><meta charset="utf-8"><title>roc-star profile</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem}code{font:13px ui-monospace,monospace}</style></head>
-<body><h1>roc-fuzz profile</h1>
+<body><h1>roc-star profile</h1>
 <p>The report app is not embedded in this platform build. The target is
 still answering: the profile is at <a href="/api/profile"><code>/api/profile</code></a>.</p>
 <p>To embed the app, build it with <code>report/build.sh --embed</code> and rebuild the host.</p>
@@ -39,12 +39,12 @@ still answering: the profile is at <a href="/api/profile"><code>/api/profile</co
 """
 
 BOOT = """
-<script type="application/octet-stream" id="gz-runtime"><!--roc-fuzz:runtime.mjs--></script>
-<script type="application/octet-stream" id="gz-startup"><!--roc-fuzz:startup.mjs--></script>
-<script type="application/octet-stream" id="gz-environment"><!--roc-fuzz:environment.mjs--></script>
-<script type="application/octet-stream" id="gz-worker"><!--roc-fuzz:worker.mjs--></script>
-<script type="application/octet-stream" id="gz-wasm"><!--roc-fuzz:app.wasm--></script>
-<script type="application/json" id="report-profile"><!--roc-fuzz:profile--></script>
+<script type="application/octet-stream" id="gz-runtime"><!--roc-star:runtime.mjs--></script>
+<script type="application/octet-stream" id="gz-startup"><!--roc-star:startup.mjs--></script>
+<script type="application/octet-stream" id="gz-environment"><!--roc-star:environment.mjs--></script>
+<script type="application/octet-stream" id="gz-worker"><!--roc-star:worker.mjs--></script>
+<script type="application/octet-stream" id="gz-wasm"><!--roc-star:app.wasm--></script>
+<script type="application/json" id="report-profile"><!--roc-star:profile--></script>
 <script type="module">
   const t0 = performance.now();
   window.__reportTimings = { start: t0 };

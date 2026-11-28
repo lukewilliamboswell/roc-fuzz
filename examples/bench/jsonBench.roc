@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # A suite that keeps a correctness target and the workloads that measure the
 # same code side by side.
@@ -8,9 +8,9 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     ./json-bench bench "encode and parse numbers"
 #     ./json-bench --target=json-round-trip check
 
-import fuzz.Bench
-import fuzz.Fuzz
-import fuzz.Star
+import star.Bench
+import star.Fuzz
+import star.Star
 
 round_trip! : U64 => Fuzz.Outcome
 round_trip! = |input| {

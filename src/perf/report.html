@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>roc-fuzz profile</title>
+<title>roc-star profile</title>
 <style>
 :root {
   color-scheme: light;
@@ -157,7 +157,7 @@ svg .axisl { stroke: var(--axis); }
 var RF = (function () {
   'use strict';
   var KINDS = ['roc', 'platform', 'builtin', 'runtime', 'host', 'unknown'];
-  var KIND_LABEL = { roc: 'Your code', platform: 'roc-fuzz platform', builtin: 'Roc builtins', runtime: 'Roc runtime', host: 'Host / libFuzzer', unknown: 'Unknown' };
+  var KIND_LABEL = { roc: 'Your code', platform: 'roc-star platform', builtin: 'Roc builtins', runtime: 'Roc runtime', host: 'Host / libFuzzer', unknown: 'Unknown' };
   var PROFILE_ORDER = ['cpu', 'allocs', 'alloc_bytes', 'realloc_moved_bytes', 'peak_live_bytes', 'short_lived_allocs'];
   var PROFILE_LABEL = { cpu: 'CPU', allocs: 'Allocations', alloc_bytes: 'Allocated bytes', realloc_moved_bytes: 'Realloc moved', peak_live_bytes: 'Peak live bytes', short_lived_allocs: 'Short-lived allocs' };
   var METRIC_WORD = { ns: 'time', allocs: 'allocations', alloc_bytes: 'allocated bytes', peak_live_bytes: 'peak live bytes', realloc_moved_bytes: 'realloc-moved bytes', stack_bytes: 'stack use', edges: 'edges' };
@@ -1334,10 +1334,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = RF;
     var allocs = S.cur.profileMap.allocs; if (allocs && allocs.sum > 0) meta.appendChild(h('span', null, 'allocations ', h('b', null, RF.fmtInt(allocs.total))));
     if (raw.executable) meta.appendChild(h('span', { class: 'mono', title: 'executable' }, raw.executable));
     el.appendChild(h('header', { class: 'top' },
-      h('div', null, h('h1', null, h('span', { class: 'dim' }, 'roc-fuzz profile · '), raw.target || 'target'), meta),
+      h('div', null, h('h1', null, h('span', { class: 'dim' }, 'roc-star profile · '), raw.target || 'target'), meta),
       h('div', { class: 'actions' }, baseInput, h('button', { class: 'btn small', onclick: function () { baseInput.click(); } }, S.base ? 'Change baseline…' : 'Compare with…'), themeBtn)));
     if (!S.cur.debugInfo) el.appendChild(h('div', { class: 'banner', role: 'alert' }, h('b', null, 'No debug info. '), 'Your Roc functions appear as addresses. Rebuild with ', h('code', null, 'roc build --fuzz --debug'), ' for function names, lines and source coverage.'));
-    if (raw.schema && raw.schema !== 'roc-fuzz-profile/0') el.appendChild(h('div', { class: 'banner' }, 'This viewer was built for roc-fuzz-profile/0; the file says ', h('code', null, String(raw.schema)), '. Some views may be incomplete.'));
+    if (raw.schema && raw.schema !== 'roc-star-profile/0') el.appendChild(h('div', { class: 'banner' }, 'This viewer was built for roc-star-profile/0; the file says ', h('code', null, String(raw.schema)), '. Some views may be incomplete.'));
     var notes = Array.isArray(raw.notes) ? raw.notes.filter(function (n) { return n != null && n !== ''; }) : [];
     if (notes.length) el.appendChild(h('ul', { class: 'notes' }, notes.map(function (n) { return h('li', null, String(n)); })));
     return el;
@@ -1362,11 +1362,11 @@ if (typeof module !== 'undefined' && module.exports) module.exports = RF;
     var t0 = performance.now();
     views[S.tab](view);
     var dt = performance.now() - t0;
-    if (dt > 500 && window.console) console.info('roc-fuzz report: ' + S.tab + ' rendered in ' + dt.toFixed(0) + ' ms');
+    if (dt > 500 && window.console) console.info('roc-star report: ' + S.tab + ' rendered in ' + dt.toFixed(0) + ' ms');
   }
   function landing() {
     var input = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: function () { loadFile(input.files[0], false); } });
-    var drop = h('div', { class: 'drop' }, h('h1', { style: 'font-size:20px' }, 'roc-fuzz profile viewer'), h('p', null, 'No profile is embedded in this page. Drop a profile JSON here or '), input,
+    var drop = h('div', { class: 'drop' }, h('h1', { style: 'font-size:20px' }, 'roc-star profile viewer'), h('p', null, 'No profile is embedded in this page. Drop a profile JSON here or '), input,
       h('button', { class: 'btn', onclick: function () { input.click(); } }, 'Choose a file…'), S.loadError ? h('p', { style: 'color:var(--crit)' }, S.loadError) : null);
     app.appendChild(drop);
   }

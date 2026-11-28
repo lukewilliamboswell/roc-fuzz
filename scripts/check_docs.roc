@@ -33,7 +33,7 @@ cli_parser = Cli.assert_valid(
 			name: "check-docs",
 			version: "development",
 			authors: [],
-			description: "Validate that every public roc-fuzz API entry has generated documentation.",
+			description: "Validate that every public roc-star API entry has generated documentation.",
 			text_style: Plain,
 		},
 	),

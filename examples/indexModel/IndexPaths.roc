@@ -1,4 +1,4 @@
-import fuzz.Model
+import star.Model
 import IndexModel
 import ReadyIndex
 import SeededIndex

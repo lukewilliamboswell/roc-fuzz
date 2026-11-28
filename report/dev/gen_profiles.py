@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fabricate roc-fuzz-profile/0 JSON documents for exercising the report.
+"""Fabricate roc-star-profile/0 JSON documents for exercising the report.
 
 usage: gen_profiles.py OUTDIR
 Writes tiny, realistic, stress, nodebug and minimal profiles.
@@ -182,16 +182,16 @@ def make(seed, n_stacks, n_inputs, n_extra_app=0, debug=True, minimal=False, slo
     for p in profiles.values():
         p["total"] = sum(w for _, w in p["weights"])
 
-    doc = {"schema": "roc-fuzz-profile/0", "frames": b.frames, "stacks": stacks, "profiles": profiles}
+    doc = {"schema": "roc-star-profile/0", "frames": b.frames, "stacks": stacks, "profiles": profiles}
     if minimal:
         doc["profiles"] = {"cpu": profiles["cpu"]}
         return doc
     doc["target"] = name
-    doc["executable"] = "/Users/dev/project/.roc-fuzz/" + name
+    doc["executable"] = "/Users/dev/project/.roc-star/" + name
     doc["debug_info"] = debug
     runs = n_inputs * 40
     doc["workload"] = {"inputs": n_inputs, "iterations": 40, "runs": runs,
-                       "wall_ns": profiles["cpu"]["total"] * 250000, "source": ".roc-fuzz/corpus"}
+                       "wall_ns": profiles["cpu"]["total"] * 250000, "source": ".roc-star/corpus"}
     inputs = []
     slow = 1.3 if slowdown else 1.0
     for i in range(n_inputs):

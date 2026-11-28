@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # A workload with a planted quadratic bug: `scan` asks `comments_before` how
 # many `#` precede every escape, and that rescans the document from the start.
@@ -6,7 +6,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     roc build --debug examples/bench/escapeScan.roc --output=escape-scan
 #     ./escape-scan bench
 
-import fuzz.Bench
+import star.Bench
 
 backslash : U8
 backslash = 92

@@ -1,4 +1,4 @@
-//! Builds the "roc-fuzz-profile/0" model from raw profiler output: symbolize
+//! Builds the "roc-star-profile/0" model from raw profiler output: symbolize
 //! every distinct address, expand inlined chains, intern frames and stacks,
 //! join coverage with the line table, fit cost scaling, and emit JSON.
 
@@ -6,7 +6,7 @@ const std = @import("std");
 const capture = @import("capture.zig");
 const symbols = @import("symbols.zig");
 
-pub const schema = "roc-fuzz-profile/0";
+pub const schema = "roc-star-profile/0";
 
 /// Measured on four examples (queueModel, dictIterRoundTrip,
 /// stringSplitRoundTrip, jsonRoundTrip), same corpus, --fuzz vs plain build:

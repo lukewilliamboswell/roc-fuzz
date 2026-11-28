@@ -35,7 +35,7 @@ main! = |raw_args| {
 		"--output-directory",
 		".docs-out",
 		"--pdf-filename",
-		"roc-fuzz.pdf",
+		"roc-star.pdf",
 		"--docs-version",
 		OsStr.from_str(options.docs_version),
 		"--site-url",
@@ -47,7 +47,7 @@ main! = |raw_args| {
 	])?
 
 	site = Path.join(root, ".docs-out/site")
-	pdf = Path.join(root, ".docs-out/roc-fuzz.pdf")
+	pdf = Path.join(root, ".docs-out/roc-star.pdf")
 	ApiDocs.validate!(Path.join(site, "api"))?
 	Script.pass!("Documentation created in ${Path.display(site)}; PDF: ${Path.display(pdf)}")
 }

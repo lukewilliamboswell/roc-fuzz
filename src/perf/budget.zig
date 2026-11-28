@@ -5,10 +5,10 @@
 //! Budgets come from two places, both producing the same `Budget` values:
 //!
 //! * command-line limits, `--max-METRIC=N` and `--max-METRIC-per-byte=N`,
-//!   which reach every worker process through the `ROC_FUZZ_PERF`
+//!   which reach every worker process through the `ROC_STAR_PERF`
 //!   environment variable (see search.zig `configure`);
 //! * `Target.with_budget` in Roc, which travels to the host through the goal
-//!   inventory as names with the reserved prefix `roc-fuzz-budget:` (no
+//!   inventory as names with the reserved prefix `roc-star-budget:` (no
 //!   change to the generated ABI; see `parseDeclared`).
 //!
 //! A per-byte budget divides the cost by `max(input length, floor)`, so a tiny
@@ -19,7 +19,7 @@ const metrics = @import("search.zig");
 
 pub const Metric = metrics.Metric;
 pub const max_budgets = 32;
-pub const declared_prefix = "roc-fuzz-budget:";
+pub const declared_prefix = "roc-star-budget:";
 
 pub const Source = enum { command_line, declared };
 
@@ -134,18 +134,18 @@ pub fn describe(buffer: []u8, v: Violation) []const u8 {
     var flag_buffer: [96]u8 = undefined;
     const runs: []const u8 = if (v.runs > 1) ", minimum of 5 runs" else "";
     if (v.budget.per_byte) {
-        return std.fmt.bufPrint(buffer, "[roc-fuzz budget exceeded] {s} per byte: measured {d:.1} ({d} over {d} bytes{s}{s}), budget {d} ({s}, {s})\n", .{
+        return std.fmt.bufPrint(buffer, "[roc-star budget exceeded] {s} per byte: measured {d:.1} ({d} over {d} bytes{s}{s}), budget {d} ({s}, {s})\n", .{
             metrics.metricFlag(v.budget.metric),                                                           v.measured,
             @as(u64, @intFromFloat(v.measured * @as(f64, @floatFromInt(@max(v.length, per_byte_floor))))), v.length,
             if (v.length < per_byte_floor) " charged at the per-byte floor" else "",                       runs,
             v.budget.limit,                                                                                flag(&flag_buffer, v.budget),
             if (v.budget.source == .declared) "declared by Target.with_budget" else "command line",
-        }) catch "[roc-fuzz budget exceeded]\n";
+        }) catch "[roc-star budget exceeded]\n";
     }
-    return std.fmt.bufPrint(buffer, "[roc-fuzz budget exceeded] {s}: measured {d:.0} ({d}-byte input{s}), budget {d} ({s}, {s})\n", .{
+    return std.fmt.bufPrint(buffer, "[roc-star budget exceeded] {s}: measured {d:.0} ({d}-byte input{s}), budget {d} ({s}, {s})\n", .{
         metrics.metricFlag(v.budget.metric),                                                    v.measured, v.length, runs, v.budget.limit, flag(&flag_buffer, v.budget),
         if (v.budget.source == .declared) "declared by Target.with_budget" else "command line",
-    }) catch "[roc-fuzz budget exceeded]\n";
+    }) catch "[roc-star budget exceeded]\n";
 }
 
 /// Command-line budgets as flags, for a replay suggestion.
@@ -168,9 +168,9 @@ test "budget flags parse, replace and describe" {
     try std.testing.expect(try parseFlag("--max-allocs=50"));
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectEqual(@as(u64, 50), list[1].limit);
-    try std.testing.expect(try parseDeclared("roc-fuzz-budget:max-allocs=7"));
+    try std.testing.expect(try parseDeclared("roc-star-budget:max-allocs=7"));
     try std.testing.expectEqual(@as(u64, 50), list[1].limit);
-    try std.testing.expect(try parseDeclared("roc-fuzz-budget:max-stack-bytes=4096"));
+    try std.testing.expect(try parseDeclared("roc-star-budget:max-stack-bytes=4096"));
     try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expectError(error.UnknownBudgetMetric, parseFlag("--max-bogus=1"));
     count = 0;

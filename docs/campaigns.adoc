@@ -110,7 +110,7 @@ still holds an input for every goal the original reached.
 Keep valuable seeds and fixed crash inputs with the target in version
 control. Use a deliberate directory such as `fuzz/corpus/<target>/`,
 document why each seed matters, and replay it in tests. Generated
-`.roc-fuzz/` directories are ignored at every depth; keep evolving
+`.roc-star/` directories are ignored at every depth; keep evolving
 campaign corpora in local storage or CI caches, and preserve findings as
 CI artifacts until reduced to regressions. Run them after code changes
 so the target does not silently stop compiling or exercising the
@@ -144,7 +144,7 @@ Coverage feedback tells the engine which inputs explore new behavior; it
 does not tell the runner whether a result is correct. The property in
 the target is the correctness oracle.
 
-roc-fuzz saves explicit Roc `crash` and failed `expect` calls, per-input
+roc-star saves explicit Roc `crash` and failed `expect` calls, per-input
 timeouts, and process memory-limit failures. A wrong answer that does
 not break the target's property is invisible to the fuzzer, which is why
 choosing a strong property matters more than simply calling the function

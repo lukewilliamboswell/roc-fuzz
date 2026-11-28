@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>roc-fuzz report</title>
+    <title>roc-star report</title>
     <style>
       :root {
         --bg: #fbfaf8; --panel: #ffffff; --ink: #1d1b19; --muted: #6b6560; --line: #e4e0db;
@@ -190,12 +190,12 @@
     <div id="app" data-roc-picture></div>
     <noscript><p>JavaScript is needed to view this report.</p></noscript>
     
-<script type="application/octet-stream" id="gz-runtime"><!--roc-fuzz:runtime.mjs--></script>
-<script type="application/octet-stream" id="gz-startup"><!--roc-fuzz:startup.mjs--></script>
-<script type="application/octet-stream" id="gz-environment"><!--roc-fuzz:environment.mjs--></script>
-<script type="application/octet-stream" id="gz-worker"><!--roc-fuzz:worker.mjs--></script>
-<script type="application/octet-stream" id="gz-wasm"><!--roc-fuzz:app.wasm--></script>
-<script type="application/json" id="report-profile"><!--roc-fuzz:profile--></script>
+<script type="application/octet-stream" id="gz-runtime"><!--roc-star:runtime.mjs--></script>
+<script type="application/octet-stream" id="gz-startup"><!--roc-star:startup.mjs--></script>
+<script type="application/octet-stream" id="gz-environment"><!--roc-star:environment.mjs--></script>
+<script type="application/octet-stream" id="gz-worker"><!--roc-star:worker.mjs--></script>
+<script type="application/octet-stream" id="gz-wasm"><!--roc-star:app.wasm--></script>
+<script type="application/json" id="report-profile"><!--roc-star:profile--></script>
 <script type="module">
   const t0 = performance.now();
   window.__reportTimings = { start: t0 };

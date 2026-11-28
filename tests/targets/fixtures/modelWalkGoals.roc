@@ -1,6 +1,6 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Model
+import star.Model
 
 # A walk target whose declared example, made from a trace, reaches every goal
 # of the machine, so `check` and every campaign pass with all goals reached.

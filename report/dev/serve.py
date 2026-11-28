@@ -8,7 +8,7 @@ it serves report/dist/ and answers the report's API from a fixture profile.
 
 API (what the real target would implement):
     GET  /api/info                    {live, target, search_metrics, searcher_note, ..}
-    GET  /api/profile                 the profile model (roc-fuzz-profile/0)
+    GET  /api/profile                 the profile model (roc-star-profile/0)
     GET  /api/input?name=NAME         {name, size, show, hex, metrics:{..}, note}
     POST /api/profile {inputs:[..]}   a fresh profile of just those inputs
     POST /api/search {metric,seconds} start a worst-case search -> progress

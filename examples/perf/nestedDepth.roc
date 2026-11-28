@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # Planted performance bug: a recursive-descent reader of nested brackets
 # with no depth limit. Its stack grows with the nesting depth of the input,
@@ -8,7 +8,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     roc build --fuzz examples/perf/nestedDepth.roc --output=nested-depth
 #     ./nested-depth explore --maximize=stack-bytes --time=30
 
-import fuzz.Fuzz
+import star.Fuzz
 
 open : U8
 open = 91

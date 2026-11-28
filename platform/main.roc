@@ -1,42 +1,43 @@
-## A platform for testing Roc code: typed, coverage-guided fuzz targets with a
-## self-contained libFuzzer runner, state machines searched and fuzzed with
-## `Model`, proofs about fixed-width integer arithmetic with `Solve`, and
-## benchmark workloads that `TARGET bench` measures with `Bench`. Start with the
-## `Fuzz` module for fuzz targets. `Star` is the utility module every kind of
-## target shares: suites, measured regions, allocation counters and assertions,
-## and trace events and rules. `Target` is the value a target expression makes,
-## and its `with_goals` declares what a campaign must reach. `Arbitrary` is an
-## advanced interface for custom generators.
-platform "roc-fuzz"
+## roc-star, a toolbox for the correctness and performance of Roc code: typed,
+## coverage-guided fuzz targets with a self-contained libFuzzer runner, state
+## machines searched and fuzzed with `Model`, proofs about fixed-width integer
+## arithmetic with `Solve`, and benchmark workloads that `TARGET bench`
+## measures with `Bench`. Start with the `Fuzz` module for fuzz targets. `Star`
+## is the utility module every kind of target shares: suites, measured regions,
+## allocation counters and assertions, and trace events and rules. `Target` is
+## the value a target expression makes, and its `with_goals` declares what a
+## campaign must reach. `Arbitrary` is an advanced interface for custom
+## generators.
+platform "roc-star"
 	requires {
 		target : Target
 	}
 	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Star, Target]
 	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
 	provides {
-		"roc_fuzz_build": build_for_host,
-		"roc_fuzz_example": example_for_host,
-		"roc_fuzz_example_count": example_count_for_host,
-		"roc_fuzz_goals": goals_for_host,
-		"roc_fuzz_name": name_for_host,
-		"roc_fuzz_run": run_for_host!,
-		"roc_fuzz_show": show_for_host,
-		"roc_fuzz_target_count": target_count_for_host,
+		"roc_star_build": build_for_host,
+		"roc_star_example": example_for_host,
+		"roc_star_example_count": example_count_for_host,
+		"roc_star_goals": goals_for_host,
+		"roc_star_name": name_for_host,
+		"roc_star_run": run_for_host!,
+		"roc_star_show": show_for_host,
+		"roc_star_target_count": target_count_for_host,
 	}
 	hosted {
-		"roc_fuzz_alloc_count": Star.alloc_count!,
-		"roc_fuzz_before": Star.before!,
-		"roc_fuzz_count": Star.count!,
-		"roc_fuzz_dealloc_count": Star.dealloc_count!,
-		"roc_fuzz_forbidden": Star.forbidden!,
-		"roc_fuzz_live_alloc_count": Star.live_alloc_count!,
-		"roc_fuzz_mark": Star.mark!,
-		"roc_fuzz_prepare_return_box": Star.prepare_return_box!,
-		"roc_fuzz_realloc_count": Star.realloc_count!,
-		"roc_fuzz_requested_bytes": Star.requested_bytes!,
-		"roc_fuzz_scope_finish": Star.scope_finish!,
-		"roc_fuzz_scope_finish_return": Star.scope_finish_return!,
-		"roc_fuzz_scope_start": Star.scope_start!,
+		"roc_star_alloc_count": Star.alloc_count!,
+		"roc_star_before": Star.before!,
+		"roc_star_count": Star.count!,
+		"roc_star_dealloc_count": Star.dealloc_count!,
+		"roc_star_forbidden": Star.forbidden!,
+		"roc_star_live_alloc_count": Star.live_alloc_count!,
+		"roc_star_mark": Star.mark!,
+		"roc_star_prepare_return_box": Star.prepare_return_box!,
+		"roc_star_realloc_count": Star.realloc_count!,
+		"roc_star_requested_bytes": Star.requested_bytes!,
+		"roc_star_scope_finish": Star.scope_finish!,
+		"roc_star_scope_finish_return": Star.scope_finish_return!,
+		"roc_star_scope_start": Star.scope_start!,
 	}
 	targets: {
 		inputs_dir: "targets/",

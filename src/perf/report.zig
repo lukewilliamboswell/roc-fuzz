@@ -1,5 +1,5 @@
 //! Profile report: a self-contained HTML viewer, folded stacks for other
-//! tools, and a terminal summary. Everything reads the "roc-fuzz-profile/0"
+//! tools, and a terminal summary. Everything reads the "roc-star-profile/0"
 //! JSON model, so the report never depends on how the profile was captured.
 
 const std = @import("std");
@@ -561,7 +561,7 @@ pub fn printSummary(profile_json: []const u8) void {
     const style = Style{ .color = std.c.isatty(1) != 0 and std.c.getenv("NO_COLOR") == null };
     var out = Out{ .arena = arena };
     summarize(arena, &out, style, profile_json) catch |err| {
-        out.print("roc-fuzz: could not summarise the profile ({s})\n", .{@errorName(err)});
+        out.print("roc-star: could not summarise the profile ({s})\n", .{@errorName(err)});
     };
     writeFd(1, out.buf.items);
 }
@@ -574,7 +574,7 @@ fn summarize(arena: Allocator, out: *Out, st: Style, json: []const u8) !void {
     var b3: [64]u8 = undefined;
     var lb: [256]u8 = undefined;
 
-    out.print("{s}roc-fuzz profile{s}  {s}\n", .{ st.bold(), st.reset(), string(field(v, "target")) orelse "(unnamed target)" });
+    out.print("{s}roc-star profile{s}  {s}\n", .{ st.bold(), st.reset(), string(field(v, "target")) orelse "(unnamed target)" });
     if (field(v, "workload")) |w| {
         out.raw("  workload  ");
         if (number(field(w, "inputs"))) |x| out.print("{s} inputs ", .{fmtCount(&b1, x)});
@@ -840,7 +840,7 @@ test "folded stacks join frame names root first and sum duplicates" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const json =
-        \\{"schema":"roc-fuzz-profile/0","frames":[{"name":"main","module":"main","line":1,"kind":"platform"},{"name":"a;b","module":"App","line":2,"kind":"roc"}],
+        \\{"schema":"roc-star-profile/0","frames":[{"name":"main","module":"main","line":1,"kind":"platform"},{"name":"a;b","module":"App","line":2,"kind":"roc"}],
         \\"stacks":[[0,1],[0],[0,1]],"profiles":{"cpu":{"unit":"samples","weights":[[0,3],[1,2],[0,4],[2,5]]}}}
     ;
     const model = try loadModel(arena, json);

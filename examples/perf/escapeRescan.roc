@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # Planted performance bug: a scanner that, at every `\u` escape, re-reads
 # everything before it to check that it is not inside a comment. Most inputs
@@ -8,7 +8,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     roc build --fuzz examples/perf/escapeRescan.roc --output=escape-rescan
 #     ./escape-rescan explore --maximize=instructions --per-byte --time=30
 
-import fuzz.Fuzz
+import star.Fuzz
 
 backslash : U8
 backslash = 92

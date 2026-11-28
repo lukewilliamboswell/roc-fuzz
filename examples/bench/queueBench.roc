@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # The two-list queue of examples/queueModel.roc, with its model target and
 # two workloads in one suite.
@@ -7,10 +7,10 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     ./queue-bench bench
 #     ./queue-bench --target=queue check
 
-import fuzz.Bench
-import fuzz.Fuzz
-import fuzz.Star
-import fuzz.Model
+import star.Bench
+import star.Fuzz
+import star.Star
+import star.Model
 
 Queue : { front : List(U8), back : List(U8) }
 

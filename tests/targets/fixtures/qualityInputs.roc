@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 ## Nominal inputs explicitly opt into binary parsing and encoding. Generation
 ## is a bias; the same precondition below validates both decoded and generated

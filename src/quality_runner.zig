@@ -6,11 +6,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
-pub const worker_format = "roc-fuzz-worker/1";
-pub const baseline_format = "roc-fuzz-baseline/1";
-pub const report_format = "roc-fuzz-quality/2";
-pub const preparation_format = "roc-fuzz-examples/1";
-pub const metric_version = "roc-fuzz-allocations/1";
+pub const worker_format = "roc-star-worker/1";
+pub const baseline_format = "roc-star-baseline/1";
+pub const report_format = "roc-star-quality/2";
+pub const preparation_format = "roc-star-examples/1";
+pub const metric_version = "roc-star-allocations/1";
 pub const max_input_len = 2 * 1024 * 1024;
 /// Keep equal to the host's goal inventory capacity.
 pub const max_goals = 1024;
@@ -191,7 +191,7 @@ fn writeFd(fd: c_int, bytes: []const u8) void {
 }
 
 fn fail(message: []const u8) noreturn {
-    writeFd(2, "roc-fuzz: ");
+    writeFd(2, "roc-star: ");
     writeFd(2, message);
     writeFd(2, "\n");
     std.c._exit(2);
@@ -459,12 +459,12 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
         const count: usize = @intCast(got);
         const bytes = buffer[0 .. kept + count];
         const markers = .{
-            .{ "[roc-fuzz invalid observation]", "invalid_observation" },
-            .{ "[roc-fuzz observation failure]", "invalid_observation" },
-            .{ "[roc-fuzz budget exceeded]", "performance_budget" },
+            .{ "[roc-star invalid observation]", "invalid_observation" },
+            .{ "[roc-star observation failure]", "invalid_observation" },
+            .{ "[roc-star budget exceeded]", "performance_budget" },
             .{ "[roc crashed]", "roc_crash" },
             .{ "[roc expect failed]", "assertion" },
-            .{ "[roc-fuzz leak]", "leak" },
+            .{ "[roc-star leak]", "leak" },
             .{ "out-of-memory", "oom" },
             .{ "out of memory", "oom" },
             .{ "rss_limit", "oom" },
@@ -713,7 +713,7 @@ fn performanceOptions(allocator: Allocator) ![]const []const u8 {
 /// Where a worst-case search left its summary, when this campaign ran one.
 fn worstCaseSummary(allocator: Allocator, options: []const []const u8) !?[]const u8 {
     var searching = false;
-    var directory: []const u8 = ".roc-fuzz/worst";
+    var directory: []const u8 = ".roc-star/worst";
     for (options) |option| {
         if (std.mem.startsWith(u8, option, "--maximize=") or std.mem.startsWith(u8, option, "--max-growth=")) searching = true;
         if (valueAfter(option, "--worst-dir=")) |value| directory = value;
@@ -750,7 +750,7 @@ const Options = struct {
     detailed: bool = false,
     no_detect_leaks: bool = false,
     allow_unreached_goals: bool = false,
-    corpus: []const u8 = ".roc-fuzz/corpus",
+    corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
     time_seconds: ?u64 = null,
@@ -883,7 +883,7 @@ fn pathsOverlap(allocator: Allocator, left: []const u8, right: []const u8) !bool
 }
 
 fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
-    const path = override orelse try std.fmt.allocPrint(allocator, ".roc-fuzz/reports/{d}-{d}", .{ std.c.getpid(), monotonicMilliseconds() });
+    const path = override orelse try std.fmt.allocPrint(allocator, ".roc-star/reports/{d}-{d}", .{ std.c.getpid(), monotonicMilliseconds() });
     if (override != null) {
         var dir = std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -1232,7 +1232,7 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     const path = try std.fs.path.join(allocator, &.{ report_dir, "report.json" });
     try atomicWrite(allocator, path, try json(allocator, report));
     const summary_path = try std.fs.path.join(allocator, &.{ report_dir, "summary.md" });
-    const summary = try std.fmt.allocPrint(allocator, "# roc-fuzz: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, try goalSummary(allocator, report.goals) });
+    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, try goalSummary(allocator, report.goals) });
     try atomicWrite(allocator, summary_path, summary);
 }
 
@@ -1613,7 +1613,7 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
         if (result.timed_out) if (readFile(allocator, staged_output, max_input_len)) |partial| {
             if (partial.len < original.len) {
                 try atomicWrite(allocator, output, partial);
-                writeFd(2, try std.fmt.allocPrint(allocator, "roc-fuzz: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}; replay it to confirm\n", .{ partial.len, original.len, output }));
+                writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}; replay it to confirm\n", .{ partial.len, original.len, output }));
                 return 0;
             }
         } else |_| {};

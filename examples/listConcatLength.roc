@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 ## `input` is aliased (passed as both arguments), so `List.concat` must
 ## allocate a fresh backing buffer rather than reusing either argument's.

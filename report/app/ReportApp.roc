@@ -12,7 +12,7 @@ import Fmt
 import Stats
 import Detail
 
-## The roc-fuzz profile report. The page is served by the fuzz target
+## The roc-star profile report. The page is served by the fuzz target
 ## itself (`TARGET profile --serve`), or by `report/dev/serve.py` during
 ## development: it loads the profile model from `GET /api/profile` and asks
 ## the running target for more (`GET /api/input`, `POST /api/profile`).
@@ -156,7 +156,7 @@ ReportApp := [Report].{
 	## A document is a bench report or a profile by its `schema`.
 	decoded : List(U8) -> List(Engine.Write(_))
 	decoded = |bytes|
-		if ReportApp.schema_is(bytes, "roc-fuzz-bench/") {
+		if ReportApp.schema_is(bytes, "roc-star-bench/") {
 			match Bench.decode(bytes) {
 				Ok(m) => ReportApp.bench_loaded(BenchView.prepare(m))
 				Err(why) => [ReportApp.cell_set.doc.set(Failed(why))]
@@ -361,7 +361,7 @@ ReportApp := [Report].{
 				Engine.element(
 					"h1",
 					[],
-					[Engine.text_s(doc.map(|m| if (m.target.is_empty()) "roc-fuzz profile" else "${m.target} — roc-fuzz profile"))],
+					[Engine.text_s(doc.map(|m| if (m.target.is_empty()) "roc-star profile" else "${m.target} — roc-star profile"))],
 				),
 				Html.p_s(doc.map(ReportApp.workload_text), [Engine.class("workload"), Engine.test_id("workload")]),
 				Html.p_s(doc.map(|m| m.executable), [Engine.class("muted mono")]),
@@ -1371,7 +1371,7 @@ ReportApp := [Report].{
 		"Bench report",
 		"header",
 		[
-			Engine.element("h1", [], [Engine.text_s(p.map(|x| if (x.model.target.is_empty()) "roc-fuzz bench" else "${x.model.target} — roc-fuzz bench"))]),
+			Engine.element("h1", [], [Engine.text_s(p.map(|x| if (x.model.target.is_empty()) "roc-star bench" else "${x.model.target} — roc-star bench"))]),
 			Html.p_s(p.map(|x| x.model.executable), [Engine.class("muted mono")]),
 			Engine.when(
 				p.map(|x| x.model.instrumented),

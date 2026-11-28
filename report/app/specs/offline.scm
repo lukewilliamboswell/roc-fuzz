@@ -1,6 +1,6 @@
 (test "A saved report says the target is not running, hides search and re-profiling, and shows an input's metrics from the profile"
   (steps
-    (stub-http "profile" :url "/api/profile" :status 200 :body "{\"schema\":\"roc-fuzz-profile/0\",\"target\":\"json-round-trip\",\"debug_info\":true,\"frames\":[{\"name\":\"main\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"name\":\"test!\",\"module\":\"app\",\"line\":2,\"kind\":\"roc\"}],\"stacks\":[[0,1]],\"profiles\":{\"cpu\":{\"unit\":\"samples\",\"total\":4,\"weights\":[[0,4]]}},\"inputs\":[{\"name\":\"corpus/a\",\"size\":3,\"accepted\":true,\"ns\":480},{\"name\":\"corpus/b\",\"size\":9,\"accepted\":false,\"ns\":900}]}")
+    (stub-http "profile" :url "/api/profile" :status 200 :body "{\"schema\":\"roc-star-profile/0\",\"target\":\"json-round-trip\",\"debug_info\":true,\"frames\":[{\"name\":\"main\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"name\":\"test!\",\"module\":\"app\",\"line\":2,\"kind\":\"roc\"}],\"stacks\":[[0,1]],\"profiles\":{\"cpu\":{\"unit\":\"samples\",\"total\":4,\"weights\":[[0,4]]}},\"inputs\":[{\"name\":\"corpus/a\",\"size\":3,\"accepted\":true,\"ns\":480},{\"name\":\"corpus/b\",\"size\":9,\"accepted\":false,\"ns\":900}]}")
     (run-effect 1)
     (stub-http "info" :url "/api/info" :status 503 :body "{\"error\":\"This is a saved report: the target is not running.\",\"offline\":true}")
     (run-effect 2)

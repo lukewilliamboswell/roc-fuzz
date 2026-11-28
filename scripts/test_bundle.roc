@@ -23,7 +23,7 @@ main! = |raw_args| {
 		Exit => return Ok({})
 	}
 	bundle = Path.absolute!(bundle_path)?
-	suite_root = Script.env_path_or!("ROC_FUZZ_SUITE_ROOT", Path.utf8("."))?
+	suite_root = Script.env_path_or!("ROC_STAR_SUITE_ROOT", Path.utf8("."))?
 	filename = smoke_test!(bundle, suite_root)?
 	Script.pass!("Bundle smoke test passed: ${filename}")
 }

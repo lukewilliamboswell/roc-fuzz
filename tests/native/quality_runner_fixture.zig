@@ -11,14 +11,14 @@ fn env(name: [*:0]const u8) []const u8 {
 }
 
 fn modeIs(expected: []const u8) bool {
-    return std.mem.eql(u8, env("ROCFUZZ_FIXTURE_CASE"), expected);
+    return std.mem.eql(u8, env("ROCSTAR_FIXTURE_CASE"), expected);
 }
 
 /// Goal cases declare three goals: the first example reaches `left`, the
 /// second `right`, and only exploration can reach `far`. In `goals-reject` the
 /// adapter reports goals for inputs it rejects, which must not count.
 fn goalMode() bool {
-    return std.mem.startsWith(u8, env("ROCFUZZ_FIXTURE_CASE"), "goals");
+    return std.mem.startsWith(u8, env("ROCSTAR_FIXTURE_CASE"), "goals");
 }
 
 fn goals(allocator: Allocator) ![]const []const u8 {
@@ -43,7 +43,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     _ = capture;
     call_count += 1;
     if (call_count != 1) return error.WorkerReused;
-    const count_path = env("ROCFUZZ_FIXTURE_COUNT");
+    const count_path = env("ROCSTAR_FIXTURE_COUNT");
     if (count_path.len != 0) {
         const path = try allocator.dupeSentinel(u8, count_path, 0);
         const file = std.c.fopen(path.ptr, "ab") orelse return error.CannotOpenCountFile;
@@ -57,7 +57,7 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
     quality.healthObservationReady();
     const first = std.mem.eql(u8, input, "one");
     if (modeIs("mixed-failures") or (first and (modeIs("assertion") or modeIs("roc-crash") or modeIs("leak") or modeIs("oom")))) {
-        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc crashed] out of memory\n" else "[roc-fuzz leak] fixture leak\n";
+        const message: []const u8 = if (modeIs("assertion") or (modeIs("mixed-failures") and !first)) "[roc expect failed] fixture assertion\n" else if (modeIs("roc-crash")) "[roc crashed] fixture panic\n" else if (modeIs("oom")) "[roc crashed] out of memory\n" else "[roc-star leak] fixture leak\n";
         _ = std.c.write(2, message.ptr, message.len);
         std.c._exit(1);
     }

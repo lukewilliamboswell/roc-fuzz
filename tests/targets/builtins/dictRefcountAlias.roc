@@ -47,7 +47,7 @@ key_gen = Fuzz.map(Fuzz.u64_in(0, key_space - 1), |n| U64.to_u16_wrap(n))
 ## Padded well past the 24-byte small-string boundary so the key is heap
 ## allocated and therefore refcounted.
 make_key : U16 -> Str
-make_key = |n| "roc-fuzz-dict-refcount-key-${U16.to_str(n)}"
+make_key = |n| "roc-star-dict-refcount-key-${U16.to_str(n)}"
 
 make_value : U16, U8 -> List(U8)
 make_value = |n, size| {

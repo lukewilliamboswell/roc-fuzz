@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # Prototype of an authored workload: the input is a size, the examples are the
 # sizes to run, and the body builds a stressful document of that size.
@@ -6,8 +6,8 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     roc build --debug examples/perf/escapeWorkload.roc --output=escape-workload
 #     ./escape-workload profile
 
-import fuzz.Fuzz
-import fuzz.Star
+import star.Fuzz
+import star.Star
 
 backslash : U8
 backslash = 92

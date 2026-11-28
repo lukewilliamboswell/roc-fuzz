@@ -1,7 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Model
+import star.Fuzz
+import star.Model
 
 # A step target: one step from each generated count. Every count the
 # generator makes keeps the rules, and the declared example, the top count,

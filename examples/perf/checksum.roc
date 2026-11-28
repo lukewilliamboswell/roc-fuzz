@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # Control: no planted performance bug. One pass over the input, no
 # allocation beyond the input itself; every input costs the same per byte.
@@ -8,7 +8,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     roc build --fuzz examples/perf/checksum.roc --output=checksum
 #     ./checksum explore --maximize=instructions --per-byte --time=30
 
-import fuzz.Fuzz
+import star.Fuzz
 
 ## Fletcher-16 over the input.
 fletcher : List(U8) -> U64

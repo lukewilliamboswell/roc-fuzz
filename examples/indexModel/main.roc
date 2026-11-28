@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # A model of real code, checked two ways. Read `IndexModel.roc` first, then
 # `IndexPaths.roc`.
@@ -21,8 +21,8 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 # breaks no rule, reaches about 30 goals, and is `inconclusive`; or build
 # the machine from `SeededIndex.empty()` and the campaign is a finding.
 
-import fuzz.Fuzz
-import fuzz.Model
+import star.Fuzz
+import star.Model
 import IndexModel
 import IndexPaths
 import ReadyIndex

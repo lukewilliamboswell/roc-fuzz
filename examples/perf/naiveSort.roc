@@ -1,4 +1,4 @@
-app [target] { fuzz: platform "../../platform/main.roc" }
+app [target] { star: platform "../../platform/main.roc" }
 
 # Planted performance bug: a quicksort that takes the first element as its
 # pivot and puts equal elements on one side. Random bytes sort in about
@@ -8,7 +8,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     roc build --fuzz examples/perf/naiveSort.roc --output=naive-sort
 #     ./naive-sort explore --maximize=instructions --per-byte --time=30
 
-import fuzz.Fuzz
+import star.Fuzz
 
 sort : List(U8) -> List(U8)
 sort = |items| match items {

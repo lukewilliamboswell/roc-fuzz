@@ -29,7 +29,7 @@ pub const list = [_]Asset{
     .{ .path = "/worker.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/worker.mjs.gz") },
 };
 
-/// The saved report's page with `<!--roc-fuzz:FILE-->` markers.
+/// The saved report's page with `<!--roc-star:FILE-->` markers.
 const offline_shell: []const u8 = @embedFile("assets/offline.html");
 
 /// The asset for a request path ("/" is the page); only these are served.
@@ -45,7 +45,7 @@ pub fn totalBytes() usize {
     return n;
 }
 
-const marker_open = "<!--roc-fuzz:";
+const marker_open = "<!--roc-star:";
 const marker_close = "-->";
 
 /// The single-file report: the shell with the embedded app as base64 and

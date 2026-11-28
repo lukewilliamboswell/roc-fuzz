@@ -2,8 +2,8 @@
 //! engine; storage and JSON rendering never call those hooks themselves.
 const std = @import("std");
 
-pub const metric_version = "roc-fuzz-allocations/1";
-pub const trace_format = "roc-fuzz-trace/1";
+pub const metric_version = "roc-star-allocations/1";
+pub const trace_format = "roc-star-trace/1";
 pub const max_regions = 512;
 pub const max_depth = 64;
 pub const max_rules = 512;

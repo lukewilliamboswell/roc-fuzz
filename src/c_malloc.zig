@@ -1,4 +1,4 @@
-//! C allocator for the roc-fuzz executable, overriding the weak malloc family
+//! C allocator for the roc-star executable, overriding the weak malloc family
 //! that zig's bundled libc (libzigc.a) provides.
 //!
 //! Zig 0.16's libc malloc is backed by std.heap.SmpAllocator, which keys its

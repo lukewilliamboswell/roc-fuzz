@@ -40,7 +40,7 @@
 ## - `Proved` rests on the solver finding nothing. `Crashes` and `Refuted` do
 ##   not: their values were run through the plain evaluator, and the crash was
 ##   reproduced in plain Roc as described under `rejects_before`.
-import fuzz.Solve
+import star.Solve
 
 FontDirectory := [].{
 

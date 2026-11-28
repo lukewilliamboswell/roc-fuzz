@@ -68,7 +68,7 @@ jobs:
         with:
           renderer-binary: ${{ steps.renderer.outputs.binary }}
           site-url: https://lukewilliamboswell.github.io/roc-fuzz/unreleased/
-          pdf-filename: roc-fuzz.pdf
+          pdf-filename: roc-star.pdf
           docs-version: unreleased
           api-entrypoint: platform/main.roc
           roc-command: roc
