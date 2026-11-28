@@ -51,17 +51,17 @@ RunningMaximum := [].{
 	}
 
 	## `count` bytes that leave room to add the window.
-	unknowns : U64 -> Solve.Vars(List(Solve.Uint))
-	unknowns = |count| Solve.several(Solve.u8_in(0, 240), count)
+	free_variables : U64 -> Solve.Vars(List(Solve.Uint))
+	free_variables = |count| Solve.several(Solve.u8_in(0, 240), count)
 
 	## Are the two ways of stating the rule the same rule, for every list of
 	## `count` items?
 	same_rule : U64, U64 -> Try([Proved, Refuted(List(Solve.Uint)), Crashes(List(Solve.Uint))], Solve.Problem)
-	same_rule = |count, window| Solve.prove(unknowns(count), |list| in_order_claim(list, window).iff(pairwise_claim(list, window)))
+	same_rule = |count, window| Solve.prove(free_variables(count), |list| in_order_claim(list, window).iff(pairwise_claim(list, window)))
 
 	## A list in order near the proposed numbers.
 	near : List(U64), U64 -> Try([Found(List(U64)), None], Solve.Problem)
-	near = |proposed, window| match Solve.find_near(unknowns(proposed.len()), |list| in_order_claim(list, window), proposed)? {
+	near = |proposed, window| match Solve.find_near(free_variables(proposed.len()), |list| in_order_claim(list, window), proposed)? {
 		Found(list) => Ok(Found(list.map(|item| item.value())))
 		None => Ok(None)
 	}
@@ -78,7 +78,7 @@ expect RunningMaximum.near([50, 200, 150, 12, 199, 240, 3, 230], 8) == Ok(Found(
 
 ## Forty items are forty steps and 11,748 clauses, where the term written
 ## out would have 2^40 parts.
-expect Solve.measure(RunningMaximum.unknowns(40), |list| RunningMaximum.in_order_claim(list, 8)) == Ok({ bits: 320, clauses: 11_748, unknowns: 40, variables: 4028 })
+expect Solve.size(RunningMaximum.free_variables(40), |list| RunningMaximum.in_order_claim(list, 8)) == Ok({ bits: 320, clauses: 11_748, free_variables: 40, solver_variables: 4028 })
 
 # The term against the real code: the same answer on lists in and out of order.
 expect {

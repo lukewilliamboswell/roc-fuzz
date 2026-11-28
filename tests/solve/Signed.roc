@@ -20,7 +20,7 @@ Signed := [].{
 
 	Pair : { a : Solve.Uint, b : Solve.Uint }
 
-	Verdict : Try([Proved, Refuted(Pair), Crashes(Pair)], Solve.Problem)
+	Answer : Try([Proved, Refuted(Pair), Crashes(Pair)], Solve.Problem)
 
 	pairs : U8 -> Solve.Vars(Pair)
 	pairs = |width| { a: Solve.uint(width), b: Solve.uint(width) }.Solve
@@ -32,7 +32,7 @@ Signed := [].{
 
 	## Is that the true distance? Worked out again in 64 bits, where nothing
 	## can overflow, and compared.
-	distance_is_exact : {} -> Verdict
+	distance_is_exact : {} -> Answer
 	distance_is_exact = |{}| Solve.prove(
 		pairs(32),
 		|v| {
@@ -45,7 +45,7 @@ Signed := [].{
 
 	## The same question about the tempting version, `(a - b).abs()` with a
 	## signed subtraction.
-	naive_distance_is_exact : {} -> Verdict
+	naive_distance_is_exact : {} -> Answer
 	naive_distance_is_exact = |{}| Solve.prove(
 		pairs(32),
 		|v| absolute(v.a.minus_signed(v.b)).to_width(64).eq(distance(v.a, v.b).to_width(64)),
@@ -75,7 +75,7 @@ Signed := [].{
 		a.bitwise_xor(sum).bitwise_and(b.bitwise_xor(sum)).shr_wrap(63).eq(1)
 	}
 
-	by_hand_is_the_same : {} -> List(Verdict)
+	by_hand_is_the_same : {} -> List(Answer)
 	by_hand_is_the_same = |{}| [
 		Solve.prove(pairs(32), |v| v.a.lte_signed(v.b).iff(lte_by_hand(v.a, v.b))),
 		Solve.prove(pairs(32), |v| v.a.to_width_signed(64).eq(widen_by_hand(v.a))),

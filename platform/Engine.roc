@@ -1,4 +1,4 @@
-## From a term and its unknowns to answers from the SAT solver. Internal:
+## From a term and its free variables to answers from the SAT solver. Internal:
 ## `Solve` wraps this in typed records, and the brute-force validation in
 ## roc-fuzz's `tests/solve/validate` drives it with raw terms.
 ##
@@ -12,17 +12,17 @@ import Blast
 
 Engine := [].{
 
-	## One unknown: a number of some width within `lo..=hi`, or a truth value.
+	## One free variable: a number of some width within `lo..=hi`, or a truth value.
 	Decl : { sort : [Number(U8), Flag], lo : U64, hi : U64 }
 
 	## A claim built into the formula but not forced: the elaborated term and
-	## the wire that is true when it holds. A query may assume it.
+	## the wire that is true when it holds. A question may assume it.
 	Extra : { term : Term, holds : I32 }
 
 	Compiled : {
 		net : Circuit.Net,
 
-		## The wires of each unknown, by position, low bit first.
+		## The wires of each free variable, by position, low bit first.
 		inputs : List(List(I32)),
 
 		## Every wire the solver is free to choose.
@@ -32,7 +32,7 @@ Engine := [].{
 		## The elaborated claim.
 		term : Term,
 
-		## True when every unknown is inside its declared range.
+		## True when every free variable is inside its declared range.
 		domain : I32,
 
 		## True when the claim holds.
@@ -40,22 +40,22 @@ Engine := [].{
 		extras : List(Extra),
 	}
 
-	## What a search cost: the solver's own counters. They do not depend on
-	## the machine or the build, so the same query always costs the same.
+	## What a run of the solver cost: its own counters. They do not depend on
+	## the machine or the build, so the same question always costs the same.
 	Effort : { conflicts : U64, decisions : U64, propagations : U64, restarts : U64 }
 
 	## A budget that never runs out.
 	no_limit : U64
 	no_limit = U64.highest
 
-	## Elaborate the claim and build its circuit. An unknown gets one fresh
+	## Elaborate the claim and build its circuit. A free variable gets one fresh
 	## wire per bit its range can use; bits above the highest bit of `hi` are
 	## fixed to zero, so a narrow range in a wide type costs the solver little.
 	compile : List(Decl), Term -> Try(Compiled, Term.Fault)
 	compile = |decls, raw| compile_with(decls, raw, [])
 
-	## `compile`, with further claims built over the same unknowns for
-	## queries to assume.
+	## `compile`, with further claims built over the same free variables for
+	## questions to assume.
 	compile_with : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
 	compile_with = |decls, raw, raw_extras| {
 		term = Term.elaborate(raw)?
@@ -103,14 +103,14 @@ Engine := [].{
 		Ok({ net: $net, inputs: $inputs, free: $free, decls, term, domain: $domain, holds, extras: $extras })
 	}
 
-	## What the solver is given: unknowns, the bits it is free to choose, and
-	## the variables and clauses of the formula (with the two that state the
-	## question).
-	size : Compiled -> { unknowns : U64, bits : U64, variables : U64, clauses : U64 }
+	## What the solver is given: free variables, the bits it is free to
+	## choose, and the solver variables and clauses of the formula (with the
+	## two that state the question).
+	size : Compiled -> { free_variables : U64, bits : U64, solver_variables : U64, clauses : U64 }
 	size = |compiled| {
-		unknowns: compiled.decls.len(),
+		free_variables: compiled.decls.len(),
 		bits: compiled.free.len(),
-		variables: Circuit.variables(compiled.net),
+		solver_variables: Circuit.variables(compiled.net),
 		clauses: compiled.net.count + 2,
 	}
 
@@ -123,12 +123,12 @@ Engine := [].{
 	}
 
 	## The formula as the solver takes it: every clause in one list, each
-	## ended by a zero, the last two being the ones that put the unknowns in
+	## ended by a zero, the last two being the ones that put the free variables in
 	## range and force the question.
 	clauses : Compiled, [Holding, Failing] -> List(I32)
 	clauses = |compiled, wanted| compiled.net.clauses.append(compiled.domain).append(0).append(goal(compiled, wanted)).append(0)
 
-	## A solver holding the formula, with the unknowns in range and the
+	## A solver holding the formula, with the free variables in range and the
 	## question forced. Every clause goes in with one call, in the form the
 	## circuit already keeps them.
 	load : Compiled, [Holding, Failing] -> Try(Rocsat.State, Term.Fault)
@@ -169,12 +169,13 @@ Engine := [].{
 	}
 
 	## The proposals as literals for the solver to prefer, in the order that
-	## decides between them: unknowns in the order they were declared, and
+	## decides between them: free variables in the order they were declared, and
 	## within a number from its highest free bit down to its lowest. Each
 	## literal says "this bit is as in the proposal".
 	##
-	## A proposal is first moved inside the unknown's range. Unknowns past the
-	## end of `proposed` are not listed, and neither are bits the range fixes.
+	## A proposal is first moved inside the free variable's range. Free
+	## variables past the end of `proposed` are not listed, and neither are
+	## bits the range fixes.
 	preferences : List(List(I32)), List(Decl), List(U64) -> List(I32)
 	preferences = |inputs, decls, proposed| {
 		var $lits = []
@@ -207,7 +208,7 @@ Engine := [].{
 		$lits
 	}
 
-	## The wires of the extra claims a query assumes, by their positions.
+	## The wires of the extra claims a question assumes, by their positions.
 	assumptions : List(Extra), List(U64) -> Try(List(I32), Term.Fault)
 	assumptions = |extras, assumed| {
 		var $wires = List.with_capacity(assumed.len())
@@ -224,7 +225,7 @@ Engine := [].{
 		Ok($wires)
 	}
 
-	## The value the solver gave each unknown.
+	## The value the solver gave each free variable.
 	read : Rocsat.State, List(List(I32)) -> List(U64)
 	read = |sat, inputs| inputs.map(
 		|wires| {
@@ -247,7 +248,7 @@ Engine := [].{
 		},
 	)
 
-	## Is every value inside the range its unknown was declared with?
+	## Is every value inside the range its free variable was declared with?
 	inside : List(Decl), List(U64) -> Bool
 	inside = |decls, values| {
 		var $ok = decls.len() == values.len()
@@ -286,23 +287,23 @@ Engine := [].{
 
 	Answer : [Values(List(U64)), Nothing, GaveUp(Effort)]
 
-	## One search, on a solver that holds the formula.
+	## One run of a solver that holds the formula.
 	##
 	## - `proposed` steers: see `preferences`. The solver branches on those
 	##   literals first and in that order, so of all the answers there are, it
 	##   returns the one that agrees with the proposals on the first listed bit
 	##   if any does, then among those on the second, and so on. They steer
-	##   this search only: the solver keeps nothing of them.
+	##   this run only: the solver keeps nothing of them.
 	## - `assumed` names extra claims that must hold as well.
-	## - `budget` is the number of conflicts the search may meet, and it never
-	##   meets more. A search that needs fewer is the same search, with the
+	## - `budget` is the number of conflicts the run may meet, and it never
+	##   meets more. A run that needs fewer is the same run, with the
 	##   same answer, as one with no limit.
 	##
-	## Returns the solver as the search left it, which keeps what it learned,
-	## and what the search spent, whatever it answered. `GaveUp` carries that
+	## Returns the solver as the run left it, which keeps what it learned,
+	## and what the run spent, whatever it answered. `GaveUp` carries that
 	## too, and its conflicts are exactly the budget.
-	search : Rocsat.State, Asked, List(U64), List(U64), U64 -> Try((Rocsat.State, Answer, Effort), Term.Fault)
-	search = |sat0, question, proposed, assumed, budget| {
+	run : Rocsat.State, Asked, List(U64), List(U64), U64 -> Try((Rocsat.State, Answer, Effort), Term.Fault)
+	run = |sat0, question, proposed, assumed, budget| {
 		wires = assumptions(question.extras, assumed)?
 		preferred = preferences(question.inputs, question.decls, proposed)
 		(sat1, outcome, did) = Rocsat.solve_with(sat0, { assumptions: wires, preferred, max_conflicts: budget }) ? Solver
@@ -326,12 +327,12 @@ Engine := [].{
 	one_within : Compiled, [Holding, Failing], List(U64), U64 -> Try(Answer, Term.Fault)
 	one_within = |compiled, wanted, proposed, budget| fresh(compiled, wanted, proposed, [], budget)
 
-	## Load the formula into a new solver and search once: what `respond`
+	## Load the formula into a new solver and run it once: what `respond`
 	## does, for a formula that was built but not loaded.
 	fresh : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try(Answer, Term.Fault)
 	fresh = |compiled, wanted, proposed, assumed, budget| {
 		sat = load(compiled, wanted)?
-		(_, answer, _) = search(sat, asked(compiled, wanted), proposed, assumed, budget)?
+		(_, answer, _) = run(sat, asked(compiled, wanted), proposed, assumed, budget)?
 		Ok(answer)
 	}
 
@@ -345,10 +346,10 @@ Engine := [].{
 	}
 
 	## One answer from a prepared formula. The formula is left as it was, so
-	## the same `Ready` answers every query from the same starting point.
+	## the same `Ready` answers every question from the same starting point.
 	respond : Ready, List(U64), List(U64), U64 -> Try(Answer, Term.Fault)
 	respond = |ready, proposed, assumed, budget| {
-		(_, answer, _) = search(ready.sat, ready.asked, proposed, assumed, budget)?
+		(_, answer, _) = run(ready.sat, ready.asked, proposed, assumed, budget)?
 		Ok(answer)
 	}
 
@@ -366,7 +367,7 @@ Engine := [].{
 		var $stopped = Finished
 		var $more = limit > 0
 		while $more {
-			(sat1, answer, once) = search($sat, question, [], [], budget - $spent.conflicts)?
+			(sat1, answer, once) = run($sat, question, [], [], budget - $spent.conflicts)?
 			$spent = {
 				conflicts: $spent.conflicts + once.conflicts,
 				decisions: $spent.decisions + once.decisions,
@@ -404,7 +405,7 @@ Engine := [].{
 		Ok({ found: $found, stopped: $stopped })
 	}
 
-	## Up to `limit` different answers, with no limit on the search.
+	## Up to `limit` different answers, with no limit on the solver.
 	many : Compiled, [Holding, Failing], U64 -> Try(List(List(U64)), Term.Fault)
 	many = |compiled, wanted, limit| {
 		listed = many_within(compiled, wanted, limit, no_limit)?
@@ -418,7 +419,7 @@ Engine := [].{
 	spend : Compiled, [Holding, Failing], U64 -> Try(Effort, Term.Fault)
 	spend = |compiled, wanted, budget| {
 		sat = load(compiled, wanted)?
-		(_, answer, spent) = search(sat, asked(compiled, wanted), [], [], budget)?
+		(_, answer, spent) = run(sat, asked(compiled, wanted), [], [], budget)?
 		match answer {
 			GaveUp(_) => Err(GaveUp(spent))
 			_ => Ok(spent)

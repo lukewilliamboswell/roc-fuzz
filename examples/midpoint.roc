@@ -13,11 +13,11 @@ careful = |lo, hi| lo + (hi - lo) // 2
 
 Bounds : { lo : Solve.Uint, hi : Solve.Uint }
 
-Verdict : Try([Proved, Refuted(Bounds), Crashes(Bounds)], Solve.Problem)
+Answer : Try([Proved, Refuted(Bounds), Crashes(Bounds)], Solve.Problem)
 
 ## For every pair of `U32`s with `lo <= hi`, does `middle` stay between them
 ## without crashing?
-stays_between : (Solve.Uint, Solve.Uint -> Solve.Uint) -> Verdict
+stays_between : (Solve.Uint, Solve.Uint -> Solve.Uint) -> Answer
 stays_between = |middle| Solve.prove(
 	{ lo: Solve.u32, hi: Solve.u32 }.Solve,
 	|v| {

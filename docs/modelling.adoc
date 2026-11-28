@@ -21,50 +21,56 @@ roc build --fuzz examples/indexModel/main.roc --output=index
 
 == Describe the machine
 
-A `Model.Machine(state, action)` has four fields: where it starts (`init`),
-what can happen in a state (`actions`), what happening does (`step`), and
-what must be true (`rules`). Put the real component in the state beside a
-reference that is too plain to get wrong, and apply every action to both:
+A `Model.Machine(state, event)` has four fields: where it starts (`init`),
+which events are enabled in a state (`enabled`), what an event does (`step`),
+and what must be true (`rules`). A state is the whole snapshot of the machine,
+not one named node of a chart as in a statechart or a PLC sequence; each field
+of the state record is a state variable. State before, event and state after
+make a transition, and to step the machine is to take one. Put the real
+component in the state beside a reference that is too plain to get wrong, and
+apply every event to both:
 
 [source,roc]
 ----
-World : { queue : Queue, items : List(U8) }
+State : { queue : Queue, items : List(U8) }
 
-machine : Model.Machine(World, [Push(U8), Pop])
+machine : Model.Machine(State, [Push(U8), Pop])
 machine = {
     init: { queue: { front: [], back: [] }, items: [] },
-    actions: |world| if (world.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
-    step: |world, action| match action {
-        Push(item) => { queue: push(world.queue, item), items: world.items.append(item) }
-        Pop => { queue: pop(world.queue).1, items: world.items.drop_first(1) }
+    enabled: |state| if (state.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
+    step: |state, event| match event {
+        Push(item) => { queue: push(state.queue, item), items: state.items.append(item) }
+        Pop => { queue: pop(state.queue).1, items: state.items.drop_first(1) }
     },
     rules: [
-        Model.always_step("a pop returns the oldest item", |{ before, action, after: _ }| action != Pop or pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
-        Model.always("the queue holds its items in order", |world| world.queue.front.concat(turned(world.queue.back)) == world.items),
-        Model.sometimes("the queue holds three items", |world| world.items.len() == 3),
-        Model.sometimes_step("a pop turns the back list round", |{ before, action, after: _ }| action == Pop and before.queue.front.is_empty() and !before.queue.back.is_empty()),
-        Model.sometimes_step("a pop finds the queue empty", |{ before, action, after: _ }| action == Pop and before.items.is_empty()),
+        Model.step_always("a pop returns the oldest item", |{ before, event, after: _ }| event != Pop or pop(before.queue).0 == before.items.first().map_err(|_| Empty)),
+        Model.always("the queue holds its items in order", |state| state.queue.front.concat(turned(state.queue.back)) == state.items),
+        Model.sometimes("the queue holds three items", |state| state.items.len() == 3),
+        Model.step_sometimes("a pop turns the back list round", |{ before, event, after: _ }| event == Pop and before.queue.front.is_empty() and !before.queue.back.is_empty()),
+        Model.step_sometimes("a pop finds the queue empty", |{ before, event, after: _ }| event == Pop and before.items.is_empty()),
     ],
 }
 ----
 
-An `always` rule must hold in every state, and an `always_step` rule on every
-step; a step rule is handed the state before, the action and the state after,
-so the state needs no field to remember what just happened. A `sometimes` or
-`sometimes_step` rule is a goal: some state or step must satisfy it. Goals
-guard against a model that passes because it never reaches the interesting
-cases. An `at_rest` rule says where the machine may stop, and a state where
-nothing can happen, or nothing changes, breaks it as a deadlock. An
-`always_possible` rule says that from every state some state satisfying it can
-still be reached; see <<can-always-recover>>.
+An `always` rule, what other tools call an invariant, must hold in every
+state, and a `step_always` rule on every step; a step rule is handed the
+transition, the state before, the event and the state after, so the state needs
+no field to remember what just happened. A `sometimes` or `step_sometimes` rule
+is a goal: some state or step must satisfy it. Goals are what hardware tools
+call cover points: they guard against a vacuous pass, a model that passes
+because it never reaches the interesting cases. An `at_rest` rule says where
+the machine may stop, and a state where no event is enabled, or none changes
+anything, breaks it as a deadlock. An `always_reachable` rule says that from
+every state some state satisfying it can still be reached; see
+<<can-always-recover>>.
 
-`actions` lists only what is possible in a state, and it decides the size of
-the world a search covers. Here it is at most three items of two kinds, which
-is enough to make `pop` turn the back list round.
+`enabled` lists only the events whose guard holds in a state, and it decides
+the size of the world a search covers. Here it is at most three items of two
+kinds, which is enough to make `pop` turn the back list round.
 
 == Search it under roc test
 
-`Model.check` visits every state within `depth` actions of `init`, nearest
+`Model.check` visits every state within `depth` events of `init`, nearest
 first, and checks every rule on the way. It is a pure function, so it runs in
 an ordinary `expect`:
 
@@ -77,13 +83,14 @@ The verdict says what was shown:
 
 * `Holds(Exhausted)`: the search ran out of new states, so no sequence of any
   length breaks a rule in this world.
-* `Holds(Bounded)`: the depth limit stopped it, and nothing is known beyond.
+* `Holds(Bounded)`: the depth limit stopped it, and the verdict is
+  inconclusive beyond that depth.
 * `Violated({ rule, trace })`: a rule failed, and `trace` is a shortest
-  sequence of actions that breaks one.
+  sequence of events that breaks one: a counterexample.
 * `Deadlock({ rule, trace })`: `trace` leads to a resting state that an
   `at_rest` rule forbids.
 * `Stranded({ rule, trace })`: `trace` leads to a state from which an
-  `always_possible` rule can never be met.
+  `always_reachable` rule can never be met.
 * `Unreached({ rule, extent })`: no rule failed, and this goal was never
   reached; with `Exhausted` it never can be.
 
@@ -94,8 +101,8 @@ Paste that trace into `Model.replay(machine, trace)` to keep it as a
 regression.
 
 `Model.explore` is the same search with the whole report: a shortest witness
-for every goal (`Model.witness`), every rule broken at the failure with
-`blame: EveryRule`, and `Model.explain` to put it in words. A search
+for every goal (`Model.witness`), every rule broken at the failure in
+`blamed` with `blame: EveryRule`, and `Model.explain` to put it in words. A search
 remembers the states it has met and drops a state equal to one already seen.
 A state with no hash, such as `ReadyIndex`, is remembered by a `key`, and
 `verify: EveryStep` then checks the rules on every state a step makes, so two
@@ -103,7 +110,7 @@ different states with one key cannot hide a broken one:
 
 [source,roc]
 ----
-search = |subject| Model.explore(subject, { depth: 100, key: |world| world.reference, verify: EveryStep, blame: EveryRule })
+search = |subject| Model.explore(subject, { depth: 100, key: |state| state.reference, verify: EveryStep, blame: EveryRule })
 ----
 
 Over six keys chosen to part at bits 0, 1, 62 and 63, the index search visits
@@ -111,14 +118,14 @@ Over six keys chosen to part at bits 0, 1, 62 and 63, the index search visits
 
 === Grade a test you already have
 
-`Model.apply` takes a path of actions as given, without asking `actions`
-whether each is possible, and reports the goals it never reached. Give it the
+`Model.apply` takes a path of events as given, without asking `enabled`
+whether each is enabled, and reports the goals it never reached. Give it the
 schedule of an existing test to see what that test exercises. The radix tree's
 own 96-turn test breaks no rule and reaches 10 of the 11 goals: it never
 removes a missing key from a populated index. The search reaches that goal in
-two actions, `[Insert(0, 10), Remove(1)]`. `SeededIndex.roc` changes one
+two events, `[Insert(0, 10), Remove(1)]`. `SeededIndex.roc` changes one
 line of the arm that handles that case; the module's own tests still pass on
-it, and the search fails with that two-action trace.
+it, and the search fails with that two-event trace.
 
 [#can-always-recover]
 === Check that the machine can always recover
@@ -132,15 +139,16 @@ going up and down, so the machine never rests:
 [source,roc]
 ----
 rules: [
-    Model.sometimes("a caller finishes", |world| world.caller == Done),
-    Model.at_rest("only a finished caller rests", |world| world.caller == Done),
-    Model.always_possible("the caller can always still finish", |world| world.caller == Done),
+    Model.sometimes("a caller finishes", |state| state.caller == Done),
+    Model.at_rest("only a finished caller rests", |state| state.caller == Done),
+    Model.always_reachable("the caller can always still finish", |state| state.caller == Done),
 ]
 ----
 
 Without the last rule the search says `Holds(Exhausted)`: a caller finishes
 on another path, and no state is at rest. With it the search answers
 `Stranded({ rule: "the caller can always still finish", trace: [Cancel, Lose] })`.
+Supervisory control calls a machine that passes such a rule nonblocking.
 
 The search records which state leads to which, and afterwards works back
 from the states that satisfy the rule. A state the depth limit kept it from
@@ -152,21 +160,22 @@ and `step_from`, leave the rule alone.
 
 == Turn the model into a fuzz target
 
-A search covers only the world `actions` lists. A fuzz target runs the same
+A search covers only the world `enabled` lists. A fuzz target runs the same
 machine, with the same rules and goals, on paths made from the fuzzer's bytes:
 
-`Model.walk_target`:: Each byte chooses among the possible actions, so every
-input is a valid path. The world is still the one `actions` lists, and the
+`Model.walk_target`:: Each byte chooses among the enabled events, so every
+input is a valid path. The world is still the one `enabled` lists, and the
 paths can be far longer than a search reaches.
-`Model.path_target`:: A `decode` function turns the bytes into actions,
-which are applied as given. The actions can come from a space far too wide
+`Model.apply_target`:: A `decode` function turns the bytes into events,
+which are applied as given, as `Model.apply` does. The events can come from a
+space far too wide
 to list, such as full 64-bit keys. Make `decode` total, so no input is
 rejected, and make a prefix of the bytes decode to a prefix of the path, so
 the minimizer shortens the trace.
 
 [source,roc]
 ----
-target = Model.path_target({
+target = Model.apply_target({
     name: "index",
     machine,
     decode: IndexPaths.shaped,
@@ -197,7 +206,7 @@ goes into the `examples` of any of the three targets as it is.
 
 == Read goals in the campaign report
 
-Each Model target declares the machine's `sometimes` and `sometimes_step`
+Each Model target declares the machine's `sometimes` and `step_sometimes`
 rules to the runner as
 xref:observations.adoc#campaign-goals[campaign goals] and marks the ones an
 input reaches, so the report lists every goal with the first input that reached
@@ -215,15 +224,17 @@ Never reached: an insert forks at bit 0
 ----
 
 By its rules alone that campaign looks as good as one that reaches every goal.
-Fix such a campaign by changing how inputs become actions, or by declaring an
+Fix such a campaign by changing how inputs become events, or by declaring an
 example that reaches the goal.
 
 == Check one step from any state
 
-`Model.step_from` starts at any state, reachable or not, takes each possible
-action once and checks the rules. If the rules hold in `init` and no state
+`Model.step_from` starts at any state, reachable or not, takes each enabled
+event once and checks the rules. If the rules hold in `init` and no state
 that satisfies them can break them in one step, they hold in every reachable
-state, however far away. `Model.step_target` runs it as a fuzz target on
+state, however far away. This is the induction step of a proof by induction,
+and `init` is the base case; a rule set that passes is an inductive
+invariant. `Model.step_target` runs it as a fuzz target on
 states from a generator, here for a counter that must stay at or below three:
 
 [source,roc]
@@ -255,11 +266,11 @@ count says how often that happened.
   any search key faithful to everything `step` and the rules read.
 * Goals grade a campaign; they do not steer it. Nothing directs exploration
   toward a goal no input has reached.
-* Only a search checks an `always_possible` rule, and it then also keeps the
+* Only a search checks an `always_reachable` rule, and it then also keeps the
   steps out of every state in memory. A fuzz target does not check the rule.
 * Roc code cannot catch a crash. A crash inside the code under test ends a
   search, and `roc test` reports the failed `expect` with the crash message
-  and no trace. Under a fuzzer, the runner saves the input; a path target's
-  `show` prints that input's path without running it, and the last action of
+  and no trace. Under a fuzzer, the runner saves the input; an apply target's
+  `show` prints that input's path without running it, and the last event of
   the minimized input is the one that crashed. A walk target's `show` has to
   take the walk, so it crashes too.

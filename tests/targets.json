@@ -884,8 +884,8 @@
       "skip_fuzz": false
     },
     {
-      "name": "modelPathRule",
-      "path": "tests/targets/fixtures/modelPathRule.roc",
+      "name": "modelApplyRule",
+      "path": "tests/targets/fixtures/modelApplyRule.roc",
       "seed_hex": "00000000",
       "libfuzzer_seed": 2248,
       "expected_failure": true,

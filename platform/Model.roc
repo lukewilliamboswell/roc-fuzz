@@ -6,17 +6,18 @@ import Target
 ## they run in a plain `expect` under `roc test`, and inside a fuzz target
 ## unchanged.
 ##
-## A [`Machine`](#Model.Machine) is where the system starts, what can happen in
-## each state, and what happening does. Its `rules` say what must always be
-## true and, as goals, what some run must reach. Start with a search in an
-## `expect`:
+## A [`Machine`](#Model.Machine) is where the system starts, which events are
+## enabled in each state, and what each event does. A state is the whole
+## snapshot of the system, not one named node of a chart. Its `rules` say what
+## must always be true and, as goals, what some run must reach. Start with a
+## search in an `expect`:
 ##
 ## ```roc
 ## counter : Model.Machine(U64, [Up, Down])
 ## counter = {
 ## 	init: 0,
-## 	actions: |n| if (n == 0) [Up] else if (n == 3) [Down] else [Up, Down],
-## 	step: |n, action| match action {
+## 	enabled: |n| if (n == 0) [Up] else if (n == 3) [Down] else [Up, Down],
+## 	step: |n, event| match event {
 ## 		Up => n + 1
 ## 		Down => n - 1
 ## 	},
@@ -31,13 +32,13 @@ import Target
 ## - [`check`](#Model.check) visits every state within a number of steps of `init`,
 ##   and [`explore`](#Model.explore) is the same search with a full report.
 ## - [`walk`](#Model.walk) follows one path chosen by a list of bytes: the body of a fuzz target.
-## - [`replay`](#Model.replay) follows one path given as a list of actions: a regression test.
-##   [`apply`](#Model.apply) does the same without asking whether each action is possible.
-## - [`step_from`](#Model.step_from) starts at any state at all and takes each action once.
+## - [`replay`](#Model.replay) follows one path given as a list of events: a regression test.
+##   [`apply`](#Model.apply) does the same without asking whether each event is enabled.
+## - [`step_from`](#Model.step_from) starts at any state at all and takes each event once.
 ##
 ## ## Under a fuzzer
 ##
-## [`walk_target`](#Model.walk_target), [`path_target`](#Model.path_target) and
+## [`walk_target`](#Model.walk_target), [`apply_target`](#Model.apply_target) and
 ## [`step_target`](#Model.step_target) make a fuzz target from a machine. Each
 ## checks every rule and reports a broken one as a crash, so the runner
 ## saves, replays and minimises it like any other finding.
@@ -48,7 +49,7 @@ import Target
 ## import fuzz.Model
 ## import Index
 ##
-## target = Model.path_target({ name: "index", machine: Index.machine, decode: Index.path, examples: [] })
+## target = Model.apply_target({ name: "index", machine: Index.machine, decode: Index.path, examples: [] })
 ## ```
 ##
 ## Each target declares the machine's goals to the runner and marks the ones
@@ -63,12 +64,12 @@ import Target
 ## ## Rules about steps
 ##
 ## A rule is about a state or about one step. A rule about a step is handed
-## the state before, the action and the state after, and goes in the same
+## the state before, the event and the state after, and goes in the same
 ## list:
 ##
 ## ```roc
-## Model.always_step("one at a time", |{ before, action: _, after }| after == before + 1 or before == after + 1)
-## Model.sometimes_step("comes down from three", |{ before, action, after: _ }| action == Down and before == 3)
+## Model.step_always("one at a time", |{ before, event: _, after }| after == before + 1 or before == after + 1)
+## Model.step_sometimes("comes down from three", |{ before, event, after: _ }| event == Down and before == 3)
 ## ```
 ##
 ## Every engine checks every rule of the machine it is given, so a goal is
@@ -90,11 +91,11 @@ import Target
 ## ## When the code under test crashes
 ##
 ## Roc code cannot catch a crash, so a `crash` or an integer overflow inside
-## `actions`, `step` or a rule ends the engine with no verdict and no trace.
+## `enabled`, `step` or a rule ends the engine with no verdict and no trace.
 ## `roc test` runs each top-level `expect` on its own and reports the crashed
 ## one as failed with the crash message, and that is all it knows. A fuzz
 ## campaign does better: the runner saves the input that crashed, and the
-## `show` of a [`path_target`](#Model.path_target) prints that input's path
+## `show` of an [`apply_target`](#Model.apply_target) prints that input's path
 ## without running it.
 Model := [].{
 
@@ -103,28 +104,33 @@ Model := [].{
 	## want to read when it fails.
 	##
 	## A rule is about a state ([`always`](#Model.always), [`sometimes`](#Model.sometimes),
-	## [`at_rest`](#Model.at_rest), [`always_possible`](#Model.always_possible)) or about one step
-	## ([`always_step`](#Model.always_step), [`sometimes_step`](#Model.sometimes_step)). Every
-	## engine checks both kinds, except that only a search can check `always_possible`.
-	Rule(state, action) := [
-		Always(Str, state -> Bool),
-		Sometimes(Str, state -> Bool),
-		AtRest(Str, state -> Bool),
-		AlwaysPossible(Str, state -> Bool),
-		AlwaysStep(Str, Transition(state, action) -> Bool),
-		SometimesStep(Str, Transition(state, action) -> Bool),
+	## [`at_rest`](#Model.at_rest), [`always_reachable`](#Model.always_reachable)) or about one step
+	## ([`step_always`](#Model.step_always), [`step_sometimes`](#Model.step_sometimes)). Every
+	## engine checks both kinds, except that only a search can check `always_reachable`.
+	##
+	## `truth` is what a rule's check returns. Every engine here takes rules
+	## whose checks return `Bool`.
+	Rule(state, event, truth) := [
+		Always(Str, state -> truth),
+		Sometimes(Str, state -> truth),
+		AtRest(Str, state -> truth),
+		AlwaysReachable(Str, state -> truth),
+		StepAlways(Str, Transition(state, event) -> truth),
+		StepSometimes(Str, Transition(state, event) -> truth),
 	]
 
-	## A rule that must hold in every state an engine visits, the first included.
+	## A rule that must hold in every state an engine visits, the first included:
+	## what other tools call an invariant.
 	##
 	## ```roc
 	## Model.always("never above three", |n| n <= 3)
 	## ```
-	always : Str, (state -> Bool) -> Rule(state, action)
+	always : Str, (state -> truth) -> Rule(state, event, truth)
 	always = |name, holds| Always(name, holds)
 
 	## A goal: a rule that some visited state must satisfy. It guards against
-	## a model that passes only because it never gets anywhere interesting.
+	## a model that passes only because it never gets anywhere interesting,
+	## as a cover point does in hardware verification.
 	## Only a search can say a goal was never reached; a path reports the
 	## ones it did reach, and a fuzz campaign reports the ones no input
 	## reached.
@@ -132,11 +138,11 @@ Model := [].{
 	## ```roc
 	## Model.sometimes("reaches three", |n| n == 3)
 	## ```
-	sometimes : Str, (state -> Bool) -> Rule(state, action)
+	sometimes : Str, (state -> truth) -> Rule(state, event, truth)
 	sometimes = |name, goal| Sometimes(name, goal)
 
-	## A rule for states where the machine has come to rest: no action is
-	## possible, or every possible action leaves the state exactly as it was.
+	## A rule for states where the machine has come to rest: no event is
+	## enabled, or every enabled event leaves the state exactly as it was.
 	## Such a state must satisfy `allowed`, otherwise the machine is stuck there
 	## and the engines report a `Deadlock`. With no `at_rest` rule, resting
 	## anywhere is fine.
@@ -144,7 +150,7 @@ Model := [].{
 	## ```roc
 	## Model.at_rest("a lift rests only at the ground floor", |floor| floor == 0)
 	## ```
-	at_rest : Str, (state -> Bool) -> Rule(state, action)
+	at_rest : Str, (state -> truth) -> Rule(state, event, truth)
 	at_rest = |name, allowed| AtRest(name, allowed)
 
 	## A rule that from every visited state, some state satisfying `target` can
@@ -155,6 +161,7 @@ Model := [].{
 	## [`at_rest`](#Model.at_rest) rule only sees a machine that has stopped. This
 	## rule also sees one that is stuck while something else keeps moving, such
 	## as a caller that can never finish beside a link that goes up and down.
+	## Supervisory control calls a machine that meets this rule nonblocking.
 	##
 	## A state the depth limit kept the search from stepping from counts as one
 	## that can still get there, so `Stranded` is final even when the search is
@@ -162,29 +169,30 @@ Model := [].{
 	## path leave it alone.
 	##
 	## ```roc
-	## Model.always_possible("the lift can always get back down", |floor| floor == 0)
+	## Model.always_reachable("the lift can always get back down", |floor| floor == 0)
 	## ```
-	always_possible : Str, (state -> Bool) -> Rule(state, action)
-	always_possible = |name, target| AlwaysPossible(name, target)
+	always_reachable : Str, (state -> truth) -> Rule(state, event, truth)
+	always_reachable = |name, target| AlwaysReachable(name, target)
 
 	## A rule that must hold of every step an engine takes. It is handed a
 	## [`Transition`](#Model.Transition).
 	##
 	## ```roc
-	## Model.always_step("one at a time", |{ before, action: _, after }| after == before + 1 or before == after + 1)
+	## Model.step_always("one at a time", |{ before, event: _, after }| after == before + 1 or before == after + 1)
 	## ```
-	always_step : Str, (Transition(state, action) -> Bool) -> Rule(state, action)
-	always_step = |name, holds| AlwaysStep(name, holds)
+	step_always : Str, (Transition(state, event) -> truth) -> Rule(state, event, truth)
+	step_always = |name, holds| StepAlways(name, holds)
 
 	## A goal about a step: some step taken must satisfy it.
 	##
 	## ```roc
-	## Model.sometimes_step("comes down from three", |{ before, action, after: _ }| action == Down and before == 3)
+	## Model.step_sometimes("comes down from three", |{ before, event, after: _ }| event == Down and before == 3)
 	## ```
-	sometimes_step : Str, (Transition(state, action) -> Bool) -> Rule(state, action)
-	sometimes_step = |name, goal| SometimesStep(name, goal)
+	step_sometimes : Str, (Transition(state, event) -> truth) -> Rule(state, event, truth)
+	step_sometimes = |name, goal| StepSometimes(name, goal)
 
-	## One step: the state before, the action taken, and the state after.
+	## A transition: the state before, the event, and the state after. To step
+	## the machine is to take one transition.
 	##
 	## A step rule reads all three, so a fact about what just happened ("a live
 	## key was removed", "the count never drops by more than one") needs no
@@ -195,28 +203,28 @@ Model := [].{
 	## that leads back to a state already met. [`walk`](#Model.walk), [`replay`](#Model.replay)
 	## and [`apply`](#Model.apply) check it on every step of their path, and
 	## [`step_from`](#Model.step_from) on each step it takes from its state.
-	Transition(state, action) : { before : state, action : action, after : state }
+	Transition(state, event) : { before : state, event : event, after : state }
 
-	## The system: where it starts, what can happen in a state, what happening
-	## does, and what must be true. `actions` must list only what is possible in
-	## that state, because every engine but [`apply`](#Model.apply) picks from that list
-	## and nowhere else, and calls `step` only with an action it returned for
-	## that state.
-	Machine(state, action) : {
+	## The machine: where it starts, which events are enabled in a state, what
+	## each event does, and what must be true. `enabled` must list only the
+	## events whose guard holds in that state, because every engine but
+	## [`apply`](#Model.apply) picks from that list and nowhere else, and calls
+	## `step` only with an event it returned for that state.
+	Machine(state, event) : {
 		init : state,
-		actions : state -> List(action),
-		step : state, action -> state,
-		rules : List(Rule(state, action)),
+		enabled : state -> List(event),
+		step : state, event -> state,
+		rules : List(Rule(state, event, Bool)),
 	}
 
-	## The names of a machine's goals, its `sometimes` and `sometimes_step`
+	## The names of a machine's goals, its `sometimes` and `step_sometimes`
 	## rules, in the order they are written: the inventory a fuzz target
 	## declares to the runner.
 	##
 	## ```roc
 	## expect Model.goals(counter) == ["reaches three"]
 	## ```
-	goals : Machine(state, action) -> List(Str)
+	goals : Machine(state, event) -> List(Str)
 	goals = |machine| {
 		rules = sorted(machine.rules)
 		waiting(rules.goals, rules.step_goals)
@@ -228,8 +236,8 @@ Model := [].{
 	##   was visited and every step from every one of them was taken, so the
 	##   answer is final for this machine, at this size.
 	## - `Bounded`: the depth limit stopped it. Every state within `depth`
-	##   actions of `init` was visited, and every step of a trace of at most
-	##   `depth` actions was taken. The states exactly `depth` actions away were
+	##   events of `init` was visited, and every step of a trace of at most
+	##   `depth` events was taken. The states exactly `depth` events away were
 	##   visited and not stepped from, so whether anything lies beyond them, or
 	##   one of them is stuck, is not known.
 	Extent : [Exhausted, Bounded]
@@ -238,31 +246,31 @@ Model := [].{
 	##
 	## - `Holds`: no rule failed, as far as the extent says.
 	## - `Violated`: an `always` rule failed. `trace` is a shortest list of
-	##   actions from `init` to a state, or through a step, that breaks any
+	##   events from `init` to a state, or through a step, that breaks any
 	##   `always` rule. The search stopped there.
 	## - `Deadlock`: `trace` leads to a resting state its `at_rest` rule
 	##   forbids. The search stopped there.
 	## - `Stranded`: no `always` rule failed, and `trace` is a shortest list of
-	##   actions to a state from which this `always_possible` rule's target can
+	##   events to a state from which this `always_reachable` rule's target can
 	##   never be reached. Every state reachable from there was visited, so
 	##   this holds whatever the extent.
 	## - `Unreached`: no `always` rule failed, and no state visited or step
 	##   taken satisfied this `sometimes` rule. When the extent is `Exhausted`
 	##   none ever will.
-	Verdict(action) : [
+	Verdict(event) : [
 		Holds(Extent),
-		Violated({ rule : Str, trace : List(action) }),
-		Deadlock({ rule : Str, trace : List(action) }),
-		Stranded({ rule : Str, trace : List(action) }),
+		Violated({ rule : Str, trace : List(event) }),
+		Deadlock({ rule : Str, trace : List(event) }),
+		Stranded({ rule : Str, trace : List(event) }),
 		Unreached({ rule : Str, extent : Extent }),
 	]
 
 	## A verdict with the size of the search behind it: the number of distinct
-	## states visited, and how many actions the farthest of them is from `init`
+	## states visited, and how many events the farthest of them is from `init`
 	## (for `Violated`, the length of the trace).
-	Search(action) : { verdict : Verdict(action), states : U64, depth : U64 }
+	Search(event) : { verdict : Verdict(event), states : U64, depth : U64 }
 
-	## Visit every state reachable from `init` in at most `depth` actions,
+	## Visit every state reachable from `init` in at most `depth` events,
 	## nearest first, remembering the states already seen.
 	##
 	## The states are held in memory and compared by value, so this is for
@@ -280,7 +288,7 @@ Model := [].{
 	## 	Model.check(strict, { depth: 10 }) == { verdict: Violated({ rule: "never reaches two", trace: [Up, Up] }), states: 3, depth: 2 }
 	## }
 	## ```
-	check : Machine(state, action), { depth : U64 } -> Search(action)
+	check : Machine(state, event), { depth : U64 } -> Search(event)
 		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher]
 	check = |machine, { depth }| {
 		report = explore(machine, { depth, key: itself })
@@ -289,7 +297,7 @@ Model := [].{
 
 	## How to search. Only `depth` and `key` must be given.
 	##
-	## - `depth`: stop after this many actions from `init`.
+	## - `depth`: stop after this many events from `init`.
 	## - `key`: what the search remembers a state by. Two states with equal
 	##   keys are one state to the search: the second is not stepped from, and
 	##   a step from one to the other is no move at all to an `at_rest` rule.
@@ -303,7 +311,7 @@ Model := [].{
 	##   an equal key. It costs one round of rules for each step instead of
 	##   each state, and it does not step from the hidden state. Rules about
 	##   steps are checked on every step either way.
-	## - `blame`: with `FirstRule`, `broken` names the one rule the verdict
+	## - `blame`: with `FirstRule`, `blamed` names the one rule the verdict
 	##   names. With `EveryRule` it names every `always` rule the offending
 	##   state and step break, so the order of the rules does not decide which
 	##   is blamed. Every rule is then called on a state that already broke
@@ -318,11 +326,11 @@ Model := [].{
 	## Everything a search found.
 	##
 	## - `verdict`: as [`check`](#Model.check) gives it, naming the first problem.
-	## - `states`: the distinct keys visited. `depth`: how many actions the
+	## - `states`: the distinct keys visited. `depth`: how many events the
 	##   farthest of them is from `init` (for `Violated`, the length of the
 	##   trace). `steps`: how many steps were taken and checked.
-	## - `broken`: the `always` or `at_rest` rules the offending state and step
-	##   break, state rules first, or for `Stranded` the `always_possible` rules
+	## - `blamed`: the `always` or `at_rest` rules the offending state and step
+	##   break, state rules first, or for `Stranded` the `always_reachable` rules
 	##   some state strands; see `blame` in [`Options`](#Model.Options). Empty unless
 	##   the verdict is `Violated`, `Deadlock` or `Stranded`.
 	## - `reached`: every goal that was met, in the order the rules are
@@ -330,13 +338,13 @@ Model := [].{
 	## - `unreached`: every goal that was not met, not only the first. After
 	##   `Violated` or `Deadlock` the search stopped early, so these two lists
 	##   say only how far it had got.
-	Report(action) : {
-		verdict : Verdict(action),
+	Report(event) : {
+		verdict : Verdict(event),
 		states : U64,
 		depth : U64,
 		steps : U64,
-		broken : List(Str),
-		reached : List({ rule : Str, trace : List(action) }),
+		blamed : List(Str),
+		reached : List({ rule : Str, trace : List(event) }),
 		unreached : List(Str),
 	}
 
@@ -344,11 +352,11 @@ Model := [].{
 	## say in how it runs: see [`Options`](#Model.Options) and [`Report`](#Model.Report).
 	##
 	## ```roc
-	## report = Model.explore(machine, { depth: 100, key: |world| world.reference, verify: EveryStep })
+	## report = Model.explore(machine, { depth: 100, key: |state| state.reference, verify: EveryStep })
 	## ```
 	##
 	## The state needs no `==` and no hash of its own, only its key does.
-	explore : Machine(state, action), Options(state, key) -> Report(action)
+	explore : Machine(state, event), Options(state, key) -> Report(event)
 		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 	explore = |machine, options| {
 		rules = sorted(machine.rules)
@@ -358,18 +366,18 @@ Model := [].{
 		init = machine.init
 		match first_broken(rules.always, init) {
 			Broken(rule) => {
-				broken = match options.blame {
+				blamed = match options.blame {
 					FirstRule => [rule]
 					EveryRule => every_broken(rules.always, init)
 				}
-				return { verdict: Violated({ rule, trace: [] }), states: 1, depth: 0, steps: 0, broken, reached: [], unreached: waiting(rules.goals, rules.step_goals) }
+				return { verdict: Violated({ rule, trace: [] }), states: 1, depth: 0, steps: 0, blamed, reached: [], unreached: waiting(rules.goals, rules.step_goals) }
 			}
 			Fine => {}
 		}
 		rests = !rules.rest.is_empty()
-		tracking = !rules.possible.is_empty()
+		tracking = !rules.reachable.is_empty()
 		var $index = if (tracking) Dict.empty().insert(key(init), 0) else Dict.empty()
-		var $graph = if (tracking) [{ trace: [], next: [], stepped: Bool.False, meets: rules.possible.map(|wanted| (wanted.test)(init)) }] else []
+		var $graph = if (tracking) [{ trace: [], next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(init)) }] else []
 		var $found = rules.goals.keep_if(|wanted| (wanted.test)(init)).map(|met| { id: met.id, rule: met.name, trace: [] })
 		var $state_goals = rules.goals.drop_if(|wanted| (wanted.test)(init))
 		var $step_goals = rules.step_goals
@@ -384,8 +392,8 @@ Model := [].{
 			for node in $frontier {
 				var $moved = Bool.False
 				var $out = []
-				for action in (machine.actions)(node.state) {
-					after = (machine.step)(node.state, action)
+				for event in (machine.enabled)(node.state) {
+					after = (machine.step)(node.state, event)
 					$steps = $steps + 1
 					after_key = key(after)
 					if !$moved and after_key != node.key {
@@ -393,7 +401,7 @@ Model := [].{
 					}
 					new = !$seen.contains(after_key)
 					look = new or every
-					step = { before: node.state, action, after }
+					step = { before: node.state, event, after }
 					state_broken = if (look) first_broken(rules.always, after) else Fine
 					either_broken = match state_broken {
 						Fine => first_broken(rules.step_always, step)
@@ -401,16 +409,16 @@ Model := [].{
 					}
 					match either_broken {
 						Broken(rule) => {
-							broken = match options.blame {
+							blamed = match options.blame {
 								FirstRule => [rule]
 								EveryRule => every_broken(rules.always, after).concat(every_broken(rules.step_always, step))
 							}
 							return {
-								verdict: Violated({ rule, trace: node.trace.append(action) }),
+								verdict: Violated({ rule, trace: node.trace.append(event) }),
 								states: if (new) $seen.len() + 1 else $seen.len(),
 								depth: $level + 1,
 								steps: $steps,
-								broken,
+								blamed,
 								reached: witnesses($found, count),
 								unreached: waiting($state_goals, $step_goals),
 							}
@@ -418,12 +426,12 @@ Model := [].{
 						Fine => {}
 					}
 					if look and $state_goals.any(|wanted| (wanted.test)(after)) {
-						trace = node.trace.append(action)
+						trace = node.trace.append(event)
 						$found = $found.concat($state_goals.keep_if(|wanted| (wanted.test)(after)).map(|met| { id: met.id, rule: met.name, trace }))
 						$state_goals = $state_goals.drop_if(|wanted| (wanted.test)(after))
 					}
 					if $step_goals.any(|wanted| (wanted.test)(step)) {
-						trace = node.trace.append(action)
+						trace = node.trace.append(event)
 						$found = $found.concat($step_goals.keep_if(|wanted| (wanted.test)(step)).map(|met| { id: met.id, rule: met.name, trace }))
 						$step_goals = $step_goals.drop_if(|wanted| (wanted.test)(step))
 					}
@@ -431,14 +439,14 @@ Model := [].{
 						if new {
 							$out = $out.append($graph.len())
 							$index = $index.insert(after_key, $graph.len())
-							$graph = $graph.append({ trace: node.trace.append(action), next: [], stepped: Bool.False, meets: rules.possible.map(|wanted| (wanted.test)(after)) })
+							$graph = $graph.append({ trace: node.trace.append(event), next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(after)) })
 						} else {
 							$out = $out.append($index.get(after_key) ?? 0)
 						}
 					}
 					if new {
 						$seen = $seen.insert(after_key)
-						$next = $next.append({ state: after, key: after_key, trace: node.trace.append(action) })
+						$next = $next.append({ state: after, key: after_key, trace: node.trace.append(event) })
 						$deepest = $level + 1
 					}
 				}
@@ -454,7 +462,7 @@ Model := [].{
 				if rests and !$moved {
 					match first_broken(rules.rest, node.state) {
 						Broken(rule) => {
-							broken = match options.blame {
+							blamed = match options.blame {
 								FirstRule => [rule]
 								EveryRule => every_broken(rules.rest, node.state)
 							}
@@ -463,7 +471,7 @@ Model := [].{
 								states: $seen.len(),
 								depth: $deepest,
 								steps: $steps,
-								broken,
+								blamed,
 								reached: witnesses($found, count),
 								unreached: waiting($state_goals, $step_goals),
 							}
@@ -481,7 +489,7 @@ Model := [].{
 		}
 		extent = if ($frontier.is_empty()) Exhausted else Bounded
 		unreached = waiting($state_goals, $step_goals)
-		strands = if (tracking) stranded($graph, rules.possible) else []
+		strands = if (tracking) stranded($graph, rules.reachable) else []
 		verdict = match strands.first() {
 			Ok(strand) => Stranded(strand)
 			Err(_) => match unreached.first() {
@@ -489,12 +497,12 @@ Model := [].{
 				Err(_) => Holds(extent)
 			}
 		}
-		broken = match (strands.first(), options.blame) {
+		blamed = match (strands.first(), options.blame) {
 			(Ok(strand), FirstRule) => [strand.rule]
 			(Ok(_), EveryRule) => strands.map(|strand| strand.rule)
 			(Err(_), _) => []
 		}
-		{ verdict, states: $seen.len(), depth: $deepest, steps: $steps, broken, reached: witnesses($found, count), unreached }
+		{ verdict, states: $seen.len(), depth: $deepest, steps: $steps, blamed, reached: witnesses($found, count), unreached }
 	}
 
 	## The shortest trace the search found that meets the goal with this name.
@@ -504,7 +512,7 @@ Model := [].{
 	## ```roc
 	## expect Model.witness(Model.explore(counter, { depth: 10, key: |n| n }), "reaches three") == Ok([Up, Up, Up])
 	## ```
-	witness : Report(action), Str -> Try(List(action), [NotReached])
+	witness : Report(event), Str -> Try(List(event), [NotReached])
 	witness = |report, rule| match report.reached.find_first(|met| met.rule == rule) {
 		Ok(met) => Ok(met.trace)
 		Err(_) => Err(NotReached)
@@ -514,24 +522,24 @@ Model := [].{
 	## so what the verdict does and does not establish.
 	##
 	## ```roc
-	## expect Model.explain(Model.explore(counter, { depth: 10, key: |n| n })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 actions from the start, and every step from each of them checked (6 steps). Goals reached: 1 of 1."
+	## expect Model.explain(Model.explore(counter, { depth: 10, key: |n| n })) == "Holds for every reachable state. The search ran out of new states: 4 visited, the farthest 3 events from the start, and every step from each of them checked (6 steps). Goals reached: 1 of 1."
 	## ```
-	explain : Report(action) -> Str
+	explain : Report(event) -> Str
 	explain = |report| {
 		states = report.states.to_str()
 		depth = report.depth.to_str()
 		steps = report.steps.to_str()
 		total = (report.reached.len() + report.unreached.len()).to_str()
 		missed = "${report.unreached.len().to_str()} of ${total}"
-		exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} actions from the start, and every step from each of them checked (${steps} steps)."
+		exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} events from the start, and every step from each of them checked (${steps} steps)."
 		bounded = "The depth limit stopped the search: ${states} states visited, ${steps} steps checked, and the farthest states not stepped from."
 		stopped = "The search stopped there (states visited: ${states}, steps checked: ${steps})."
 		match report.verdict {
 			Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
-			Holds(Bounded) => "Holds within ${depth} actions of the start, and nothing is known beyond that. ${bounded} Goals reached: ${total} of ${total}."
+			Holds(Bounded) => "Holds within ${depth} events of the start, and nothing is known beyond that. ${bounded} Goals reached: ${total} of ${total}."
 			Unreached({ rule: _, extent: Exhausted }) => "No rule fails in any reachable state, and ${missed} goals can never be reached: ${quoted(report.unreached)}. ${exhausted}"
-			Unreached({ rule: _, extent: Bounded }) => "No rule fails within ${depth} actions of the start, and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded}"
-			Violated({ rule, trace }) => "Violated: \"${rule}\" fails at the end of a trace of length ${trace.len().to_str()}, and no shorter trace breaks an `always` rule. Rules broken there: ${quoted(report.broken)}. ${stopped}"
+			Unreached({ rule: _, extent: Bounded }) => "No rule fails within ${depth} events of the start, and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded}"
+			Violated({ rule, trace }) => "Violated: \"${rule}\" fails at the end of a trace of length ${trace.len().to_str()}, and no shorter trace breaks an `always` rule. Rules broken there: ${quoted(report.blamed)}. ${stopped}"
 			Deadlock({ rule, trace }) => "Deadlock: a trace of length ${trace.len().to_str()} leaves the machine at rest where \"${rule}\" forbids it, and no shorter trace breaks any rule. ${stopped}"
 			Stranded({ rule, trace }) => "Stranded: a trace of length ${trace.len().to_str()} leads to a state from which \"${rule}\" can never be met, and no shorter trace leads to such a state. Every state reachable from there was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
 		}
@@ -539,52 +547,52 @@ Model := [].{
 
 	## What happened along one path.
 	##
-	## `trace` holds the actions actually taken, `state` is where the path
+	## `trace` holds the events actually taken, `state` is where the path
 	## ended, and `reached` names the goals met on the way, by a state or by
 	## a step.
 	##
 	## - `Completed`: every choice was taken, or nothing more could happen, and no rule failed.
-	## - `Violated`: an `always` rule failed in `state`, or an `always_step`
+	## - `Violated`: an `always` rule failed in `state`, or a `step_always`
 	##   rule on the step into it. The path stops there.
 	## - `Deadlock`: the path ended at rest in a state its `at_rest` rule forbids.
-	## - `Impossible`: only from [`replay`](#Model.replay). The action at index `at`
-	##   was not among the possible actions in `state`.
-	Run(state, action) : {
-		trace : List(action),
+	## - `Disabled`: only from [`replay`](#Model.replay). The event at index `at`
+	##   was not enabled in `state`.
+	Run(state, event) : {
+		trace : List(event),
 		state : state,
 		reached : List(Str),
-		verdict : [Completed, Violated({ rule : Str }), Deadlock({ rule : Str }), Impossible({ at : U64 })],
+		verdict : [Completed, Violated({ rule : Str }), Deadlock({ rule : Str }), Disabled({ at : U64 })],
 	}
 
-	## Follow one path from `init`, letting each byte choose among the actions
-	## possible at that moment (`byte % count`). Every byte list is therefore a
+	## Follow one path from `init`, letting each byte choose among the events
+	## enabled at that moment (`byte % count`). Every byte list is therefore a
 	## valid path and none is ever rejected. The path ends when the bytes run
 	## out, an `always` rule fails, or nothing can happen.
 	##
 	## This is the body of a fuzz target: pass it the fuzzer's bytes and crash
 	## unless the verdict is `Completed`. The same bytes always give the same
 	## path, and a shorter byte list gives a prefix of it, so the fuzzer's
-	## minimiser shortens the trace. Only the first 256 possible actions in a
+	## minimiser shortens the trace. Only the first 256 enabled events in a
 	## state can be chosen.
 	##
 	## ```roc
-	## # At 0 only `Up` is possible; at 1 and 2, byte 0 picks `Up` and byte 1 `Down`.
+	## # At 0 only `Up` is enabled; at 1 and 2, byte 0 picks `Up` and byte 1 `Down`.
 	## expect Model.walk(counter, [0, 0, 1]) == { trace: [Up, Up, Down], state: 1, reached: [], verdict: Completed }
 	## ```
-	walk : Machine(state, action), List(U8) -> Run(state, action)
+	walk : Machine(state, event), List(U8) -> Run(state, event)
 		where [state.is_eq : state, state -> Bool]
 	walk = |machine, bytes| strict(
 		drive(
 			machine,
 			bytes,
 			|state, byte, _| {
-				options = (machine.actions)(state)
+				options = (machine.enabled)(state)
 				count = options.len()
 				if count == 0 {
 					Stop
 				} else {
 					match options.get(byte.to_u64() % count) {
-						Ok(action) => Take({ action, listed: Bool.True })
+						Ok(event) => Take({ event, listed: Bool.True })
 						Err(_) => Stop
 					}
 				}
@@ -592,94 +600,96 @@ Model := [].{
 		),
 	)
 
-	## Follow a path given as actions, checking that each one is possible when
+	## Follow a path given as events, checking that each one is enabled when
 	## its turn comes. Paste the trace from a failed [`check`](#Model.check) or a
 	## fuzzer's finding here to keep it as an ordinary `expect`.
 	##
 	## ```roc
 	## expect Model.replay(counter, [Up, Up, Up]).reached == ["reaches three"]
-	## expect Model.replay(counter, [Up, Down, Down]).verdict == Impossible({ at: 2 })
+	## expect Model.replay(counter, [Up, Down, Down]).verdict == Disabled({ at: 2 })
 	## ```
-	replay : Machine(state, action), List(action) -> Run(state, action)
-		where [state.is_eq : state, state -> Bool, action.is_eq : action, action -> Bool]
+	replay : Machine(state, event), List(event) -> Run(state, event)
+		where [state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool]
 	replay = |machine, trace| strict(
 		drive(
 			machine,
 			trace,
-			|state, action, at| {
-				if ((machine.actions)(state).contains(action)) Take({ action, listed: Bool.True }) else Refuse(at)
+			|state, event, at| {
+				if ((machine.enabled)(state).contains(event)) Take({ event, listed: Bool.True }) else Refuse(at)
 			},
 		),
 	)
 
-	## What happened along a path of actions applied as given.
+	## What happened along a path of events applied as given.
 	##
 	## As [`Run`](#Model.Run), and besides: `unreached` names every goal the
-	## path did not meet, in the order the rules are written, and `outside`
-	## holds the index of each action that `actions` did not list when its
+	## path did not meet, in the order the rules are written, and `disabled`
+	## holds the index of each event that `enabled` did not list when its
 	## turn came. Those were applied all the same, so a rule that failed
 	## after one may be the path's fault and not the machine's.
-	Applied(state, action) : {
-		trace : List(action),
+	Applied(state, event) : {
+		trace : List(event),
 		state : state,
 		reached : List(Str),
 		unreached : List(Str),
-		outside : List(U64),
+		disabled : List(U64),
 		verdict : [Completed, Violated({ rule : Str }), Deadlock({ rule : Str })],
 	}
 
-	## Follow a path given as actions without asking whether each one is
-	## possible: `step` is called with every action in turn, and the rules
+	## Follow a path given as events without asking whether each one is
+	## enabled: `step` is called with every event in turn, and the rules
 	## are checked as it goes. Use it to grade a path made elsewhere against
 	## a machine's rules and goals: the schedule of an existing test, or the
-	## actions a fuzz target decodes from its input. The machine then needs
-	## no `actions` wide enough to list every action such a path may use.
+	## events a fuzz target decodes from its input. The machine then needs
+	## no `enabled` wide enough to list every event such a path may use.
 	##
-	## Because `actions` is not consulted first, `step` must accept whatever
+	## Because `enabled` is not consulted first, `step` must accept whatever
 	## the path holds.
 	##
 	## ```roc
-	## # At 3 only `Down` is possible. The fourth `Up` is applied all the same.
+	## # At 3 only `Down` is enabled. The fourth `Up` is applied all the same.
 	## expect Model.apply(counter, [Up, Up, Up, Up]) == {
 	## 	trace: [Up, Up, Up, Up],
 	## 	state: 4,
 	## 	reached: ["reaches three"],
 	## 	unreached: [],
-	## 	outside: [3],
+	## 	disabled: [3],
 	## 	verdict: Violated({ rule: "never above three" }),
 	## }
 	## ```
-	apply : Machine(state, action), List(action) -> Applied(state, action)
-		where [state.is_eq : state, state -> Bool, action.is_eq : action, action -> Bool]
+	apply : Machine(state, event), List(event) -> Applied(state, event)
+		where [state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool]
 	apply = |machine, path| {
-		ran = drive(machine, path, |state, action, _| Take({ action, listed: (machine.actions)(state).contains(action) }))
+		ran = drive(machine, path, |state, event, _| Take({ event, listed: (machine.enabled)(state).contains(event) }))
 		rules = sorted(machine.rules)
 		{
 			trace: ran.trace,
 			state: ran.state,
 			reached: ran.reached,
 			unreached: waiting(rules.goals, rules.step_goals).drop_if(|name| ran.reached.contains(name)),
-			outside: ran.outside,
+			disabled: ran.disabled,
 			verdict: ran.verdict,
 		}
 	}
 
-	## What one step from a given state showed.
+	## What [`step_from`](#Model.step_from) concluded about one step from a given state.
 	##
 	## - `Outside`: the state itself breaks this `always` rule, so it says nothing. A fuzz target rejects it.
-	## - `Preserved`: each of `actions` possible actions was a step that keeps
-	##   every `always_step` rule, into a state that keeps every `always` rule.
+	## - `Preserved`: each of the `events` enabled events was a step that keeps
+	##   every `step_always` rule, into a state that keeps every `always` rule.
 	##   `reached` names the goals met by the state, by one of those steps or
 	##   by a state one led to.
-	## - `Broken`: after `action`, this `always` rule fails, or the step itself breaks this `always_step` rule.
+	## - `Broken`: after `event`, this `always` rule fails, or the step itself breaks this `step_always` rule.
 	## - `Stuck`: the state satisfies every `always` rule but is at rest where its `at_rest` rule forbids.
-	Step(action) : [Outside({ rule : Str }), Preserved({ actions : U64, reached : List(Str) }), Broken({ rule : Str, action : action }), Stuck({ rule : Str })]
+	StepVerdict(event) : [Outside({ rule : Str }), Preserved({ events : U64, reached : List(Str) }), Broken({ rule : Str, event : event }), Stuck({ rule : Str })]
 
-	## Start from any state at all, reachable or not, and take each possible
-	## action once.
+	## Start from any state at all, reachable or not, and take each enabled
+	## event once.
 	##
 	## If the rules hold in `init`, and no rule-satisfying state can break them
 	## in one step, then they hold in every reachable state, however far away.
+	## This is the induction step of a proof by induction, and `init` is the
+	## base case; a rule set that passes is an inductive invariant.
 	## So feed this states from a generator instead of walking to them: a state
 	## one step short of a sequence-number wrap is as easy to generate as an
 	## empty one.
@@ -690,10 +700,10 @@ Model := [].{
 	## enough when this only ever answers `Outside` or `Preserved`.
 	##
 	## ```roc
-	## expect Model.step_from(counter, 2) == Preserved({ actions: 2, reached: ["reaches three"] })
+	## expect Model.step_from(counter, 2) == Preserved({ events: 2, reached: ["reaches three"] })
 	## expect Model.step_from(counter, 7) == Outside({ rule: "never above three" })
 	## ```
-	step_from : Machine(state, action), state -> Step(action)
+	step_from : Machine(state, event), state -> StepVerdict(event)
 		where [state.is_eq : state, state -> Bool]
 	step_from = |machine, state| {
 		rules = sorted(machine.rules)
@@ -703,19 +713,19 @@ Model := [].{
 			}
 			Fine => {}
 		}
-		options = (machine.actions)(state)
+		options = (machine.enabled)(state)
 		var $moved = Bool.False
 		var $reached = reached(rules.goals, state, [])
-		for action in options {
-			next = (machine.step)(state, action)
-			step = { before: state, action, after: next }
+		for event in options {
+			next = (machine.step)(state, event)
+			step = { before: state, event, after: next }
 			either_broken = match first_broken(rules.always, next) {
 				Fine => first_broken(rules.step_always, step)
 				Broken(rule) => Broken(rule)
 			}
 			match either_broken {
 				Broken(rule) => {
-					return Broken({ rule, action })
+					return Broken({ rule, event })
 				}
 				Fine => {}
 			}
@@ -732,11 +742,11 @@ Model := [].{
 				Fine => {}
 			}
 		}
-		Preserved({ actions: options.len(), reached: $reached })
+		Preserved({ events: options.len(), reached: $reached })
 	}
 
 	## Walks from `init` as a fuzz target. The fuzzer's bytes are the input,
-	## each one choosing among the possible actions ([`walk`](#Model.walk)), so
+	## each one choosing among the enabled events ([`walk`](#Model.walk)), so
 	## no input is rejected and the minimiser shortens the trace by deleting
 	## bytes. `show` prints the trace taken, the state it ended in and the
 	## verdict. Bound the walk's length with the runner's `--max-input-size`.
@@ -756,10 +766,10 @@ Model := [].{
 	##
 	## When the code under test crashes on a walk, `show` crashes with it,
 	## because it has to take the walk to know the trace. Use
-	## [`path_target`](#Model.path_target) where that matters: its `show`
+	## [`apply_target`](#Model.apply_target) where that matters: its `show`
 	## prints the path without running it.
-	walk_target : { name : Str, machine : Machine(state, action), examples : List(Fuzz.Example(List(U8))) } -> Target
-		where [state.is_eq : state, state -> Bool, action.is_eq : action, action -> Bool]
+	walk_target : { name : Str, machine : Machine(state, event), examples : List(Fuzz.Example(List(U8))) } -> Target
+		where [state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool]
 	walk_target = |{ name, machine, examples }| Fuzz.target_with!({
 		name,
 		examples,
@@ -776,23 +786,23 @@ Model := [].{
 
 	## An example for a [`walk_target`](#Model.walk_target): the input that
 	## makes [`walk`](#Model.walk) take exactly this trace. The bytes are
-	## worked out when the runner prepares its examples, and an action that is
-	## not possible when its turn comes, or is not among the first 256 that
-	## are, fails that preparation and names the action.
-	walk_example : Machine(state, action), { name : Str, revision : Str, trace : List(action) } -> Fuzz.Example(List(U8))
-		where [action.is_eq : action, action -> Bool]
+	## worked out when the runner prepares its examples, and an event that is
+	## not enabled when its turn comes, or is not among the first 256 that
+	## are, fails that preparation and names the event.
+	walk_example : Machine(state, event), { name : Str, revision : Str, trace : List(event) } -> Fuzz.Example(List(U8))
+		where [event.is_eq : event, event -> Bool]
 	walk_example = |machine, { name, revision, trace }| Fuzz.example({
 		name,
 		revision,
 		make: || match walk_bytes(machine, trace) {
 			Ok(bytes) => bytes
-			Err(Impossible(stopped)) => crash "example ${name}: action ${stopped.at.to_str()} of its trace is not possible"
+			Err(Disabled(stopped)) => crash "example ${name}: event ${stopped.at.to_str()} of its trace is not enabled"
 		},
 	})
 
 	## A path from `init` made by `decode` from the fuzzer's bytes and applied
 	## as it comes ([`apply`](#Model.apply)), as a fuzz target: the machine's
-	## `actions` are not asked whether each action is possible, so the actions
+	## `enabled` is not asked whether each event is enabled, so the events
 	## can be drawn from a space far too wide to list. `decode` must be total,
 	## so that no input is rejected, and should turn a prefix of the bytes
 	## into a prefix of the path, so that the minimiser shortens the trace.
@@ -802,7 +812,7 @@ Model := [].{
 	## `retain` prints goes here as it is.
 	##
 	## ```roc
-	## target = Model.path_target({
+	## target = Model.apply_target({
 	## 	name: "index",
 	## 	machine: Index.machine,
 	## 	decode: Index.path,
@@ -812,18 +822,18 @@ Model := [].{
 	##
 	## `show` prints the decoded path and does not run it. The path is in the
 	## input, so when the code under test crashes on it, `show` still prints
-	## the trace that led there: the last action of the minimised input is
+	## the trace that led there: the last event of the minimised input is
 	## the one that crashed. `TARGET replay` names the goals an input reaches.
-	path_target : { name : Str, machine : Machine(state, action), decode : List(U8) -> List(action), examples : List(Fuzz.Example(List(U8))) } -> Target
-		where [state.is_eq : state, state -> Bool, action.is_eq : action, action -> Bool]
-	path_target = |{ name, machine, decode, examples }| Fuzz.target_with!({
+	apply_target : { name : Str, machine : Machine(state, event), decode : List(U8) -> List(event), examples : List(Fuzz.Example(List(U8))) } -> Target
+		where [state.is_eq : state, state -> Bool, event.is_eq : event, event -> Bool]
+	apply_target = |{ name, machine, decode, examples }| Fuzz.target_with!({
 		name,
 		examples,
 		generator: Fuzz.raw_bytes,
 		test!: |bytes| {
 			# The runner adds up the goals of a campaign, so an input says only
-			# what it reached, and asks nothing of `actions`.
-			run = drive(machine, decode(bytes), |_, action, _| Take({ action, listed: Bool.True }))
+			# what it reached, and asks nothing of `enabled`.
+			run = drive(machine, decode(bytes), |_, event, _| Take({ event, listed: Bool.True }))
 			match run.verdict {
 				Completed => kept!(run.reached)
 				_ => crash "${Str.inspect(run.verdict)} after ${Str.inspect(run.trace)}"
@@ -856,7 +866,7 @@ Model := [].{
 	## goes, and it asks two things of you: `always` rules strong enough that
 	## no unreachable state satisfies them (see [`step_from`](#Model.step_from)),
 	## and a generator that makes states which satisfy them often.
-	step_target : { name : Str, machine : Machine(state, action), generator : Fuzz.Generator(state), examples : List(Fuzz.Example(state)) } -> Target
+	step_target : { name : Str, machine : Machine(state, event), generator : Fuzz.Generator(state), examples : List(Fuzz.Example(state)) } -> Target
 		where [state.is_eq : state, state -> Bool, state.Fuzz.Encodable, state.Fuzz.Parseable(errs)]
 	step_target = |{ name, machine, generator, examples }| Fuzz.target_with!({
 		name,
@@ -890,21 +900,21 @@ itself = |state| state
 Held(subject) : { id : U64, name : Str, test : subject -> Bool }
 
 ## A machine's rules, sorted by kind.
-Sorted(state, action) : {
+Sorted(state, event) : {
 	always : List(Held(state)),
 	goals : List(Held(state)),
 	rest : List(Held(state)),
-	possible : List(Held(state)),
-	step_always : List(Held(Model.Transition(state, action))),
-	step_goals : List(Held(Model.Transition(state, action))),
+	reachable : List(Held(state)),
+	step_always : List(Held(Model.Transition(state, event))),
+	step_goals : List(Held(Model.Transition(state, event))),
 }
 
-sorted : List(Model.Rule(state, action)) -> Sorted(state, action)
+sorted : List(Model.Rule(state, event, Bool)) -> Sorted(state, event)
 sorted = |rules| {
 	var $always = []
 	var $goals = []
 	var $rest = []
-	var $possible = []
+	var $reachable = []
 	var $step_always = []
 	var $step_goals = []
 	var $id = 0
@@ -919,32 +929,32 @@ sorted = |rules| {
 			AtRest(name, test) => {
 				$rest = $rest.append({ id: $id, name, test })
 			}
-			AlwaysPossible(name, test) => {
-				$possible = $possible.append({ id: $id, name, test })
+			AlwaysReachable(name, test) => {
+				$reachable = $reachable.append({ id: $id, name, test })
 			}
-			AlwaysStep(name, test) => {
+			StepAlways(name, test) => {
 				$step_always = $step_always.append({ id: $id, name, test })
 			}
-			SometimesStep(name, test) => {
+			StepSometimes(name, test) => {
 				$step_goals = $step_goals.append({ id: $id, name, test })
 			}
 		}
 		$id = $id + 1
 	}
-	{ always: $always, goals: $goals, rest: $rest, possible: $possible, step_always: $step_always, step_goals: $step_goals }
+	{ always: $always, goals: $goals, rest: $rest, reachable: $reachable, step_always: $step_always, step_goals: $step_goals }
 }
 
-## A state a search visited, as an `always_possible` rule needs it: how it
+## A state a search visited, as an `always_reachable` rule needs it: how it
 ## was first reached, where its steps lead, whether it was stepped from, and
 ## which of the rules' targets it satisfies.
-Visited(action) : { trace : List(action), next : List(U64), stepped : Bool, meets : List(Bool) }
+Visited(event) : { trace : List(event), next : List(U64), stepped : Bool, meets : List(Bool) }
 
-## For each `always_possible` rule, in order, a shortest trace to a state
+## For each `always_reachable` rule, in order, a shortest trace to a state
 ## from which none of its targets can be reached. A state not stepped from
 ## counts as one that can, so every answer is final. The states are in the
 ## order the search met them, nearest first, so the first stranded one has
 ## a shortest trace.
-stranded : List(Visited(action)), List(Held(state)) -> List({ rule : Str, trace : List(action) })
+stranded : List(Visited(event)), List(Held(state)) -> List({ rule : Str, trace : List(event) })
 stranded = |graph, rules| {
 	var $before = graph.map(|_| [])
 	var $from = 0
@@ -1045,7 +1055,7 @@ waiting = |state_goals, step_goals| {
 }
 
 ## The goals met, in the order their rules were written.
-witnesses : List({ id : U64, rule : Str, trace : List(action) }), U64 -> List({ rule : Str, trace : List(action) })
+witnesses : List({ id : U64, rule : Str, trace : List(event) }), U64 -> List({ rule : Str, trace : List(event) })
 witnesses = |found, count| {
 	var $met = []
 	for id in 0..<count {
@@ -1074,27 +1084,27 @@ reached = |wanted_goals, subject, seen| {
 }
 
 ## Is this state at rest: can nothing happen, or nothing that changes it?
-resting : Model.Machine(state, action), state -> Bool
+resting : Model.Machine(state, event), state -> Bool
 	where [state.is_eq : state, state -> Bool]
-resting = |machine, state| (machine.actions)(state).all(|action| (machine.step)(state, action) == state)
+resting = |machine, state| (machine.enabled)(state).all(|event| (machine.step)(state, event) == state)
 
 ## The bytes that make `walk` take exactly this trace, or the index of the
-## first action that is not possible (or is beyond the 256 a byte can choose).
-walk_bytes : Model.Machine(state, action), List(action) -> Try(List(U8), [Impossible({ at : U64 })])
-	where [action.is_eq : action, action -> Bool]
+## first event that is not enabled (or is beyond the 256 a byte can choose).
+walk_bytes : Model.Machine(state, event), List(event) -> Try(List(U8), [Disabled({ at : U64 })])
+	where [event.is_eq : event, event -> Bool]
 walk_bytes = |machine, trace| {
 	var $state = machine.init
 	var $bytes = []
-	for action in trace {
-		match position((machine.actions)($state), action) {
+	for event in trace {
+		match position((machine.enabled)($state), event) {
 			Ok(index) if index < 256 => {
 				$bytes = $bytes.append(index.to_u8_wrap())
 			}
 			_ => {
-				return Err(Impossible({ at: $bytes.len() }))
+				return Err(Disabled({ at: $bytes.len() }))
 			}
 		}
-		$state = (machine.step)($state, action)
+		$state = (machine.step)($state, event)
 	}
 	Ok($bytes)
 }
@@ -1114,23 +1124,23 @@ position = |items, wanted| {
 
 ## What `drive` found along one path. `refused` is the index of a choice that
 ## `choose` would not take, which ends the path.
-Path(state, action) : {
-	trace : List(action),
+Path(state, event) : {
+	trace : List(event),
 	state : state,
 	reached : List(Str),
-	outside : List(U64),
+	disabled : List(U64),
 	verdict : [Completed, Violated({ rule : Str }), Deadlock({ rule : Str })],
 	refused : [Nothing, At(U64)],
 }
 
 ## A path as `walk` and `replay` report it.
-strict : Path(state, action) -> Model.Run(state, action)
+strict : Path(state, event) -> Model.Run(state, event)
 strict = |path| {
 	trace: path.trace,
 	state: path.state,
 	reached: path.reached,
 	verdict: match path.refused {
-		At(at) => Impossible({ at: at })
+		At(at) => Disabled({ at: at })
 		Nothing => match path.verdict {
 			Completed => Completed
 			Violated(found) => Violated(found)
@@ -1140,32 +1150,32 @@ strict = |path| {
 }
 
 ## The loop behind `walk`, `replay`, `apply` and the fuzz targets. `choose`
-## turns the state and the next choice into the action to take, and says
-## whether that action was among the possible ones. It asks `actions` only if
+## turns the state and the next choice into the event to take, and says
+## whether that event was among the enabled ones. It asks `enabled` only if
 ## it needs to, so a path that is applied as it comes costs nothing there.
-drive : Model.Machine(state, action), List(choice), (state, choice, U64 -> [Take({ action : action, listed : Bool }), Stop, Refuse(U64)]) -> Path(state, action)
+drive : Model.Machine(state, event), List(choice), (state, choice, U64 -> [Take({ event : event, listed : Bool }), Stop, Refuse(U64)]) -> Path(state, event)
 	where [state.is_eq : state, state -> Bool]
 drive = |machine, choices, choose| {
 	rules = sorted(machine.rules)
 	var $state = machine.init
 	var $trace = []
-	var $outside = []
+	var $disabled = []
 	var $reached = reached(rules.goals, $state, [])
 	match first_broken(rules.always, $state) {
 		Broken(rule) => {
-			return { trace: $trace, state: $state, reached: $reached, outside: $outside, verdict: Violated({ rule: rule }), refused: Nothing }
+			return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Violated({ rule: rule }), refused: Nothing }
 		}
 		Fine => {}
 	}
 	for choice in choices {
 		match choose($state, choice, $trace.len()) {
-			Take({ action, listed }) => {
+			Take({ event, listed }) => {
 				if !listed {
-					$outside = $outside.append($trace.len())
+					$disabled = $disabled.append($trace.len())
 				}
-				step = { before: $state, action, after: (machine.step)($state, action) }
+				step = { before: $state, event, after: (machine.step)($state, event) }
 				$state = step.after
-				$trace = $trace.append(action)
+				$trace = $trace.append(event)
 				state_broken = first_broken(rules.always, $state)
 				either_broken = match state_broken {
 					Fine => first_broken(rules.step_always, step)
@@ -1173,14 +1183,14 @@ drive = |machine, choices, choose| {
 				}
 				match either_broken {
 					Broken(rule) => {
-						return { trace: $trace, state: $state, reached: $reached, outside: $outside, verdict: Violated({ rule: rule }), refused: Nothing }
+						return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Violated({ rule: rule }), refused: Nothing }
 					}
 					Fine => {}
 				}
 				$reached = reached(rules.step_goals, step, reached(rules.goals, $state, $reached))
 			}
 			Refuse(at) => {
-				return { trace: $trace, state: $state, reached: $reached, outside: $outside, verdict: Completed, refused: At(at) }
+				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: At(at) }
 			}
 			Stop => {
 				break
@@ -1191,12 +1201,12 @@ drive = |machine, choices, choose| {
 	if !rules.rest.is_empty() and resting(machine, $state) {
 		match first_broken(rules.rest, $state) {
 			Broken(rule) => {
-				return { trace: $trace, state: $state, reached: $reached, outside: $outside, verdict: Deadlock({ rule: rule }), refused: Nothing }
+				return { trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Deadlock({ rule: rule }), refused: Nothing }
 			}
 			Fine => {}
 		}
 	}
-	{ trace: $trace, state: $state, reached: $reached, outside: $outside, verdict: Completed, refused: Nothing }
+	{ trace: $trace, state: $state, reached: $reached, disabled: $disabled, verdict: Completed, refused: Nothing }
 }
 
 # ---------------------------------------------------------------------------
@@ -1207,8 +1217,8 @@ drive = |machine, choices, choose| {
 counter : U64, U64 -> Model.Machine(U64, [Up, Down])
 counter = |top, limit| {
 	init: 0,
-	actions: |n| if (n == 0) [Up] else if (n == top) [Down] else [Up, Down],
-	step: |n, action| match action {
+	enabled: |n| if (n == 0) [Up] else if (n == top) [Down] else [Up, Down],
+	step: |n, event| match event {
 		Up => n + 1
 		Down => n - 1
 	},
@@ -1228,21 +1238,21 @@ expect Model.check(counter(3, 4), { depth: 3 }) == { verdict: Holds(Bounded), st
 expect Model.check(counter(3, 4), { depth: 4 }) == { verdict: Holds(Exhausted), states: 4, depth: 3 }
 expect Model.check(counter(3, 4), { depth: 0 }) == { verdict: Unreached({ rule: "reaches three", extent: Bounded }), states: 1, depth: 0 }
 
-# Byte 0 picks the first possible action, byte 1 the second.
+# Byte 0 picks the first enabled event, byte 1 the second.
 expect Model.walk(counter(9, 10), [0, 0, 1, 0]) == { trace: [Up, Up, Down, Up], state: 2, reached: [], verdict: Completed }
 expect Model.walk(counter(9, 2), [0, 0, 0, 0]) == { trace: [Up, Up], state: 2, reached: [], verdict: Violated({ rule: "stays below the limit" }) }
 expect Model.walk(counter(9, 10), [0, 0, 0]).reached == ["reaches three"]
 
 expect Model.replay(counter(9, 10), [Up, Up, Down]).verdict == Completed
-expect Model.replay(counter(9, 10), [Up, Down, Down]) == { trace: [Up, Down], state: 0, reached: [], verdict: Impossible({ at: 2 }) }
+expect Model.replay(counter(9, 10), [Up, Down, Down]) == { trace: [Up, Down], state: 0, reached: [], verdict: Disabled({ at: 2 }) }
 
-# `walk_bytes` and `walk` are inverses on possible traces.
+# `walk_bytes` and `walk` are inverses on traces of enabled events.
 expect walk_bytes(counter(9, 10), [Up, Up, Down, Up]) == Ok([0, 0, 1, 0])
-expect walk_bytes(counter(9, 10), [Down]) == Err(Impossible({ at: 0 }))
+expect walk_bytes(counter(9, 10), [Down]) == Err(Disabled({ at: 0 }))
 
 # One step from anywhere: 3 is fine below a limit of 5, 4 steps over it, 7 is outside.
-expect Model.step_from(counter(9, 5), 3) == Preserved({ actions: 2, reached: ["reaches three"] })
-expect Model.step_from(counter(9, 5), 4) == Broken({ rule: "stays below the limit", action: Up })
+expect Model.step_from(counter(9, 5), 3) == Preserved({ events: 2, reached: ["reaches three"] })
+expect Model.step_from(counter(9, 5), 4) == Broken({ rule: "stays below the limit", event: Up })
 expect Model.step_from(counter(9, 5), 7) == Outside({ rule: "stays below the limit" })
 
 ## A lift that jams when it reaches the top floor: every button still responds
@@ -1250,8 +1260,8 @@ expect Model.step_from(counter(9, 5), 7) == Outside({ rule: "stays below the lim
 lift : Model.Machine(U64, [Up, Down])
 lift = {
 	init: 0,
-	actions: |_| [Up, Down],
-	step: |floor, action| match action {
+	enabled: |_| [Up, Down],
+	step: |floor, event| match event {
 		Up => if (floor < 2) floor + 1 else floor
 		Down => if (floor == 2 or floor == 0) floor else floor - 1
 	},

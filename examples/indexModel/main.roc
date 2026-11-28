@@ -29,7 +29,7 @@ import ReadyIndex
 
 machine = IndexPaths.widen(IndexModel.machine(ReadyIndex.empty()))
 
-target = Model.path_target({
+target = Model.apply_target({
 	name: "index",
 	machine,
 	decode: IndexPaths.shaped,

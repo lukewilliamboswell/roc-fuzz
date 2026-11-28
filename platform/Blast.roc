@@ -11,13 +11,13 @@ import Circuit
 Blast := [].{
 	Out : [Word(List(I32)), Bit(I32)]
 
-	## What a term is built from: the wires of each declared unknown, by
+	## What a term is built from: the wires of each declared free variable, by
 	## position, and the value and `defined` wire of each definition of the
 	## `Given` the term is inside.
 	Scope : { inputs : List(List(I32)), frame : List((Out, I32)) }
 
 	## A claim as one wire: true exactly when `Term.holds` is `Ok(True)`.
-	## `inputs` gives the wires of each declared unknown, by position.
+	## `inputs` gives the wires of each declared free variable, by position.
 	holds : Circuit.Net, List(List(I32)), Term -> Try((Circuit.Net, I32), Term.Fault)
 	holds = |net, inputs, term| {
 		(net1, value, defined) = bit(net, { inputs, frame: [] }, term)?
