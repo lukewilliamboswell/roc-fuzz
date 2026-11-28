@@ -199,23 +199,42 @@ extern "c" fn mach_timebase_info(info: *MachTimebase) c_int;
 extern "c" fn mach_absolute_time() u64;
 extern "c" fn mach_wait_until(deadline: u64) c_int;
 
+fn tickerNow() u64 {
+    if (builtin.os.tag.isDarwin()) return mach_absolute_time();
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn tickerWait(deadline: u64) void {
+    if (builtin.os.tag.isDarwin()) {
+        _ = mach_wait_until(deadline);
+    } else {
+        const ts: std.c.timespec = .{
+            .sec = @intCast(deadline / std.time.ns_per_s),
+            .nsec = @intCast(deadline % std.time.ns_per_s),
+        };
+        _ = std.c.clock_nanosleep(.MONOTONIC, .{ .ABSTIME = true }, &ts, null);
+    }
+}
+
 fn ticker(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     // Sleep to absolute deadlines so oversleeping does not lower the rate.
-    var timebase: MachTimebase = undefined;
-    _ = mach_timebase_info(&timebase);
+    var timebase: MachTimebase = .{ .numer = 1, .denom = 1 };
+    if (builtin.os.tag.isDarwin()) _ = mach_timebase_info(&timebase);
     const step = @max(1, ticker_interval_ns * timebase.denom / timebase.numer);
     // Sleep in slices of at most 10 ms so `stop` never waits out a long
     // interval.
     const slice = @max(1, 10 * std.time.ns_per_ms * timebase.denom / timebase.numer);
-    var deadline = mach_absolute_time();
+    var deadline = tickerNow();
     outer: while (@atomicLoad(bool, &ticker_running, .acquire)) {
         deadline += step;
-        const now = mach_absolute_time();
+        const now = tickerNow();
         if (deadline < now) deadline = now + step;
         while (true) {
-            const t = mach_absolute_time();
+            const t = tickerNow();
             if (t >= deadline) break;
-            _ = mach_wait_until(@min(deadline, t + slice));
+            tickerWait(@min(deadline, t + slice));
             if (!@atomicLoad(bool, &ticker_running, .acquire)) break :outer;
         }
         _ = @atomicRmw(u64, &stats.ticks, .Add, 1, .monotonic);
@@ -301,4 +320,32 @@ pub const SnapshotIterator = struct {
 
 pub fn snapshots() SnapshotIterator {
     return .{};
+}
+
+test "Linux ticker samples the interrupted thread" {
+    if (builtin.os.tag != .linux or native_arch != .x86_64) return error.SkipZigTest;
+
+    var previous: std.c.Sigaction = undefined;
+    try std.testing.expectEqual(0, std.c.sigaction(.PROF, null, &previous));
+    defer _ = std.c.sigaction(.PROF, &previous, null);
+
+    const boundary = capture.boundary_fp;
+    capture.boundary_fp = @frameAddress();
+    defer capture.boundary_fp = boundary;
+
+    try install(std.testing.allocator, 0, .snapshot, 1024 * 1024);
+    defer release(std.testing.allocator);
+    try start(1000, .ticker);
+    enter();
+    const deadline = tickerNow() + 100 * std.time.ns_per_ms;
+    while (tickerNow() < deadline) std.atomic.spinLoopHint();
+    leave();
+    stop();
+
+    try std.testing.expect(stats.ticks > 0);
+    try std.testing.expectEqual(0, stats.no_context);
+    var it = snapshots();
+    const sample = it.next() orelse return error.NoSamples;
+    try std.testing.expect(sample.pc != 0 and sample.sp < capture.boundary_fp);
+    try std.testing.expect(sample.stack.len > 0);
 }

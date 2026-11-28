@@ -19,6 +19,7 @@
 //! input's name is printed first.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("../roc_platform_abi.zig");
 const quality = @import("../quality_runner.zig");
 const capture = @import("capture.zig");
@@ -108,7 +109,7 @@ extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
 /// Monotonic nanoseconds. macOS `clock_gettime(CLOCK_MONOTONIC)` only has
 /// microsecond resolution; CLOCK_UPTIME_RAW is the 24 MHz tick (41.7 ns).
 pub fn nowNs() u64 {
-    if (@import("builtin").os.tag == .macos) return clock_gettime_nsec_np(8);
+    if (builtin.os.tag == .macos) return clock_gettime_nsec_np(8);
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
@@ -380,7 +381,7 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
         .tables => true,
         .@"frame-pointers" => false,
     };
-    if (s.use_tables and !s.unwinder.hasTables()) fail("--unwind=tables: the executable has no __unwind_info or __eh_frame", .{});
+    if (s.use_tables and !s.unwinder.hasTables()) fail("--unwind=tables: no supported unwind tables loaded for this executable", .{});
     s.executable = std.process.executablePathAlloc(io(), arena) catch "";
     s.source_dirs = options.source_dirs.items;
     return s;
@@ -626,6 +627,8 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         });
         const total_unwind = unwinder.stats;
         note(&notes, arena, "allocations: stacks unwound synchronously from the unwind tables on the live stack at each allocation ({d} return addresses, {d} unwinds short of the boundary; the allocation pass took {d:.1} ms)", .{ total_unwind.frames - alloc_unwind_before.frames, totals.incomplete_stacks, @as(f64, @floatFromInt(alloc_ns)) / 1e6 });
+    } else if (builtin.os.tag == .linux) {
+        note(&notes, arena, "unwind: Linux uses frame-pointer stack walks, which can skip callers in code compiled without frame pointers", .{});
     } else {
         note(&notes, arena, "unwind: stacks walked along frame-pointer records ({s}; {d} functions save x30 without one); the allocation pass took {d:.1} ms", .{
             if (s.unwind_choice == .@"frame-pointers") "--unwind=frame-pointers" else "every function that saves x30 builds a record",
@@ -645,6 +648,8 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
                 per_sample(stats.samples - stats.incomplete, stats.samples),
                 @as(f64, @floatFromInt(depth_total)) / @as(f64, @floatFromInt(stats.samples)),
             });
+        } else if (builtin.os.tag == .linux) {
+            note(&notes, arena, "cpu: mean captured stack depth {d:.1} addresses", .{@as(f64, @floatFromInt(depth_total)) / @as(f64, @floatFromInt(stats.samples))});
         } else note(&notes, arena, "cpu: {d:.1}% of stacks rooted at the Roc entry point roc_star_run; {d:.1}% of walks reached the host boundary; link register used for {d:.1}% (frameless leaf, prologue or epilogue), saved return slot for {d:.1}% (x30 saved without a frame record); mean depth {d:.1} addresses", .{
             per_sample(rooted, stats.samples),
             per_sample(stats.samples - stats.incomplete, stats.samples),

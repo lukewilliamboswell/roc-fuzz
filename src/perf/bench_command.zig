@@ -1121,10 +1121,13 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         note(&notes, arena, "build: instrumented (--fuzz): every number here is distorted by sanitizer-coverage counters and comparison tracing (often several-fold); rebuild with roc build --debug (no --fuzz) to benchmark", .{});
     } else note(&notes, arena, "build: plain (no --fuzz): undistorted", .{});
     note(&notes, arena, "method: per case, warm-up runs (at least 1, up to 50 ms or 1000 runs), then timed runs until {d} runs and {d:.2} s, capped at {d:.2} s or {d} runs; every run is measured on its own, between the start of the Bench region and the hand-over of its result; setup is not measured", .{ o.min_runs, o.min_time_s, o.max_time_s, o.max_runs });
-    note(&notes, arena, "method: instructions and cycles come from proc_pid_rusage (read overhead {d} instructions / {d} cycles subtracted); ns from the 24 MHz uptime clock (41.7 ns ticks), so runs shorter than a few microseconds are quantised", .{ counters.overhead.instructions, counters.overhead.cycles });
+    if (counters.available) {
+        note(&notes, arena, "method: instructions and cycles come from proc_pid_rusage (read overhead {d} instructions / {d} cycles subtracted); ns from the 24 MHz uptime clock (41.7 ns ticks), so runs shorter than a few microseconds are quantised", .{ counters.overhead.instructions, counters.overhead.cycles });
+    } else note(&notes, arena, "method: time comes from the monotonic clock. Hardware counters are unavailable", .{});
     note(&notes, arena, "method: outliers are runs outside Tukey's fences (1.5 IQR beyond the quartiles); mad is the unscaled median absolute deviation", .{});
     if (o.cpu) note(&notes, arena, "cpu: sampled every {d} us, only inside the measured region, until {d} samples or {d:.2} s per case; stacks from {s}", .{ o.interval_us, o.cpu_samples, o.cpu_time_s, if (session.use_tables) "the executable's unwind tables" else "frame-pointer records" });
-    if (o.allocs) note(&notes, arena, "allocations: profiles are one run of each case with exact stacks", .{});
+    if (o.allocs) note(&notes, arena, "allocations: profiles come from one run of each case", .{});
+    if ((o.cpu or o.allocs) and !session.use_tables) note(&notes, arena, "stack walks can skip callers in code compiled without frame pointers", .{});
     note(&notes, arena, "growth: least-squares fit of log(median) against log(size); a function's cost in a case is its inclusive share of CPU samples times the case's median {s}", .{headlineName()});
     for (workloads.items) |w| for (w.cases) |c| {
         if (o.allocs and (c.alloc_profile_allocs != @as(u64, @intFromFloat(c.summary[3].median)))) note(&notes, arena, "allocations: {s} / {s}: the allocation pass saw {d} allocations, the timed runs a median of {d:.0}", .{ w.name, c.label, c.alloc_profile_allocs, c.summary[3].median });
