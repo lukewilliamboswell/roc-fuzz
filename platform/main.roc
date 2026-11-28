@@ -3,12 +3,13 @@
 ## `Model`, and proofs about fixed-width integer arithmetic with `Solve`. Start
 ## with the `Fuzz` module. `Target` is the value a target expression makes, and
 ## its `with_goals` declares what a campaign must reach. `Arbitrary` is an
-## advanced interface for custom generators.
+## advanced interface for custom generators. `Bench` declares benchmark
+## workloads that `TARGET bench` measures.
 platform "roc-fuzz"
 	requires {
 		target : Target
 	}
-	exposes [Arbitrary, Fuzz, Model, Solve, Target]
+	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Target]
 	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
 	provides {
 		"roc_fuzz_build": build_for_host,
@@ -42,6 +43,7 @@ platform "roc-fuzz"
 	}
 
 import Arbitrary
+import Bench
 import Fuzz
 import Model
 import Solve

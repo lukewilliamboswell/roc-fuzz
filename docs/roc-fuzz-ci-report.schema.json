@@ -424,6 +424,12 @@
         "breadcrumb_complete": {
           "type": "boolean"
         },
+        "worst_case_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "finding_kind": {
           "$ref": "#/$defs/findingKind"
         },
@@ -491,6 +497,7 @@
         "oom",
         "invalid_observation",
         "trace_violation",
+        "performance_budget",
         "infrastructure_error",
         "unknown"
       ]
@@ -602,6 +609,12 @@
           ]
         },
         "exploration_options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "performance_options": {
           "type": "array",
           "items": {
             "type": "string"

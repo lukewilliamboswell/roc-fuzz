@@ -1,0 +1,1424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>roc-fuzz profile</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f6f3; --surface: #fcfcfb; --raised: #ffffff;
+  --ink: #0b0b0b; --ink2: #52514e; --muted: #75736d;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,.12); --hover: rgba(11,11,11,.05);
+  --accent: #2a78d6; --accent-soft: rgba(42,120,214,.12);
+  --k-roc: #eb6834; --k-platform: #6250d6; --k-builtin: #2a78d6; --k-runtime: #1baf7a; --k-host: #eda100; --k-unknown: #a3a19a;
+  --up: #e34948; --down: #2a78d6; --mid: #e9e8e3;
+  --warn-bg: #fdf3d8; --warn-line: #eda100; --warn-ink: #5a3e00;
+  --crit: #d03b3b; --good: #006300; --heat: #eb6834; --point: #2a78d6; --point2: #a3a19a; --fit: #eb6834;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f0f0e; --surface: #1a1a19; --raised: #21211f;
+    --ink: #f0efec; --ink2: #c3c2b7; --muted: #94928b;
+    --grid: #2c2c2a; --axis: #45453f; --border: rgba(255,255,255,.11); --hover: rgba(255,255,255,.06);
+    --accent: #3987e5; --accent-soft: rgba(57,135,229,.18);
+    --k-roc: #d95926; --k-platform: #9085e9; --k-builtin: #3987e5; --k-runtime: #199e70; --k-host: #c98500; --k-unknown: #6d6c66;
+    --up: #e66767; --down: #3987e5; --mid: #383835;
+    --warn-bg: #3a2e0e; --warn-line: #c98500; --warn-ink: #f6dfa3;
+    --crit: #e66767; --good: #0ca30c; --heat: #d95926; --point: #3987e5; --point2: #6d6c66; --fit: #d95926;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f0f0e; --surface: #1a1a19; --raised: #21211f;
+  --ink: #f0efec; --ink2: #c3c2b7; --muted: #94928b;
+  --grid: #2c2c2a; --axis: #45453f; --border: rgba(255,255,255,.11); --hover: rgba(255,255,255,.06);
+  --accent: #3987e5; --accent-soft: rgba(57,135,229,.18);
+  --k-roc: #d95926; --k-platform: #9085e9; --k-builtin: #3987e5; --k-runtime: #199e70; --k-host: #c98500; --k-unknown: #6d6c66;
+  --up: #e66767; --down: #3987e5; --mid: #383835;
+  --warn-bg: #3a2e0e; --warn-line: #c98500; --warn-ink: #f6dfa3;
+  --crit: #e66767; --good: #0ca30c; --heat: #d95926; --point: #3987e5; --point2: #6d6c66; --fit: #d95926;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); }
+button, input, select { font: inherit; color: inherit; }
+a { color: var(--accent); }
+code, .mono { font-family: var(--mono); font-size: 12.5px; }
+.wrap { padding: 16px 20px 48px; max-width: 1800px; margin: 0 auto; }
+header.top { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: flex-end; justify-content: space-between; margin-bottom: 12px; }
+header.top h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -.01em; }
+header.top h1 .dim { color: var(--muted); font-weight: 500; }
+.meta { color: var(--ink2); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 4px; }
+.meta .mono { word-break: break-all; }
+.meta b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.actions { display: flex; gap: 8px; align-items: center; }
+.btn { border: 1px solid var(--border); background: var(--raised); border-radius: 7px; padding: 4px 10px; cursor: pointer; line-height: 1.4; white-space: nowrap; }
+.btn:hover { background: var(--hover); }
+.btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.small { padding: 2px 8px; font-size: 12.5px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.banner { border: 1px solid var(--warn-line); background: var(--warn-bg); color: var(--warn-ink); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.banner code { background: rgba(0,0,0,.06); padding: 1px 4px; border-radius: 4px; }
+.banner.info { border-color: var(--border); background: var(--surface); color: var(--ink2); }
+.notes { margin: 8px 0; padding: 0; list-style: none; color: var(--ink2); font-size: 13px; }
+.notes li::before { content: "note  "; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+nav.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin: 12px 0 14px; overflow-x: auto; }
+nav.tabs button { border: 0; background: none; padding: 8px 14px; cursor: pointer; border-bottom: 2px solid transparent; color: var(--ink2); margin-bottom: -1px; white-space: nowrap; }
+nav.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+nav.tabs button:hover { color: var(--ink); }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; min-width: 0; overflow-x: auto; }
+.panel h2 { font-size: 15px; margin: 0 0 10px; font-weight: 650; }
+.panel h2 .dim, .dim { color: var(--muted); font-weight: 400; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; margin-bottom: 10px; }
+.toolbar .sep { width: 1px; align-self: stretch; background: var(--border); margin: 0 2px; }
+.seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--raised); }
+.seg button { border: 0; background: none; padding: 4px 10px; cursor: pointer; border-right: 1px solid var(--border); text-align: left; }
+.seg button:last-child { border-right: 0; }
+.seg button small { display: block; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); }
+.seg button:disabled { opacity: .4; cursor: default; }
+input[type="search"], select { border: 1px solid var(--border); background: var(--raised); border-radius: 7px; padding: 4px 8px; min-width: 0; }
+input[type="search"] { width: 220px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12.5px; color: var(--ink2); }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.sw { width: 11px; height: 11px; border-radius: 3px; display: inline-block; flex: none; }
+.crumbs { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; font-size: 12.5px; margin-bottom: 6px; min-height: 22px; }
+.crumbs button { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 1px 3px; border-radius: 4px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumbs button:hover { background: var(--hover); }
+.crumbs .arrow { color: var(--muted); }
+.crumbs .stat { color: var(--muted); margin-left: auto; }
+.flamebox { position: relative; overflow-x: hidden; border-radius: 6px; }
+.flamebox canvas { display: block; width: 100%; cursor: pointer; }
+.details { font-size: 13px; color: var(--ink2); margin-top: 8px; min-height: 20px; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
+.details b { color: var(--ink); }
+#tip { position: fixed; z-index: 50; pointer-events: none; background: var(--raised); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; box-shadow: 0 6px 24px rgba(0,0,0,.18); max-width: 460px; display: none; }
+#tip .t-name { font-weight: 650; word-break: break-all; }
+#tip .t-row { display: flex; justify-content: space-between; gap: 18px; font-variant-numeric: tabular-nums; }
+#tip .t-row span:first-child { color: var(--muted); }
+.chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; border: 1px solid var(--border); border-radius: 99px; padding: 0 7px; color: var(--ink2); white-space: nowrap; }
+.chip.bad { border-color: var(--crit); color: var(--crit); }
+.chip.btn { cursor: pointer; }
+.chip.btn[aria-pressed="false"] { opacity: .45; }
+table.data { border-collapse: collapse; width: 100%; font-size: 13px; }
+table.data th { text-align: left; font-weight: 600; color: var(--ink2); border-bottom: 1px solid var(--border); padding: 5px 8px; position: sticky; top: 0; background: var(--surface); z-index: 1; white-space: nowrap; }
+table.data th button { border: 0; background: none; padding: 0; cursor: pointer; font-weight: 600; color: inherit; }
+table.data th.num, table.data td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.data td { padding: 4px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+table.data tr.row { cursor: pointer; }
+table.data tr.row:hover td { background: var(--hover); }
+table.data tr.never td { background: color-mix(in srgb, var(--crit) 7%, transparent); }
+table.data td.name { word-break: break-all; }
+table.data tr.sub td { background: var(--bg); }
+.tablewrap { max-height: 70vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.bar { display: inline-block; height: 6px; border-radius: 3px; background: var(--accent); vertical-align: middle; margin-left: 6px; opacity: .75; }
+.more { margin-top: 8px; display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 12.5px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 14px; }
+.grid2 > * { min-width: 0; }
+.tiles { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; min-width: 120px; }
+.tile .v { font-size: 20px; font-weight: 650; }
+.tile .l { font-size: 12px; color: var(--muted); }
+.tile.wide { flex: 1 1 320px; }
+.verdict { font-size: 14px; margin: 6px 0 0; }
+.verdict b { font-weight: 650; }
+.callers { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 6px 2px; }
+.callers h4 { margin: 0 0 4px; font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.callers div.r { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; padding: 1px 0; }
+.callers div.r span:last-child { font-variant-numeric: tabular-nums; color: var(--ink2); white-space: nowrap; }
+svg text { fill: var(--muted); font: 11px var(--sans); }
+svg .gridl { stroke: var(--grid); }
+svg .axisl { stroke: var(--axis); }
+.src { font-family: var(--mono); font-size: 12.5px; border-collapse: collapse; width: 100%; }
+.src td { padding: 0 8px; white-space: pre; vertical-align: top; line-height: 1.55; }
+.src td.g { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; user-select: none; border-right: 1px solid var(--grid); }
+.src td.zero { color: var(--crit); font-weight: 600; }
+.src td.code { white-space: pre-wrap; word-break: break-all; }
+.src tr.target td { outline: 2px solid var(--accent); outline-offset: -2px; }
+.srcwrap { max-height: 75vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--raised); }
+.empty { color: var(--muted); padding: 24px; text-align: center; }
+.drop { border: 2px dashed var(--border); border-radius: 12px; padding: 48px; text-align: center; color: var(--ink2); margin-top: 40px; }
+.up { color: var(--up); } .down { color: var(--down); }
+.hidden { display: none !important; }
+@media (max-width: 640px) { .wrap { padding: 12px 16px 40px; } .grid2 { grid-template-columns: 1fr; } input[type="search"] { width: 100%; } .callers { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap" id="app"><div class="empty">Loading profile…</div></div>
+<div id="tip" role="tooltip"></div>
+<script type="application/json" id="rf-profile">/*__PROFILE_JSON__*/null</script>
+<script type="application/json" id="rf-baseline">/*__BASELINE_JSON__*/null</script>
+<script id="rf-core">
+// Data layer: pure functions, no DOM. Tested under node by extracting this script.
+var RF = (function () {
+  'use strict';
+  var KINDS = ['roc', 'platform', 'builtin', 'runtime', 'host', 'unknown'];
+  var KIND_LABEL = { roc: 'Your code', platform: 'roc-fuzz platform', builtin: 'Roc builtins', runtime: 'Roc runtime', host: 'Host / libFuzzer', unknown: 'Unknown' };
+  var PROFILE_ORDER = ['cpu', 'allocs', 'alloc_bytes', 'realloc_moved_bytes', 'peak_live_bytes', 'short_lived_allocs'];
+  var PROFILE_LABEL = { cpu: 'CPU', allocs: 'Allocations', alloc_bytes: 'Allocated bytes', realloc_moved_bytes: 'Realloc moved', peak_live_bytes: 'Peak live bytes', short_lived_allocs: 'Short-lived allocs' };
+  var METRIC_WORD = { ns: 'time', allocs: 'allocations', alloc_bytes: 'allocated bytes', peak_live_bytes: 'peak live bytes', realloc_moved_bytes: 'realloc-moved bytes', stack_bytes: 'stack use', edges: 'edges' };
+  var OUTSIDE = -1;
+
+  function Intern() { this.map = new Map(); this.list = []; }
+  Intern.prototype.id = function (key, make) {
+    var i = this.map.get(key);
+    if (i === undefined) { i = this.list.length; this.map.set(key, i); this.list.push(make()); }
+    return i;
+  };
+  function newShared() { return { fns: new Intern(), lines: new Intern() }; }
+
+  function parseEmbedded(text) {
+    if (text == null) return null;
+    var t = String(text).trim().replace(/^\/\*__[A-Z_]+__\*\//, '').trim();
+    if (t === '' || t === 'null') return null;
+    return JSON.parse(t);
+  }
+
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+
+  // Normalise a raw profile document. `shared` interns function / line keys so a
+  // baseline prepared with the same object uses the same ids.
+  function prepare(raw, shared) {
+    if (!raw || typeof raw !== 'object') throw new Error('profile is not a JSON object');
+    shared = shared || newShared();
+    var frames = Array.isArray(raw.frames) ? raw.frames : [];
+    var nF = frames.length;
+    var fnOf = new Int32Array(nF), lineOf = new Int32Array(nF), kindOf = new Uint8Array(nF), lineNo = new Int32Array(nF), inl = new Uint8Array(nF);
+    for (var i = 0; i < nF; i++) {
+      var f = frames[i] || {};
+      var name = f.name == null || f.name === '' ? '?' : String(f.name);
+      var module = f.module == null ? '' : String(f.module);
+      var kind = KINDS.indexOf(f.kind) >= 0 ? f.kind : 'unknown';
+      var line = isNum(f.line) ? f.line | 0 : 0;
+      var fid = shared.fns.id(name + '\u0001' + module, mkFn(name, module, kind));
+      var fo = shared.fns.list[fid];
+      if (line > 0 && (fo.line === 0 || line < fo.line)) fo.line = line;
+      fnOf[i] = fid;
+      lineOf[i] = shared.lines.id(fid + ':' + line, mkLine(fid, line));
+      kindOf[i] = KINDS.indexOf(kind);
+      lineNo[i] = line;
+      inl[i] = f.inlined ? 1 : 0;
+    }
+    var rawStacks = Array.isArray(raw.stacks) ? raw.stacks : [];
+    var stacks = new Array(rawStacks.length);
+    for (var s = 0; s < rawStacks.length; s++) {
+      var st = rawStacks[s];
+      if (!Array.isArray(st)) { stacks[s] = new Int32Array(0); continue; }
+      var out = new Int32Array(st.length), n = 0;
+      for (var j = 0; j < st.length; j++) { var fi = st[j]; if (isNum(fi) && fi >= 0 && fi < nF) out[n++] = fi; }
+      stacks[s] = n === st.length ? out : out.subarray(0, n);
+    }
+    var profiles = [], profileMap = {};
+    var rp = raw.profiles && typeof raw.profiles === 'object' ? raw.profiles : {};
+    var keys = Object.keys(rp).sort(function (a, b) {
+      var ia = PROFILE_ORDER.indexOf(a), ib = PROFILE_ORDER.indexOf(b);
+      if (ia < 0) ia = 99; if (ib < 0) ib = 99;
+      return ia - ib || (a < b ? -1 : a > b ? 1 : 0);
+    });
+    keys.forEach(function (key) {
+      var p = rp[key] || {};
+      var ws = Array.isArray(p.weights) ? p.weights : [];
+      var si = [], wv = [], sum = 0;
+      for (var k = 0; k < ws.length; k++) {
+        var e = ws[k];
+        if (!Array.isArray(e) || !isNum(e[0]) || !isNum(e[1]) || e[0] < 0 || e[0] >= stacks.length || e[1] <= 0) continue;
+        si.push(e[0] | 0); wv.push(e[1]); sum += e[1];
+      }
+      var prof = {
+        key: key, label: PROFILE_LABEL[key] || key.replace(/_/g, ' '), unit: p.unit ? String(p.unit) : (key === 'cpu' ? 'samples' : 'count'),
+        total: isNum(p.total) && p.total > 0 ? p.total : sum, sum: sum, interval_ns: isNum(p.interval_ns) ? p.interval_ns : null,
+        stackIx: Int32Array.from(si), weight: Float64Array.from(wv)
+      };
+      profiles.push(prof); profileMap[key] = prof;
+    });
+    var wl = raw.workload && typeof raw.workload === 'object' ? raw.workload : null;
+    return {
+      raw: raw, shared: shared, nFrames: nF, fnOf: fnOf, lineOf: lineOf, kindOf: kindOf, lineNo: lineNo, inlined: inl,
+      stacks: stacks, profiles: profiles, profileMap: profileMap, debugInfo: raw.debug_info !== false,
+      runs: wl && isNum(wl.runs) && wl.runs > 0 ? wl.runs : null,
+      inputs: Array.isArray(raw.inputs) ? raw.inputs.filter(function (r) { return r && typeof r === 'object'; }) : [],
+      coverage: raw.coverage && typeof raw.coverage === 'object' ? raw.coverage : null,
+      sources: raw.sources && typeof raw.sources === 'object' ? raw.sources : null,
+      scaling: Array.isArray(raw.scaling) ? raw.scaling.filter(function (s) { return s && isNum(s.exponent); }) : []
+    };
+  }
+  function mkFn(name, module, kind) { return function () { return { name: name, module: module, kind: kind, line: 0 }; }; }
+  function mkLine(fid, line) { return function () { return { fn: fid, line: line }; }; }
+
+  function defaultProfile(model) {
+    for (var i = 0; i < model.profiles.length; i++) if (model.profiles[i].sum > 0) return model.profiles[i].key;
+    return model.profiles.length ? model.profiles[0].key : null;
+  }
+
+  // Describe a trie key: {name, module, line, kind}.
+  function keyInfo(shared, byLine, k) {
+    if (k === OUTSIDE) return { name: '(outside your code)', module: '', line: 0, kind: 'host', fn: -1 };
+    if (byLine) { var l = shared.lines.list[k], f = shared.fns.list[l.fn]; return { name: f.name, module: f.module, line: l.line, kind: f.kind, fn: l.fn }; }
+    var fo = shared.fns.list[k];
+    return { name: fo.name, module: fo.module, line: fo.line, kind: fo.kind, fn: k };
+  }
+
+  // Path of trie keys for one stack under the given view options. Reuses `out`.
+  function stackPath(model, stack, opts, out) {
+    out.length = 0;
+    var keyOf = opts.byLine ? model.lineOf : model.fnOf;
+    var start = 0;
+    if (opts.trimRoot && !opts.appOnly) {
+      for (var r = 0; r < stack.length; r++) if (model.kindOf[stack[r]] === 0) { start = r; break; }
+    }
+    for (var j = start; j < stack.length; j++) {
+      var fi = stack[j];
+      if (opts.appOnly && model.kindOf[fi] !== 0) continue;
+      out.push(keyOf[fi]);
+    }
+    if (out.length === 0 && stack.length > 0) out.push(OUTSIDE);
+    if (opts.invert) out.reverse();
+    return out;
+  }
+
+  // Aggregate a profile into a call trie once. Node 0 is the root ("all").
+  // With `base`, the baseline model's weights are inserted into the same trie
+  // (scaled by baseScale) so every node also carries baseline totals.
+  function buildTrie(model, profKey, opts, base, baseScale) {
+    opts = opts || {};
+    var shared = model.shared;
+    var K = (opts.byLine ? shared.lines.list.length : shared.fns.list.length) + 2;
+    var key = [-2], parent = [-1], total = [0], self = [0], btotal = [0], bself = [0], depth = [0], children = [null];
+    var childMap = new Map();
+    var path = [];
+    var maxDepth = 0;
+    function insert(w, isBase) {
+      var n = 0;
+      if (isBase) btotal[0] += w; else total[0] += w;
+      for (var d = 0; d < path.length; d++) {
+        var k = path[d], mk = n * K + (k + 1);
+        var c = childMap.get(mk);
+        if (c === undefined) {
+          c = key.length;
+          key.push(k); parent.push(n); total.push(0); self.push(0); btotal.push(0); bself.push(0); depth.push(d + 1); children.push(null);
+          childMap.set(mk, c);
+          (children[n] || (children[n] = [])).push(c);
+          if (d + 1 > maxDepth) maxDepth = d + 1;
+        }
+        if (isBase) btotal[c] += w; else total[c] += w;
+        n = c;
+      }
+      if (isBase) bself[n] += w; else self[n] += w;
+    }
+    function feed(m, isBase, scale) {
+      var p = m.profileMap[profKey];
+      if (!p) return;
+      for (var i = 0; i < p.stackIx.length; i++) {
+        var st = m.stacks[p.stackIx[i]];
+        if (!st || st.length === 0) continue;
+        stackPath(m, st, opts, path);
+        insert(p.weight[i] * scale, isBase);
+      }
+    }
+    feed(model, false, 1);
+    if (base) feed(base, true, baseScale == null ? 1 : baseScale);
+    var N = key.length;
+    var height = new Int32Array(N);
+    for (var n = N - 1; n > 0; n--) { var hp = height[n] + 1; if (hp > height[parent[n]]) height[parent[n]] = hp; }
+    var tot = Float64Array.from(total), btot = Float64Array.from(btotal);
+    for (var x = 0; x < N; x++) {
+      var ch = children[x];
+      if (ch && ch.length > 1) ch.sort(function (a, b) { return (tot[b] - tot[a]) || (btot[b] - btot[a]) || (key[a] - key[b]); });
+    }
+    return {
+      n: N, key: Int32Array.from(key), parent: Int32Array.from(parent), total: tot, self: Float64Array.from(self),
+      btotal: btot, bself: Float64Array.from(bself), depth: Int32Array.from(depth), height: height, children: children,
+      maxDepth: maxDepth, byLine: !!opts.byLine, hasBase: !!base, shared: shared, profKey: profKey
+    };
+  }
+
+  function nodeInfo(trie, n) {
+    if (n === 0) return { name: 'all', module: '', line: 0, kind: 'unknown', fn: -1 };
+    return keyInfo(trie.shared, trie.byLine, trie.key[n]);
+  }
+
+  // Per-function self / total / app-self ("self including library calls").
+  function functionStats(model, profKey) {
+    var p = model.profileMap[profKey];
+    var nFn = model.shared.fns.list.length;
+    var self = new Float64Array(nFn), total = new Float64Array(nFn), appSelf = new Float64Array(nFn), stamp = new Int32Array(nFn).fill(-1);
+    var sum = 0;
+    if (p) for (var i = 0; i < p.stackIx.length; i++) {
+      var st = model.stacks[p.stackIx[i]], w = p.weight[i];
+      if (!st || !st.length) continue;
+      sum += w;
+      self[model.fnOf[st[st.length - 1]]] += w;
+      for (var j = 0; j < st.length; j++) { var f = model.fnOf[st[j]]; if (stamp[f] !== i) { stamp[f] = i; total[f] += w; } }
+      for (var q = st.length - 1; q >= 0; q--) if (model.kindOf[st[q]] === 0) { appSelf[model.fnOf[st[q]]] += w; break; }
+    }
+    var rows = [];
+    for (var fn = 0; fn < nFn; fn++) {
+      if (total[fn] <= 0) continue;
+      var fo = model.shared.fns.list[fn];
+      rows.push({ fn: fn, name: fo.name, module: fo.module, line: fo.line, kind: fo.kind, self: self[fn], total: total[fn], appSelf: appSelf[fn] });
+    }
+    return { rows: rows, sum: sum, self: self, total: total };
+  }
+
+  // Callers and callees of one function (by function), each counted once per stack.
+  function edgesFor(model, profKey, fnId) {
+    var p = model.profileMap[profKey];
+    var callers = new Map(), callees = new Map();
+    if (!p) return { callers: [], callees: [] };
+    var seenA = new Set(), seenB = new Set();
+    for (var i = 0; i < p.stackIx.length; i++) {
+      var st = model.stacks[p.stackIx[i]], w = p.weight[i];
+      if (!st) continue;
+      seenA.clear(); seenB.clear();
+      for (var j = 0; j < st.length; j++) {
+        if (model.fnOf[st[j]] !== fnId) continue;
+        if (j > 0) { var a = model.fnOf[st[j - 1]]; if (a !== fnId && !seenA.has(a)) { seenA.add(a); callers.set(a, (callers.get(a) || 0) + w); } }
+        if (j + 1 < st.length) { var b = model.fnOf[st[j + 1]]; if (b !== fnId && !seenB.has(b)) { seenB.add(b); callees.set(b, (callees.get(b) || 0) + w); } }
+      }
+    }
+    function list(m) { var out = []; m.forEach(function (w, f) { out.push({ fn: f, weight: w, info: model.shared.fns.list[f] }); }); out.sort(function (x, y) { return y.weight - x.weight; }); return out; }
+    return { callers: list(callers), callees: list(callees) };
+  }
+
+  // Per-line weight for each module: each stack adds its weight to the
+  // innermost line of every module it passes through.
+  function lineWeights(model, profKey) {
+    var p = model.profileMap[profKey];
+    var out = new Map();
+    if (!p) return out;
+    var seen = new Set();
+    for (var i = 0; i < p.stackIx.length; i++) {
+      var st = model.stacks[p.stackIx[i]], w = p.weight[i];
+      if (!st) continue;
+      seen.clear();
+      for (var j = st.length - 1; j >= 0; j--) {
+        var fi = st[j], line = model.lineNo[fi];
+        if (line <= 0) continue;
+        var mod = model.shared.fns.list[model.fnOf[fi]].module;
+        if (!mod || seen.has(mod)) continue;
+        seen.add(mod);
+        var m = out.get(mod); if (!m) { m = new Map(); out.set(mod, m); }
+        m.set(line, (m.get(line) || 0) + w);
+      }
+    }
+    return out;
+  }
+
+  // Least squares on log-log points; returns {k, b, r2, n} or null.
+  function fit(xs, ys) {
+    var n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+    for (var i = 0; i < xs.length; i++) {
+      var x = xs[i], y = ys[i];
+      if (!(x > 0 && y > 0)) continue;
+      var lx = Math.log(x), ly = Math.log(y);
+      n++; sx += lx; sy += ly; sxx += lx * lx; sxy += lx * ly; syy += ly * ly;
+    }
+    if (n < 3) return null;
+    var vx = sxx - sx * sx / n, vy = syy - sy * sy / n, cxy = sxy - sx * sy / n;
+    if (vx <= 1e-12) return null;
+    var k = cxy / vx, b = (sy - k * sx) / n;
+    var r2 = vy <= 1e-12 ? 1 : (cxy * cxy) / (vx * vy);
+    return { k: k, b: b, r2: r2, n: n };
+  }
+  // Intercept for a given exponent (contract scaling entries carry no intercept).
+  function interceptFor(xs, ys, k) {
+    var n = 0, s = 0;
+    for (var i = 0; i < xs.length; i++) if (xs[i] > 0 && ys[i] > 0) { n++; s += Math.log(ys[i]) - k * Math.log(xs[i]); }
+    return n ? s / n : 0;
+  }
+  function shapeOf(k) {
+    if (k < 0.25) return 'constant';
+    if (k < 0.8) return 'sub-linear';
+    if (k < 1.2) return 'linear';
+    if (k < 1.65) return 'super-linear (n log n?)';
+    if (k < 2.4) return 'quadratic';
+    if (k < 3.4) return 'cubic';
+    return 'worse than cubic';
+  }
+  function verdict(metric, k, r2) {
+    var word = METRIC_WORD[metric] || metric.replace(/_/g, ' ');
+    var singular = /^(time|stack use)$/.test(word) || !/s$/.test(word);
+    var s = word + (singular ? ' grows' : ' grow') + ' ~ n^' + k.toFixed(2);
+    if (r2 != null && isFinite(r2)) s += ' (r² ' + r2.toFixed(2) + ')';
+    if (r2 != null && r2 < 0.3) return s + ': too noisy to call';
+    s += ': ' + (r2 != null && r2 < 0.7 ? 'roughly ' : 'looks ') + shapeOf(k);
+    return s;
+  }
+  function concern(k, r2) { return k >= 1.65 && (r2 == null || r2 >= 0.5); }
+
+  function numericFields(rows) {
+    var seen = new Map(), order = [];
+    var cap = Math.min(rows.length, 2000);
+    for (var i = 0; i < cap; i++) {
+      var r = rows[i];
+      for (var k in r) {
+        if (!seen.has(k)) { seen.set(k, { key: k, numeric: false, any: false }); order.push(k); }
+        var f = seen.get(k);
+        if (isNum(r[k])) f.numeric = true;
+        if (r[k] != null) f.any = true;
+      }
+    }
+    return order.map(function (k) { return seen.get(k); });
+  }
+
+  function quantile(sorted, q) {
+    if (!sorted.length) return NaN;
+    var pos = (sorted.length - 1) * q, lo = Math.floor(pos), hi = Math.ceil(pos);
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+  }
+
+  function histogram(values, nb) {
+    var v = values.filter(isNum);
+    if (!v.length) return null;
+    var min = Infinity, max = -Infinity, minPos = Infinity;
+    v.forEach(function (x) { if (x < min) min = x; if (x > max) max = x; if (x > 0 && x < minPos) minPos = x; });
+    var log = min >= 0 && minPos < Infinity && max / minPos > 200;
+    nb = nb || 30;
+    var lo = log ? Math.log10(minPos) : min, hi = log ? Math.log10(max) : max;
+    if (hi <= lo) hi = lo + 1;
+    var bins = new Array(nb).fill(0), zero = 0;
+    v.forEach(function (x) {
+      if (log && x <= 0) { zero++; return; }
+      var t = ((log ? Math.log10(x) : x) - lo) / (hi - lo);
+      bins[Math.min(nb - 1, Math.max(0, Math.floor(t * nb)))]++;
+    });
+    var edges = [];
+    for (var i = 0; i <= nb; i++) { var e = lo + (hi - lo) * i / nb; edges.push(log ? Math.pow(10, e) : e); }
+    return { bins: bins, edges: edges, log: log, zero: zero, count: v.length };
+  }
+
+  // Scale factor applied to baseline weights so they compare to the current run.
+  function baseScale(cur, base, profKey, mode) {
+    if (mode === 'absolute') return 1;
+    if (mode === 'run') return cur.runs && base.runs ? cur.runs / base.runs : 1;
+    var a = cur.profileMap[profKey], b = base.profileMap[profKey];
+    return a && b && b.sum > 0 ? a.sum / b.sum : 1;
+  }
+  function defaultNorm(cur, base) { return cur.runs && base.runs ? 'run' : 'share'; }
+
+  // Per-function deltas (both models share one intern table).
+  function functionDiff(cur, base, profKey, scale) {
+    var a = functionStats(cur, profKey), b = functionStats(base, profKey);
+    var n = cur.shared.fns.list.length, rows = [];
+    for (var f = 0; f < n; f++) {
+      var cs = a.self[f] || 0, ct = a.total[f] || 0, bs = (b.self[f] || 0) * scale, bt = (b.total[f] || 0) * scale;
+      if (ct === 0 && bt === 0) continue;
+      var fo = cur.shared.fns.list[f];
+      rows.push({ fn: f, name: fo.name, module: fo.module, line: fo.line, kind: fo.kind, self: cs, baseSelf: bs, dSelf: cs - bs, total: ct, baseTotal: bt, dTotal: ct - bt });
+    }
+    return { rows: rows, curSum: a.sum, baseSum: b.sum * scale };
+  }
+
+  function inputDiff(curInputs, baseInputs, metric) {
+    var bm = new Map();
+    baseInputs.forEach(function (r) { if (r.name != null) bm.set(String(r.name), r); });
+    var rows = [], onlyCur = 0;
+    curInputs.forEach(function (r) {
+      var b = bm.get(String(r.name));
+      if (!b) { onlyCur++; return; }
+      var x = r[metric], y = b[metric];
+      if (!isNum(x) || !isNum(y)) return;
+      rows.push({ name: r.name, size: r.size, base: y, cur: x, delta: x - y, ratio: y > 0 ? x / y : (x > 0 ? Infinity : 1) });
+    });
+    var onlyBase = baseInputs.length - (curInputs.length - onlyCur);
+    var ratios = rows.map(function (r) { return r.ratio; }).filter(function (v) { return isFinite(v) && v > 0; }).sort(function (a, b) { return a - b; });
+    var geo = ratios.length ? Math.exp(ratios.reduce(function (s, v) { return s + Math.log(v); }, 0) / ratios.length) : NaN;
+    return { rows: rows, onlyCur: onlyCur, onlyBase: Math.max(0, onlyBase), median: quantile(ratios, 0.5), geomean: geo,
+      worse: rows.filter(function (r) { return r.ratio > 1.05; }).length, better: rows.filter(function (r) { return r.ratio < 0.95; }).length };
+  }
+
+  function coverageSummary(cov) {
+    if (!cov) return null;
+    var mods = new Map();
+    (Array.isArray(cov.lines) ? cov.lines : []).forEach(function (l) {
+      if (!l || l.module == null) return;
+      var m = mods.get(l.module); if (!m) { m = { module: String(l.module), lines: 0, hit: 0, hits: 0, map: new Map() }; mods.set(l.module, m); }
+      var h = isNum(l.hits) ? l.hits : 0;
+      if (!m.map.has(l.line)) { m.lines++; if (h > 0) m.hit++; } else if (h > 0 && !(m.map.get(l.line) > 0)) m.hit++;
+      m.map.set(l.line, (m.map.get(l.line) || 0) + h); m.hits += h;
+    });
+    var fns = (Array.isArray(cov.functions) ? cov.functions : []).filter(function (f) { return f && f.name != null; }).map(function (f) {
+      var e = isNum(f.edges) ? f.edges : 0, eh = isNum(f.edges_hit) ? f.edges_hit : 0;
+      return { name: String(f.name), module: f.module == null ? '' : String(f.module), line: isNum(f.line) ? f.line : 0, edges: e, edges_hit: eh, frac: e > 0 ? eh / e : 0, never: eh === 0 };
+    });
+    var linesTotal = 0, linesHit = 0;
+    mods.forEach(function (m) { linesTotal += m.lines; linesHit += m.hit; });
+    return {
+      edgesTotal: isNum(cov.edges_total) ? cov.edges_total : null, edgesHit: isNum(cov.edges_hit) ? cov.edges_hit : null,
+      modules: Array.from(mods.values()), functions: fns, linesTotal: linesTotal, linesHit: linesHit,
+      fnReached: fns.filter(function (f) { return !f.never; }).length, never: fns.filter(function (f) { return f.never; })
+    };
+  }
+
+  // ---- formatting ----
+  function fmtInt(v) {
+    if (!isFinite(v)) return String(v);
+    var a = Math.abs(v);
+    if (a >= 1e9) return (v / 1e9).toFixed(a >= 1e10 ? 1 : 2) + 'G';
+    if (a >= 1e6) return (v / 1e6).toFixed(a >= 1e7 ? 1 : 2) + 'M';
+    if (a >= 1e4) return Math.round(v).toLocaleString('en-US');
+    return (Math.round(v * 10) / 10).toLocaleString('en-US');
+  }
+  function fmtBytes(v) {
+    var a = Math.abs(v), u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'], i = 0;
+    while (a >= 1024 && i < u.length - 1) { a /= 1024; i++; }
+    var s = i === 0 ? String(Math.round(a)) : a.toFixed(a >= 100 ? 0 : a >= 10 ? 1 : 2);
+    return (v < 0 ? '-' : '') + s + ' ' + u[i];
+  }
+  function fmtNs(v) {
+    var a = Math.abs(v), sg = v < 0 ? '-' : '';
+    if (a < 1e3) return sg + Math.round(a) + ' ns';
+    if (a < 1e6) return sg + (a / 1e3).toFixed(a < 1e4 ? 2 : a < 1e5 ? 1 : 0) + ' µs';
+    if (a < 1e9) return sg + (a / 1e6).toFixed(a < 1e7 ? 2 : a < 1e8 ? 1 : 0) + ' ms';
+    return sg + (a / 1e9).toFixed(2) + ' s';
+  }
+  function fieldKind(field) {
+    if (field === 'ns' || /_ns$/.test(field)) return 'ns';
+    if (/bytes/.test(field) || field === 'size') return 'bytes';
+    return 'count';
+  }
+  function fmtField(field, v) {
+    if (!isNum(v)) return v == null ? '' : String(v);
+    var k = fieldKind(field);
+    return k === 'ns' ? fmtNs(v) : k === 'bytes' ? fmtBytes(v) : fmtInt(v);
+  }
+  function fmtWeight(prof, v) {
+    if (!prof) return fmtInt(v);
+    if (prof.unit === 'bytes') return fmtBytes(v);
+    return fmtInt(v);
+  }
+  function fmtWeightLong(prof, v) {
+    var s = fmtWeight(prof, v);
+    if (prof && prof.unit === 'samples') { s += ' samples'; if (prof.interval_ns) s += ' ≈ ' + fmtNs(v * prof.interval_ns); }
+    else if (prof && prof.unit !== 'bytes') s += ' ' + prof.unit;
+    return s;
+  }
+  function pct(v, of) { if (!(of > 0)) return '–'; var p = 100 * v / of; return (p >= 10 ? p.toFixed(1) : p >= 0.1 ? p.toFixed(2) : p > 0 ? '<0.1' : '0') + '%'; }
+  function signedPct(r) { if (!isFinite(r)) return r > 0 ? 'new' : '–'; var p = (r - 1) * 100; return (p >= 0 ? '+' : '') + p.toFixed(Math.abs(p) < 10 ? 1 : 0) + '%'; }
+
+  function workloadLine(raw) {
+    var w = raw && raw.workload; if (!w || typeof w !== 'object') return '';
+    var parts = [];
+    if (isNum(w.inputs)) parts.push(fmtInt(w.inputs) + ' inputs');
+    if (isNum(w.iterations)) parts.push('× ' + fmtInt(w.iterations) + ' iterations');
+    if (isNum(w.runs)) parts.push('= ' + fmtInt(w.runs) + ' runs');
+    if (isNum(w.wall_ns)) parts.push('in ' + fmtNs(w.wall_ns));
+    if (w.source) parts.push('from ' + w.source);
+    return parts.join(' ');
+  }
+
+  return {
+    KINDS: KINDS, KIND_LABEL: KIND_LABEL, PROFILE_LABEL: PROFILE_LABEL, OUTSIDE: OUTSIDE, newShared: newShared,
+    parseEmbedded: parseEmbedded, prepare: prepare, defaultProfile: defaultProfile, keyInfo: keyInfo, buildTrie: buildTrie,
+    nodeInfo: nodeInfo, functionStats: functionStats, edgesFor: edgesFor, lineWeights: lineWeights, fit: fit,
+    interceptFor: interceptFor, verdict: verdict, shapeOf: shapeOf, concern: concern, numericFields: numericFields,
+    quantile: quantile, histogram: histogram, baseScale: baseScale, defaultNorm: defaultNorm, functionDiff: functionDiff,
+    inputDiff: inputDiff, coverageSummary: coverageSummary, fmtInt: fmtInt, fmtBytes: fmtBytes, fmtNs: fmtNs,
+    fmtField: fmtField, fieldKind: fieldKind, fmtWeight: fmtWeight, fmtWeightLong: fmtWeightLong, pct: pct, signedPct: signedPct,
+    workloadLine: workloadLine, isNum: isNum
+  };
+})();
+if (typeof module !== 'undefined' && module.exports) module.exports = RF;
+</script>
+<script id="rf-ui">
+(function () {
+  'use strict';
+  if (typeof document === 'undefined') return;
+  var KINDS = RF.KINDS;
+
+  // ---------- tiny DOM helpers ----------
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) for (var k in attrs) {
+      var v = attrs[k];
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'style') el.style.cssText = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (var i = 2; i < arguments.length; i++) append(el, arguments[i]);
+    return el;
+  }
+  function append(el, c) {
+    if (c == null || c === false) return;
+    if (Array.isArray(c)) { c.forEach(function (x) { append(el, x); }); return; }
+    el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
+  function tok(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+  function swatch(kind) { return h('span', { class: 'sw', style: 'background:var(--k-' + kind + ')' }); }
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem('rf.' + k); localStorage.setItem('rf.' + k, v); } catch (e) { return null; } }
+
+  // ---------- colour ----------
+  function rgb(hex) {
+    hex = (hex || '').trim();
+    if (hex[0] === '#') {
+      if (hex.length === 4) hex = '#' + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3];
+      var n = parseInt(hex.slice(1, 7), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+    var m = hex.match(/[\d.]+/g); return m ? m.slice(0, 3).map(Number) : [128, 128, 128];
+  }
+  function mix(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+  function css(c) { return 'rgb(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ')'; }
+  function lum(c) { function f(v) { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); } return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); }
+  function inkOn(c) { return lum(c) > 0.2 ? '#0b0b0b' : '#ffffff'; }
+  function hash(s) { var x = 2166136261; for (var i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); } return (x >>> 0) / 4294967295; }
+  var palette = null;
+  function readPalette() {
+    palette = { surface: rgb(tok('--surface')), ink: tok('--ink'), muted: tok('--muted'), up: rgb(tok('--up')), down: rgb(tok('--down')), mid: rgb(tok('--mid')), kinds: {}, dark: lum(rgb(tok('--surface'))) < 0.2 };
+    KINDS.forEach(function (k) { palette.kinds[k] = rgb(tok('--k-' + k)); });
+  }
+
+  // ---------- tooltip ----------
+  var tip = document.getElementById('tip');
+  function showTip(nodes, x, y) {
+    clear(tip); append(tip, nodes); tip.style.display = 'block';
+    var r = tip.getBoundingClientRect(), W = window.innerWidth, H = window.innerHeight;
+    var left = x + 14, top = y + 14;
+    if (left + r.width > W - 8) left = Math.max(8, x - r.width - 14);
+    if (top + r.height > H - 8) top = Math.max(8, y - r.height - 14);
+    tip.style.left = left + 'px'; tip.style.top = top + 'px';
+  }
+  function hideTip() { tip.style.display = 'none'; }
+  function tipRow(a, b) { return h('div', { class: 't-row' }, h('span', null, a), h('span', null, b)); }
+  function loc(info) { return info.module ? info.module + (info.line ? ':' + info.line : '') : (info.line ? 'line ' + info.line : ''); }
+
+  // ---------- state ----------
+  var S = { cur: null, base: null, tab: 'flame', prof: null, byLine: false, appOnly: false, invert: false, trimRoot: true, search: '', norm: 'share', diffProf: null, metric: null, covModule: null, covLine: 0 };
+  var trieCache = new Map();
+  function getTrie(prof, opts, withBase, scale) {
+    var k = [prof, opts.byLine, opts.appOnly, opts.invert, opts.trimRoot, withBase ? 'b' + scale : ''].join('|');
+    var t = trieCache.get(k);
+    if (!t) { t = RF.buildTrie(S.cur, prof, opts, withBase ? S.base : null, scale); trieCache.set(k, t); }
+    return t;
+  }
+  var statsCache = new Map();
+  function getStats(prof) { var s = statsCache.get(prof); if (!s) { s = RF.functionStats(S.cur, prof); statsCache.set(prof, s); } return s; }
+
+  // ---------- flame graph component ----------
+  function Flame(opts) {
+    var self = this;
+    this.opts = opts;
+    this.el = h('div');
+    this.crumbs = h('div', { class: 'crumbs', 'aria-label': 'zoom path' });
+    this.box = h('div', { class: 'flamebox' });
+    this.canvas = h('canvas', { tabindex: '0', role: 'img', 'aria-label': 'flame graph; click a frame to zoom, Escape to reset' });
+    this.details = h('div', { class: 'details' });
+    this.box.appendChild(this.canvas);
+    append(this.el, [this.crumbs, this.box, this.details]);
+    this.trie = null; this.zoom = 0; this.rows = []; this.match = null; this.rowH = 18; this.hover = -1;
+    this.canvas.addEventListener('mousemove', function (e) { self.onMove(e); });
+    this.canvas.addEventListener('mouseleave', function () { self.hover = -1; hideTip(); });
+    this.canvas.addEventListener('click', function (e) { var n = self.hit(e); if (n >= 0) self.setZoom(n === self.zoom && n !== 0 ? self.trie.parent[n] : n); });
+    this.canvas.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { self.setZoom(0); e.preventDefault(); }
+      else if ((e.key === 'Backspace' || e.key === 'ArrowUp') && self.zoom > 0) { self.setZoom(self.trie.parent[self.zoom]); e.preventDefault(); }
+      else if (e.key === 'ArrowDown' && self.trie) { var ch = self.trie.children[self.zoom]; if (ch && ch.length) self.setZoom(ch[0]); e.preventDefault(); }
+    });
+  }
+  Flame.prototype.set = function (trie, search) {
+    if (trie !== this.trie) { this.trie = trie; this.zoom = 0; }
+    this.setSearch(search || '');
+  };
+  Flame.prototype.setSearch = function (q) {
+    var t = this.trie; this.match = null; this.matchTotal = 0;
+    if (t && q) {
+      var re; try { re = new RegExp(q, 'i'); } catch (e) { var esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); re = new RegExp(esc, 'i'); }
+      var keyHit = new Map(), m = new Uint8Array(t.n);
+      for (var n = 1; n < t.n; n++) {
+        var k = t.key[n], v = keyHit.get(k);
+        if (v === undefined) { var inf = RF.nodeInfo(t, n); v = re.test(inf.name) || re.test(inf.module); keyHit.set(k, v); }
+        if (v) m[n] = 1;
+      }
+      // matched weight, counting each stack path once (skip matches under a match)
+      var tot = 0, stack = [0], under = new Uint8Array(t.n);
+      while (stack.length) {
+        var x = stack.pop(), ch = t.children[x];
+        var u = under[x] || m[x];
+        if (m[x] && !under[x]) tot += t.total[x];
+        if (ch) for (var i = 0; i < ch.length; i++) { under[ch[i]] = u ? 1 : 0; stack.push(ch[i]); }
+      }
+      this.match = m; this.matchTotal = tot;
+    }
+    this.draw();
+  };
+  Flame.prototype.setZoom = function (n) { this.zoom = n; this.draw(); if (this.opts.onZoom) this.opts.onZoom(n); };
+  Flame.prototype.color = function (n) {
+    var t = this.trie, info = RF.nodeInfo(t, n);
+    if (this.opts.diff) {
+      var c = t.total[n], b = t.btotal[n];
+      var m = Math.max(c, b, 1e-12), r = (c - b) / m; // -1..1
+      var target = r > 0 ? palette.up : palette.down;
+      return mix(palette.mid, target, Math.min(1, Math.pow(Math.abs(r), 0.7)));
+    }
+    var base = palette.kinds[info.kind] || palette.kinds.unknown;
+    var v = hash(info.name) * 2 - 1;
+    return v > 0 ? mix(base, [255, 255, 255], v * (palette.dark ? 0.18 : 0.32)) : mix(base, [0, 0, 0], -v * (palette.dark ? 0.25 : 0.14));
+  };
+  Flame.prototype.draw = function () {
+    var t = this.trie, cv = this.canvas;
+    if (!palette) readPalette();
+    this.renderCrumbs();
+    if (!t) return;
+    var W = Math.max(200, this.box.clientWidth || 800), rowH = this.rowH;
+    var z = this.zoom, zd = t.depth[z];
+    var rowsN = zd + t.height[z] + 1;
+    var H = rowsN * rowH + 2;
+    var dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + 'px';
+    var ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.font = '12px ' + tok('--sans').replace(/"/g, "'");
+    ctx.textBaseline = 'middle';
+    var cw = ctx.measureText('abcdefghijklmnopqrstuvwxyzABCDEFGHIJ').width / 36;
+    var rows = []; for (var r = 0; r < rowsN; r++) rows.push([]);
+    this.rows = rows;
+    var self = this, match = this.match, surface = palette.surface;
+    function bar(n, x, w, d, faded) {
+      var y = d * rowH;
+      var c = self.color(n);
+      var dim = faded || (match && !match[n]);
+      if (dim) c = mix(c, surface, faded ? 0.55 : 0.72);
+      ctx.fillStyle = css(c);
+      ctx.fillRect(x, y, Math.max(w - (w > 3 ? 1 : 0), 0.5), rowH - 1);
+      if (n === self.hover) { ctx.strokeStyle = palette.ink; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, Math.max(w - 2, 1), rowH - 2); }
+      rows[d].push(x, x + w, n);
+      if (w > 28) {
+        var info = n === 0 ? { name: self.opts.rootLabel || 'all' } : RF.nodeInfo(t, n);
+        var label = info.name + (t.byLine && info.line ? ':' + info.line : '');
+        var max = Math.floor((w - 8) / cw);
+        if (label.length > max) label = max > 2 ? label.slice(0, max - 1) + '…' : '';
+        if (label) { ctx.fillStyle = dim ? palette.muted : inkOn(c); ctx.fillText(label, x + 4, y + rowH / 2); }
+      }
+    }
+    // ancestors of the zoomed node span the full width, faded
+    var chain = []; for (var a = t.parent[z]; a >= 0; a = t.parent[a]) chain.push(a);
+    for (var i = chain.length - 1; i >= 0; i--) bar(chain[i], 0, W, t.depth[chain[i]], true);
+    var zt = t.total[z] || 1, scale = W / zt;
+    var stk = [z, 0];
+    while (stk.length) {
+      var x = stk.pop(), n = stk.pop();
+      var w = t.total[n] * scale;
+      if (w < 0.35) continue;
+      bar(n, x, w, t.depth[n], false);
+      var ch = t.children[n];
+      if (ch) {
+        var cx = x, list = [];
+        for (var j = 0; j < ch.length; j++) { var cwid = t.total[ch[j]] * scale; if (cwid >= 0.35) list.push(ch[j], cx); cx += cwid; }
+        for (var q = list.length - 2; q >= 0; q -= 2) stk.push(list[q], list[q + 1]);
+      }
+    }
+    this.renderDetails();
+  };
+  Flame.prototype.hit = function (e) {
+    var r = this.canvas.getBoundingClientRect();
+    var x = e.clientX - r.left, y = e.clientY - r.top;
+    var d = Math.floor(y / this.rowH), row = this.rows[d];
+    if (!row) return -1;
+    var lo = 0, hi = row.length / 3 - 1;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1, x0 = row[mid * 3], x1 = row[mid * 3 + 1];
+      if (x < x0) hi = mid - 1; else if (x >= x1) lo = mid + 1; else return row[mid * 3 + 2];
+    }
+    return -1;
+  };
+  Flame.prototype.onMove = function (e) {
+    var n = this.hit(e);
+    if (n !== this.hover) { this.hover = n; this.draw(); }
+    if (n < 0) { hideTip(); return; }
+    var t = this.trie, info = n === 0 ? { name: this.opts.rootLabel || 'all', module: '', line: 0, kind: null } : RF.nodeInfo(t, n);
+    var prof = S.cur.profileMap[t.profKey];
+    var kids = [h('div', { class: 't-name' }, info.name)];
+    var sub = [];
+    if (info.kind) sub.push(h('span', { class: 'chip' }, swatch(info.kind), RF.KIND_LABEL[info.kind]));
+    var l = loc(info); if (l) sub.push(h('span', { class: 'mono' }, l + (t.byLine || !info.line ? '' : ' (lines merged)')));
+    if (sub.length) kids.push(h('div', { style: 'display:flex;gap:8px;align-items:center;margin:3px 0 6px;flex-wrap:wrap' }, sub));
+    kids.push(tipRow('total', RF.fmtWeightLong(prof, t.total[n]) + '  ' + RF.pct(t.total[n], t.total[0])));
+    kids.push(tipRow('self', RF.fmtWeight(prof, t.self[n]) + '  ' + RF.pct(t.self[n], t.total[0])));
+    if (this.zoom !== 0) kids.push(tipRow('of zoomed', RF.pct(t.total[n], t.total[this.zoom])));
+    if (n !== 0 && t.parent[n] > 0) kids.push(tipRow('of parent', RF.pct(t.total[n], t.total[t.parent[n]])));
+    if (this.opts.diff) {
+      kids.push(tipRow('baseline (scaled)', RF.fmtWeight(prof, t.btotal[n])));
+      var r = t.btotal[n] > 0 ? t.total[n] / t.btotal[n] : Infinity;
+      kids.push(tipRow('change', h('span', { class: r > 1 ? 'up' : r < 1 ? 'down' : '' }, RF.signedPct(r))));
+    }
+    showTip(kids, e.clientX, e.clientY);
+  };
+  Flame.prototype.renderCrumbs = function () {
+    var c = clear(this.crumbs), t = this.trie, self = this;
+    if (!t) return;
+    var chain = []; for (var a = this.zoom; a >= 0; a = t.parent[a]) chain.unshift(a);
+    chain.forEach(function (n, i) {
+      if (i) c.appendChild(h('span', { class: 'arrow' }, '›'));
+      var name = n === 0 ? (self.opts.rootLabel || 'all') : RF.nodeInfo(t, n).name;
+      c.appendChild(h('button', { title: name, onclick: function () { self.setZoom(n); } }, name));
+    });
+    if (this.match) c.appendChild(h('span', { class: 'stat' }, 'search matches ' + RF.pct(this.matchTotal, t.total[0]) + ' of total'));
+  };
+  Flame.prototype.renderDetails = function () {
+    var d = clear(this.details), t = this.trie;
+    if (!t) return;
+    var prof = S.cur.profileMap[t.profKey];
+    if (t.total[0] <= 0) { d.appendChild(h('span', null, 'No weight recorded for this profile.')); return; }
+    var z = this.zoom;
+    if (z === 0) {
+      append(d, [h('span', null, h('b', null, RF.fmtWeightLong(prof, t.total[0])), ' total'), h('span', { class: 'dim' }, 'click a frame to zoom · Esc resets · ↑ zooms out')]);
+    } else {
+      var info = RF.nodeInfo(t, z);
+      append(d, [h('span', null, 'zoomed: ', h('b', null, info.name)), h('span', { class: 'mono' }, loc(info)), h('span', null, RF.fmtWeightLong(prof, t.total[z]) + ' (' + RF.pct(t.total[z], t.total[0]) + ' of total)')]);
+      if (info.fn >= 0 && this.opts.onShowFunction) { var self = this; d.appendChild(h('button', { class: 'btn small', onclick: function () { self.opts.onShowFunction(info.fn); } }, 'Show in functions table')); }
+    }
+  };
+
+  // ---------- sortable, capped table ----------
+  // cols: {key, label, num, get(row), fmt(row), title, cls(row)}
+  function DataTable(cols, rows, opt) {
+    opt = opt || {};
+    var st = { key: opt.sortKey || null, dir: opt.sortDir || -1, limit: opt.limit || 200, open: new Set() };
+    var wrap = h('div'), tw = h('div', { class: 'tablewrap' }), table = h('table', { class: 'data' }), thead = h('thead'), tbody = h('tbody'), more = h('div', { class: 'more' });
+    table.append(thead, tbody); tw.appendChild(table); wrap.append(tw, more);
+    function val(c, r) { return c.get ? c.get(r) : r[c.key]; }
+    function sortRows() {
+      if (!st.key) return rows;
+      var c = cols.find(function (x) { return x.key === st.key; });
+      if (!c) return rows;
+      var d = st.dir;
+      return rows.slice().sort(function (a, b) {
+        var x = val(c, a), y = val(c, b);
+        var xn = typeof x === 'number', yn = typeof y === 'number';
+        if (xn && yn) return d * (x - y) || 0;
+        if (xn !== yn) return xn ? -1 : 1;
+        x = x == null ? '' : String(x); y = y == null ? '' : String(y);
+        return d * (x < y ? -1 : x > y ? 1 : 0);
+      });
+    }
+    function head() {
+      clear(thead);
+      var tr = h('tr');
+      cols.forEach(function (c) {
+        var arrow = st.key === c.key ? (st.dir < 0 ? ' ▾' : ' ▴') : '';
+        tr.appendChild(h('th', { class: c.num ? 'num' : '', title: c.title || null, 'aria-sort': st.key === c.key ? (st.dir < 0 ? 'descending' : 'ascending') : null },
+          h('button', { onclick: function () { if (st.key === c.key) st.dir = -st.dir; else { st.key = c.key; st.dir = c.num ? -1 : 1; } render(); } }, c.label + arrow)));
+      });
+      thead.appendChild(tr);
+    }
+    function render() {
+      head(); clear(tbody); clear(more);
+      var sorted = sortRows();
+      var n = Math.min(sorted.length, st.limit);
+      for (var i = 0; i < n; i++) (function (r) {
+        var tr = h('tr', { class: (opt.expand || opt.onRow ? 'row ' : '') + (opt.rowClass ? opt.rowClass(r) || '' : ''), tabindex: opt.expand || opt.onRow ? '0' : null });
+        cols.forEach(function (c) {
+          var v = c.fmt ? c.fmt(r) : val(c, r);
+          tr.appendChild(h('td', { class: (c.num ? 'num ' : '') + (c.cls || '') }, v));
+        });
+        function act() {
+          if (opt.onRow) opt.onRow(r);
+          if (opt.expand) { var id = opt.id ? opt.id(r) : r; if (st.open.has(id)) st.open.delete(id); else st.open.add(id); render(); }
+        }
+        tr.addEventListener('click', act);
+        tr.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); act(); } });
+        tbody.appendChild(tr);
+        if (opt.expand && st.open.has(opt.id ? opt.id(r) : r)) {
+          tbody.appendChild(h('tr', { class: 'sub' }, h('td', { colspan: String(cols.length) }, opt.expand(r))));
+        }
+      })(sorted[i]);
+      if (!sorted.length) tbody.appendChild(h('tr', null, h('td', { colspan: String(cols.length), class: 'empty' }, opt.empty || 'Nothing to show.')));
+      if (sorted.length > n) {
+        append(more, ['Showing ' + n.toLocaleString() + ' of ' + sorted.length.toLocaleString() + ' rows',
+          h('button', { class: 'btn small', onclick: function () { st.limit += 500; render(); } }, 'Show 500 more'),
+          sorted.length <= 20000 ? h('button', { class: 'btn small', onclick: function () { st.limit = sorted.length; render(); } }, 'Show all') : null]);
+      } else if (sorted.length > 20) more.appendChild(h('span', null, sorted.length.toLocaleString() + ' rows'));
+    }
+    render();
+    wrap.setRows = function (r) { rows = r; st.open.clear(); render(); };
+    return wrap;
+  }
+  function barCell(v, max, text) {
+    var w = max > 0 ? Math.max(1, Math.round(60 * v / max)) : 0;
+    return h('span', null, text, h('span', { class: 'bar', style: 'width:' + w + 'px' }));
+  }
+  function fnCell(r) {
+    return h('span', { style: 'display:inline-flex;gap:6px;align-items:center' }, swatch(r.kind), h('span', null, r.name));
+  }
+
+  // ---------- views ----------
+  var app = document.getElementById('app');
+  var views = {};
+  var flameMain = null, flameDiff = null;
+
+  function profileSwitcher(current, onPick, model) {
+    model = model || S.cur;
+    var seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'profile' });
+    model.profiles.forEach(function (p) {
+      seg.appendChild(h('button', { 'aria-pressed': p.key === current ? 'true' : 'false', disabled: p.sum > 0 ? null : true, title: p.sum > 0 ? p.key : 'nothing recorded for ' + p.key, onclick: function () { onPick(p.key); } },
+        p.label, h('small', null, p.sum > 0 ? RF.fmtWeight(p, p.total) + (p.unit === 'bytes' ? '' : ' ' + p.unit) : 'empty')));
+    });
+    return seg;
+  }
+  function toggle(label, on, title, onChange) {
+    return h('button', { class: 'btn', 'aria-pressed': on ? 'true' : 'false', title: title, onclick: function () { onChange(!on); } }, label);
+  }
+  function legend(diff) {
+    if (diff) return h('div', { class: 'legend' }, h('span', null, h('span', { class: 'sw', style: 'background:var(--up)' }), 'more expensive'), h('span', null, h('span', { class: 'sw', style: 'background:var(--mid)' }), 'unchanged'), h('span', null, h('span', { class: 'sw', style: 'background:var(--down)' }), 'cheaper'), h('span', { class: 'dim' }, 'width = current run'));
+    return h('div', { class: 'legend' }, KINDS.map(function (k) { return h('span', null, swatch(k), RF.KIND_LABEL[k]); }));
+  }
+
+  views.flame = function (root) {
+    var prof = S.prof;
+    if (!prof) { root.appendChild(h('div', { class: 'empty' }, 'This profile has no recorded stacks.')); return; }
+    var search = h('input', { type: 'search', placeholder: 'Highlight functions (regex)  /', value: S.search, 'aria-label': 'search frames' });
+    var tb = h('div', { class: 'toolbar' },
+      profileSwitcher(prof, function (k) { S.prof = k; render(); }),
+      h('span', { class: 'sep' }),
+      toggle('Only your code', S.appOnly, 'Fold platform, builtin, runtime and host frames into their nearest caller in your code', function (v) { S.appOnly = v; render(); }),
+      S.hasApp ? toggle('Start at your code', S.trimRoot && !S.appOnly, 'Drop the libFuzzer and platform frames above your first function (stacks that never reach your code are kept whole)', function (v) { S.trimRoot = v; if (v) S.appOnly = false; render(); }) : null,
+      toggle('Split by line', S.byLine, 'One frame per function and line instead of per function', function (v) { S.byLine = v; render(); }),
+      toggle('Inverted', S.invert, 'Bottom-up: hot leaf functions at the top, their callers below', function (v) { S.invert = v; render(); }),
+      search,
+      h('button', { class: 'btn', onclick: function () { flameMain.setZoom(0); } }, 'Reset zoom'));
+    var panel = h('div', { class: 'panel' }, tb, legend(false));
+    if (!flameMain) flameMain = new Flame({ onShowFunction: function (fn) { S.tab = 'functions'; S.focusFn = fn; render(); } });
+    flameMain.opts.rootLabel = S.invert ? 'all (inverted)' : 'all';
+    panel.appendChild(flameMain.el);
+    root.appendChild(panel);
+    var trie = getTrie(prof, { byLine: S.byLine, appOnly: S.appOnly, invert: S.invert, trimRoot: S.trimRoot });
+    var timer = 0;
+    search.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(function () { S.search = search.value; flameMain.setSearch(S.search); }, 120); });
+    search.addEventListener('keydown', function (e) { if (e.key === 'Escape') { search.value = ''; S.search = ''; flameMain.setSearch(''); } });
+    requestAnimationFrame(function () { flameMain.set(trie, S.search); });
+    var p = S.cur.profileMap[prof];
+    root.appendChild(h('p', { class: 'dim', style: 'font-size:12.5px' }, p.unit === 'samples' ? 'Width is time on CPU (sampled). ' : 'Width is ' + p.label.toLowerCase() + ', attributed exactly to the allocating stack. ',
+      '"Self" is weight where the frame is the leaf. Allocation profiles end at the host allocator, so turn on "Only your code" to see which of your lines allocate.'));
+  };
+
+  function callersBlock(fn, prof) {
+    var e = RF.edgesFor(S.cur, prof, fn), p = S.cur.profileMap[prof], total = getStats(prof).total[fn];
+    function col(title, list) {
+      return h('div', null, h('h4', null, title), list.length ? list.slice(0, 12).map(function (x) {
+        return h('div', { class: 'r' }, h('span', { style: 'display:inline-flex;gap:6px;align-items:center' }, swatch(x.info.kind), x.info.name), h('span', null, RF.fmtWeight(p, x.weight) + '  ' + RF.pct(x.weight, total)));
+      }) : h('div', { class: 'dim' }, 'none'), list.length > 12 ? h('div', { class: 'dim' }, '+' + (list.length - 12) + ' more') : null);
+    }
+    var info = S.cur.shared.fns.list[fn];
+    return h('div', null, h('div', { class: 'callers' }, col('Called from', e.callers), col('Calls into', e.callees)),
+      h('button', { class: 'btn small', onclick: function (ev) { ev.stopPropagation(); S.tab = 'flame'; S.search = '^' + info.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'; render(); } }, 'Highlight in flame graph'));
+  }
+
+  views.functions = function (root) {
+    var prof = S.prof;
+    if (!prof) { root.appendChild(h('div', { class: 'empty' }, 'No profiles recorded.')); return; }
+    var stats = getStats(prof), p = S.cur.profileMap[prof];
+    S.kindFilter = S.kindFilter || new Set(KINDS);
+    var q = S.fnQuery || '';
+    var maxSelf = 0, maxTotal = 0;
+    stats.rows.forEach(function (r) { if (r.self > maxSelf) maxSelf = r.self; if (r.total > maxTotal) maxTotal = r.total; });
+    function filtered() {
+      var re = null; if (q) { try { re = new RegExp(q, 'i'); } catch (e) { re = null; } }
+      return stats.rows.filter(function (r) { return S.kindFilter.has(r.kind) && (!q || (re ? re.test(r.name) || re.test(r.module) : r.name.indexOf(q) >= 0)); });
+    }
+    var cols = [
+      { key: 'name', label: 'Function', fmt: fnCell, cls: 'name' },
+      { key: 'loc', label: 'Location', get: function (r) { return r.module + ':' + r.line; }, fmt: function (r) { return r.module ? h('span', { class: 'mono' }, loc(r)) : h('span', { class: 'dim' }, RF.KIND_LABEL[r.kind]); } },
+      { key: 'self', label: 'Self', num: true, fmt: function (r) { return barCell(r.self, maxSelf, RF.fmtWeight(p, r.self)); } },
+      { key: 'selfp', label: 'Self %', num: true, get: function (r) { return r.self; }, fmt: function (r) { return RF.pct(r.self, stats.sum); } },
+      { key: 'appSelf', label: 'Self + libs', num: true, title: 'Your functions only: weight where this is the innermost function of your code (includes builtins, runtime and allocator it calls)', fmt: function (r) { return r.kind === 'roc' ? RF.fmtWeight(p, r.appSelf) + '  ' + RF.pct(r.appSelf, stats.sum) : ''; } },
+      { key: 'total', label: 'Total', num: true, fmt: function (r) { return barCell(r.total, maxTotal, RF.fmtWeight(p, r.total)); } },
+      { key: 'totalp', label: 'Total %', num: true, get: function (r) { return r.total; }, fmt: function (r) { return RF.pct(r.total, stats.sum); } }
+    ];
+    var table = DataTable(cols, filtered(), { sortKey: 'self', limit: 300, expand: function (r) { return callersBlock(r.fn, prof); }, id: function (r) { return r.fn; } });
+    var chips = h('div', { class: 'legend' }, KINDS.map(function (k) {
+      var on = S.kindFilter.has(k);
+      return h('button', { class: 'chip btn', 'aria-pressed': on ? 'true' : 'false', onclick: function () { if (S.kindFilter.has(k)) S.kindFilter.delete(k); else S.kindFilter.add(k); render(); } }, swatch(k), RF.KIND_LABEL[k]);
+    }));
+    var input = h('input', { type: 'search', placeholder: 'Filter functions', value: q, 'aria-label': 'filter functions' });
+    var timer = 0;
+    input.addEventListener('input', function () { clearTimeout(timer); timer = setTimeout(function () { S.fnQuery = q = input.value; table.setRows(filtered()); }, 120); });
+    root.appendChild(h('div', { class: 'panel' },
+      h('div', { class: 'toolbar' }, profileSwitcher(prof, function (k) { S.prof = k; render(); }), h('span', { class: 'sep' }), input, chips),
+      h('p', { class: 'dim', style: 'margin:0 0 8px;font-size:12.5px' }, 'Click a row for callers and callees. Recursive calls count once per stack in Total.'),
+      table));
+    if (S.focusFn != null) {
+      var fo = S.cur.shared.fns.list[S.focusFn]; S.focusFn = null;
+      if (fo) { input.value = S.fnQuery = '^' + fo.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'; q = input.value; table.setRows(filtered()); }
+    }
+  };
+
+  // --- charts (SVG / canvas) ---
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function s(tag, attrs) { var el = document.createElementNS(SVGNS, tag); for (var k in attrs) el.setAttribute(k, attrs[k]); for (var i = 2; i < arguments.length; i++) if (arguments[i] != null) el.appendChild(typeof arguments[i] === 'string' ? document.createTextNode(arguments[i]) : arguments[i]); return el; }
+  function histogramChart(values, field) {
+    var hst = RF.histogram(values, 32);
+    if (!hst) return h('div', { class: 'empty' }, 'no numeric values');
+    var W = 560, H = 200, L = 40, B = 34, T = 8, R = 8;
+    var max = Math.max.apply(null, hst.bins) || 1;
+    var svg = s('svg', { viewBox: '0 0 ' + W + ' ' + H, width: '100%', role: 'img', 'aria-label': 'histogram of ' + field });
+    var bw = (W - L - R) / hst.bins.length;
+    [0, 0.5, 1].forEach(function (f) { var y = T + (H - T - B) * (1 - f); svg.appendChild(s('line', { x1: L, x2: W - R, y1: y, y2: y, class: 'gridl' })); svg.appendChild(s('text', { x: L - 6, y: y + 4, 'text-anchor': 'end' }, RF.fmtInt(Math.round(max * f)))); });
+    hst.bins.forEach(function (c, i) {
+      if (!c) return;
+      var bh = (H - T - B) * c / max, x = L + i * bw;
+      var rect = s('rect', { x: x + 1, y: H - B - bh, width: Math.max(1, bw - 2), height: bh, rx: 2, fill: 'var(--accent)' });
+      rect.appendChild(s('title', {}, c + ' inputs: ' + RF.fmtField(field, hst.edges[i]) + ' – ' + RF.fmtField(field, hst.edges[i + 1])));
+      svg.appendChild(rect);
+    });
+    svg.appendChild(s('line', { x1: L, x2: W - R, y1: H - B, y2: H - B, class: 'axisl' }));
+    [0, Math.floor(hst.bins.length / 2), hst.bins.length].forEach(function (i, j) {
+      svg.appendChild(s('text', { x: L + i * bw, y: H - B + 15, 'text-anchor': j === 0 ? 'start' : j === 2 ? 'end' : 'middle' }, RF.fmtField(field, hst.edges[i])));
+    });
+    svg.appendChild(s('text', { x: (L + W - R) / 2, y: H - 4, 'text-anchor': 'middle' }, field + (hst.log ? ' (log bins)' : '') + (hst.zero ? ' · ' + hst.zero + ' zero' : '')));
+    return svg;
+  }
+
+  function scatterChart(rows, field, k, b, base) {
+    var wrap = h('div', { style: 'position:relative' });
+    var cv = h('canvas', { role: 'img', 'aria-label': field + ' against input size, log-log' });
+    cv.style.width = '100%'; cv.style.height = '300px'; cv.style.display = 'block';
+    wrap.appendChild(cv);
+    var pts = [];
+    rows.forEach(function (r) { if (r.size > 0 && r[field] > 0) pts.push(r); });
+    function draw() {
+      if (!palette) readPalette();
+      var W = Math.max(280, wrap.clientWidth || 560), H = 300, dpr = window.devicePixelRatio || 1;
+      cv.width = W * dpr; cv.height = H * dpr;
+      var ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+      var L = 62, R = 12, T = 10, B = 36;
+      if (!pts.length) { ctx.fillStyle = tok('--muted'); ctx.fillText('no inputs with size > 0 and ' + field + ' > 0', L, H / 2); return; }
+      var x0 = Infinity, x1 = 0, y0 = Infinity, y1 = 0;
+      pts.forEach(function (r) { x0 = Math.min(x0, r.size); x1 = Math.max(x1, r.size); y0 = Math.min(y0, r[field]); y1 = Math.max(y1, r[field]); });
+      var lx0 = Math.floor(Math.log10(x0)), lx1 = Math.max(lx0 + 1, Math.ceil(Math.log10(x1))), ly0 = Math.floor(Math.log10(y0)), ly1 = Math.max(ly0 + 1, Math.ceil(Math.log10(y1)));
+      function X(v) { return L + (Math.log10(v) - lx0) / (lx1 - lx0) * (W - L - R); }
+      function Y(v) { return H - B - (Math.log10(v) - ly0) / (ly1 - ly0) * (H - T - B); }
+      ctx.font = '11px ' + tok('--sans').replace(/"/g, "'");
+      ctx.strokeStyle = tok('--grid'); ctx.fillStyle = tok('--muted'); ctx.lineWidth = 1;
+      for (var e = lx0; e <= lx1; e++) { var x = Math.round(X(Math.pow(10, e))) + 0.5; ctx.beginPath(); ctx.moveTo(x, T); ctx.lineTo(x, H - B); ctx.stroke(); ctx.textAlign = 'center'; ctx.fillText(decimal(Math.pow(10, e)), x, H - B + 14); }
+      for (var f = ly0; f <= ly1; f++) { var y = Math.round(Y(Math.pow(10, f))) + 0.5; ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(W - R, y); ctx.stroke(); ctx.textAlign = 'right'; ctx.fillText(RF.fmtField(field, Math.pow(10, f)), L - 6, y + 4); }
+      ctx.textAlign = 'center'; ctx.fillText('input size in bytes (log)', (L + W - R) / 2, H - 6);
+      var acc = tok('--point'), rej = tok('--point2');
+      ctx.globalAlpha = pts.length > 3000 ? 0.35 : 0.6;
+      pts.forEach(function (r) { ctx.fillStyle = r.accepted === false ? rej : acc; ctx.beginPath(); ctx.arc(X(r.size), Y(r[field]), 2.5, 0, 6.2832); ctx.fill(); });
+      ctx.globalAlpha = 1;
+      if (k != null) {
+        var xa = Math.pow(10, lx0), xb = Math.pow(10, lx1);
+        ctx.save(); ctx.beginPath(); ctx.rect(L, T, W - L - R, H - T - B); ctx.clip();
+        ctx.strokeStyle = tok('--fit'); ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+        ctx.beginPath(); ctx.moveTo(X(xa), Y(Math.exp(b + k * Math.log(xa)))); ctx.lineTo(X(xb), Y(Math.exp(b + k * Math.log(xb)))); ctx.stroke();
+        ctx.restore();
+      }
+      cv._map = { X: X, Y: Y };
+    }
+    cv.addEventListener('mousemove', function (ev) {
+      if (!cv._map) return;
+      var rc = cv.getBoundingClientRect(), mx = ev.clientX - rc.left, my = ev.clientY - rc.top, best = null, bd = 64;
+      for (var i = 0; i < pts.length; i++) { var dx = cv._map.X(pts[i].size) - mx, dy = cv._map.Y(pts[i][field]) - my, d = dx * dx + dy * dy; if (d < bd) { bd = d; best = pts[i]; } }
+      if (!best) { hideTip(); return; }
+      showTip([h('div', { class: 't-name' }, String(best.name)), tipRow('size', RF.fmtBytes(best.size)), tipRow(field, RF.fmtField(field, best[field])), best.accepted === false ? tipRow('accepted', 'no') : null], ev.clientX, ev.clientY);
+    });
+    cv.addEventListener('mouseleave', hideTip);
+    wrap._draw = draw;
+    requestAnimationFrame(draw);
+    redrawers.push(draw);
+    return wrap;
+  }
+  var redrawers = [];
+  function decimal(v) { return v >= 1e9 ? v / 1e9 + 'G' : v >= 1e6 ? v / 1e6 + 'M' : v >= 1e3 ? v / 1e3 + 'k' : String(v); }
+
+  function scalingFor(model, field) {
+    var sc = model.scaling.find(function (x) { return x.metric === field; });
+    var xs = model.inputs.map(function (r) { return r.size; }), ys = model.inputs.map(function (r) { return r[field]; });
+    if (sc) return { k: sc.exponent, r2: RF.isNum(sc.r2) ? sc.r2 : null, b: RF.interceptFor(xs, ys, sc.exponent), from: 'profile' };
+    var f = RF.fit(xs, ys);
+    return f ? { k: f.k, r2: f.r2, b: f.b, from: 'fitted here' } : null;
+  }
+
+  views.inputs = function (root) {
+    var rows = S.cur.inputs;
+    var fields = RF.numericFields(rows);
+    var numeric = fields.filter(function (f) { return f.numeric; }).map(function (f) { return f.key; });
+    if (!S.metric || numeric.indexOf(S.metric) < 0) S.metric = numeric.indexOf('ns') >= 0 ? 'ns' : numeric.filter(function (k) { return k !== 'size'; })[0] || numeric[0];
+    var field = S.metric;
+    var sel = h('select', { 'aria-label': 'metric', onchange: function () { S.metric = sel.value; render(); } }, numeric.map(function (k) { return h('option', { value: k, selected: k === field ? true : null }, k); }));
+    var vals = rows.map(function (r) { return r[field]; }).filter(RF.isNum).sort(function (a, b) { return a - b; });
+    var accepted = rows.filter(function (r) { return r.accepted === true; }).length, hasAcc = rows.some(function (r) { return typeof r.accepted === 'boolean'; });
+    var sum = vals.reduce(function (a, b) { return a + b; }, 0);
+    function tile(v, l) { return h('div', { class: 'tile' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l)); }
+    root.appendChild(h('div', { class: 'toolbar' }, h('label', null, 'Metric ', sel)));
+    root.appendChild(h('div', { class: 'tiles' }, tile(RF.fmtInt(rows.length), 'inputs'), hasAcc ? tile(RF.pct(accepted, rows.length), 'accepted') : null,
+      tile(RF.fmtField(field, RF.quantile(vals, 0.5)), 'median ' + field), tile(RF.fmtField(field, RF.quantile(vals, 0.9)), 'p90'), tile(RF.fmtField(field, RF.quantile(vals, 0.99)), 'p99'),
+      tile(RF.fmtField(field, vals[vals.length - 1]), 'max'), tile(RF.fmtField(field, sum), 'sum')));
+    // scaling verdicts
+    if (S.cur.scaling.length) {
+      root.appendChild(h('div', { class: 'panel' }, h('h2', null, 'How cost grows with input size ', h('span', { class: 'dim' }, 'log-log fit, cost ∝ size^k')),
+        S.cur.scaling.map(function (sc) {
+          var bad = RF.concern(sc.exponent, sc.r2);
+          return h('div', { class: 'verdict' }, bad ? h('span', { class: 'chip bad' }, 'check') : h('span', { class: 'chip' }, 'ok'), ' ', RF.verdict(sc.metric, sc.exponent, RF.isNum(sc.r2) ? sc.r2 : null));
+        })));
+    }
+    var sc = scalingFor(S.cur, field);
+    var scat = h('div', { class: 'panel' }, h('h2', null, field + ' vs input size ', h('span', { class: 'dim' }, 'log-log' + (hasAcc ? ' · grey = rejected input' : ''))),
+      scatterChart(rows, field, sc ? sc.k : null, sc ? sc.b : 0),
+      sc ? h('p', { class: 'verdict' }, h('b', null, RF.verdict(field, sc.k, sc.r2)), h('span', { class: 'dim' }, ' · dashed line, exponent ' + sc.from)) : h('p', { class: 'dim' }, 'Not enough inputs with a size to fit a curve.'));
+    var hist = h('div', { class: 'panel' }, h('h2', null, 'Distribution of ' + field), histogramChart(rows.map(function (r) { return r[field]; }), field));
+    root.appendChild(h('div', { class: 'grid2' }, scat, hist));
+    // slowest
+    var top = rows.filter(function (r) { return RF.isNum(r[field]); }).sort(function (a, b) { return b[field] - a[field]; }).slice(0, 10);
+    var topMax = top.length ? top[0][field] : 1;
+    root.appendChild(h('div', { class: 'panel' }, h('h2', null, 'Most expensive inputs by ' + field),
+      h('table', { class: 'data' }, h('tbody', null, top.map(function (r, i) {
+        return h('tr', null, h('td', { class: 'num dim' }, String(i + 1)), h('td', { class: 'name mono' }, String(r.name)), h('td', { class: 'num' }, RF.isNum(r.size) ? RF.fmtBytes(r.size) : ''),
+          h('td', { class: 'num', style: 'width:40%' }, h('span', { style: 'display:flex;align-items:center;gap:8px;justify-content:flex-end' }, RF.fmtField(field, r[field]), h('span', { class: 'bar', style: 'width:' + Math.max(2, Math.round(200 * r[field] / topMax)) + 'px;margin:0' }))));
+      })))));
+    // full table
+    var cols = fields.filter(function (f) { return f.any; }).map(function (f) {
+      return f.numeric ? { key: f.key, label: f.key, num: true, fmt: function (r) { return RF.fmtField(f.key, r[f.key]); } }
+        : { key: f.key, label: f.key, cls: f.key === 'name' ? 'name mono' : '', fmt: function (r) { var v = r[f.key]; return v === true ? 'yes' : v === false ? 'no' : v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v); } };
+    });
+    root.appendChild(h('div', { class: 'panel' }, h('h2', null, 'All inputs'), DataTable(cols, rows, { sortKey: field, limit: 200 })));
+  };
+
+  views.coverage = function (root) {
+    var cs = RF.coverageSummary(S.cur.coverage);
+    function tile(v, l, extra) { return h('div', { class: 'tile' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l), extra); }
+    var appFns = cs.functions.filter(function (f) { return !isPlatformModule(f.module); });
+    var neverApp = appFns.filter(function (f) { return f.never; });
+    root.appendChild(h('div', { class: 'tiles' },
+      cs.edgesTotal != null ? tile(RF.pct(cs.edgesHit || 0, cs.edgesTotal), 'edges hit (' + RF.fmtInt(cs.edgesHit || 0) + ' / ' + RF.fmtInt(cs.edgesTotal) + ')') : null,
+      cs.linesTotal ? tile(RF.pct(cs.linesHit, cs.linesTotal), 'lines hit (' + RF.fmtInt(cs.linesHit) + ' / ' + RF.fmtInt(cs.linesTotal) + ')') : null,
+      cs.functions.length ? tile(cs.fnReached + ' / ' + cs.functions.length, 'functions reached') : null,
+      neverApp.length ? h('div', { class: 'tile wide' }, h('div', { class: 'v', style: 'color:var(--crit)' }, neverApp.length + ' of your functions never ran'), h('div', { class: 'l' }, neverApp.slice(0, 8).map(function (f) { return f.name; }).join(', ') + (neverApp.length > 8 ? ', …' : ''))) : null));
+    var weightProf = S.covProf || (S.cur.profileMap.cpu && S.cur.profileMap.cpu.sum > 0 ? 'cpu' : RF.defaultProfile(S.cur));
+    var lw = weightProf ? RF.lineWeights(S.cur, weightProf) : new Map();
+    var lp = weightProf ? S.cur.profileMap[weightProf] : null;
+    var fcols = [
+      { key: 'name', label: 'Function', cls: 'name', fmt: function (r) { return h('span', null, r.name, r.never ? h('span', { class: 'chip bad', style: 'margin-left:8px' }, 'never reached') : null); } },
+      { key: 'module', label: 'Module', fmt: function (r) { return h('span', { class: 'mono' }, r.module + (r.line ? ':' + r.line : '')); } },
+      { key: 'edges_hit', label: 'Edges hit', num: true, fmt: function (r) { return r.edges_hit + ' / ' + r.edges; } },
+      { key: 'frac', label: 'Edge %', num: true, fmt: function (r) { return barCell(r.frac, 1, RF.pct(r.edges_hit, r.edges)); } }
+    ];
+    var ftable = DataTable(fcols, cs.functions, { sortKey: 'frac', sortDir: 1, limit: 300, rowClass: function (r) { return r.never ? 'never' : ''; }, onRow: function (r) { S.covModule = r.module; S.covLine = r.line; render(); } });
+    var mcols = [
+      { key: 'module', label: 'Module', cls: 'mono' },
+      { key: 'hitp', label: 'Lines hit', num: true, get: function (r) { return r.lines ? r.hit / r.lines : 0; }, fmt: function (r) { return barCell(r.hit, r.lines, r.hit + ' / ' + r.lines); } },
+      { key: 'hits', label: 'Line hits', num: true, fmt: function (r) { return RF.fmtInt(r.hits); } },
+      { key: 'src', label: 'Source', get: function (r) { return S.cur.sources && S.cur.sources[r.module] != null ? 1 : 0; }, fmt: function (r) { return S.cur.sources && S.cur.sources[r.module] != null ? 'yes' : ''; } }
+    ];
+    var mtable = DataTable(mcols, cs.modules, { sortKey: 'module', sortDir: 1, onRow: function (r) { S.covModule = r.module; S.covLine = 0; render(); } });
+    root.appendChild(h('div', { class: 'grid2' },
+      h('div', { class: 'panel' }, h('h2', null, 'Functions ', h('span', { class: 'dim' }, 'edge coverage · click to view source')), ftable),
+      h('div', { class: 'panel' }, h('h2', null, 'Modules ', h('span', { class: 'dim' }, 'click to view lines')), mtable)));
+    // source / line view
+    var mods = cs.modules.map(function (m) { return m.module; });
+    if (S.cur.sources) Object.keys(S.cur.sources).forEach(function (m) { if (mods.indexOf(m) < 0) mods.push(m); });
+    if (!mods.length) return;
+    var mod = S.covModule && mods.indexOf(S.covModule) >= 0 ? S.covModule : (mods.find(function (m) { return S.cur.sources && S.cur.sources[m] != null && !isPlatformModule(m); }) || mods.find(function (m) { return !isPlatformModule(m); }) || mods[0]);
+    var modSel = h('select', { 'aria-label': 'module', onchange: function () { S.covModule = modSel.value; S.covLine = 0; render(); } }, mods.map(function (m) { return h('option', { value: m, selected: m === mod ? true : null }, m); }));
+    var profSel = h('select', { 'aria-label': 'heat profile', onchange: function () { S.covProf = profSel.value; render(); } }, S.cur.profiles.filter(function (p) { return p.sum > 0; }).map(function (p) { return h('option', { value: p.key, selected: p.key === weightProf ? true : null }, p.label); }));
+    var covMod = cs.modules.find(function (m) { return m.module === mod; });
+    var hitMap = covMod ? covMod.map : new Map();
+    var wmap = lw.get(mod) || new Map();
+    var wmax = 0; wmap.forEach(function (v) { if (v > wmax) wmax = v; });
+    var never = new Set(cs.functions.filter(function (f) { return f.never && f.module === mod; }).map(function (f) { return f.line; }));
+    var srcText = S.cur.sources ? S.cur.sources[mod] : null;
+    var tbl = h('table', { class: 'src' });
+    function line(no, code) {
+      var hits = hitMap.get(no), w = wmap.get(no) || 0;
+      var heat = wmax > 0 && w > 0 ? Math.round(8 + 55 * Math.sqrt(w / wmax)) : 0;
+      var tr = h('tr', { id: 'src-' + no, class: no === S.covLine ? 'target' : null, style: heat ? 'background:color-mix(in srgb, var(--heat) ' + heat + '%, transparent)' : null },
+        h('td', { class: 'g' }, String(no)),
+        h('td', { class: 'g' + (hits === 0 ? ' zero' : ''), title: hits == null ? 'no coverage data for this line' : hits + ' hits' }, hits == null ? '' : RF.fmtInt(hits)),
+        h('td', { class: 'g', title: w ? RF.fmtWeightLong(lp, w) + ' (' + RF.pct(w, lp.sum) + ')' : null }, w ? RF.pct(w, lp.sum) : ''),
+        code == null ? null : h('td', { class: 'code' }, code, never.has(no) ? h('span', { class: 'chip bad', style: 'margin-left:10px' }, 'never reached') : null));
+      tbl.appendChild(tr);
+    }
+    tbl.appendChild(h('tr', null, h('td', { class: 'g' }, 'line'), h('td', { class: 'g' }, 'hits'), h('td', { class: 'g' }, lp ? lp.label : ''), srcText != null ? h('td', { class: 'g', style: 'text-align:left' }, '') : null));
+    if (srcText != null) {
+      String(srcText).split('\n').forEach(function (c, i) { line(i + 1, c.length ? c : ' '); });
+    } else {
+      var nums = new Set(); hitMap.forEach(function (_, k) { nums.add(k); }); wmap.forEach(function (_, k) { nums.add(k); });
+      Array.from(nums).sort(function (a, b) { return a - b; }).forEach(function (n) { line(n, null); });
+    }
+    root.appendChild(h('div', { class: 'panel' }, h('div', { class: 'toolbar' }, h('h2', { style: 'margin:0' }, 'Lines'), h('label', null, 'Module ', modSel), lp ? h('label', null, 'Heat ', profSel) : null,
+      h('span', { class: 'dim', style: 'font-size:12.5px' }, srcText != null ? 'Gutter: line, hit count, share of the selected profile attributed to the innermost line of this module on each stack.' : 'No source text in this profile, showing line numbers only.')),
+      h('div', { class: 'srcwrap' }, tbl)));
+    if (S.covLine) requestAnimationFrame(function () { var el = document.getElementById('src-' + S.covLine); if (el) el.scrollIntoView({ block: 'center' }); });
+  };
+  var PLATFORM_MODULES = ['Fuzz', 'Target', 'Arbitrary', 'Binary', 'Blast', 'Circuit', 'Engine', 'Model', 'Solve', 'Term', 'solver', 'main', 'Builtin'];
+  function isPlatformModule(m) { return PLATFORM_MODULES.indexOf(m) >= 0; }
+
+  views.diff = function (root) {
+    var cur = S.cur, base = S.base;
+    var profs = cur.profiles.filter(function (p) { return p.sum > 0 || (base.profileMap[p.key] && base.profileMap[p.key].sum > 0); });
+    if (!S.diffProf || !cur.profileMap[S.diffProf]) S.diffProf = profs.length ? profs[0].key : null;
+    var prof = S.diffProf;
+    var normSel = h('select', { 'aria-label': 'normalise', onchange: function () { S.norm = normSel.value; render(); } },
+      [['run', 'per run' + (cur.runs && base.runs ? '' : ' (no run counts)')], ['share', 'share of total'], ['absolute', 'absolute']].map(function (o) { return h('option', { value: o[0], selected: o[0] === S.norm ? true : null }, o[1]); }));
+    root.appendChild(h('div', { class: 'banner info' }, 'Comparing against baseline ', h('b', null, base.raw.target || '(unnamed)'), base.raw.executable ? h('span', { class: 'mono' }, '  ' + base.raw.executable) : null, '. ', RF.workloadLine(base.raw)));
+    if (!prof) { root.appendChild(h('div', { class: 'empty' }, 'Neither profile has weights.')); return; }
+    var scale = RF.baseScale(cur, base, prof, S.norm);
+    var p = cur.profileMap[prof], bp = base.profileMap[prof];
+    var bsum = bp ? bp.sum * scale : 0;
+    root.appendChild(h('div', { class: 'toolbar' }, profileSwitcher(prof, function (k) { S.diffProf = k; render(); }), h('span', { class: 'sep' }), h('label', null, 'Compare ', normSel)));
+    var ratio = bsum > 0 ? p.sum / bsum : Infinity;
+    root.appendChild(h('div', { class: 'tiles' },
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, RF.fmtWeight(p, p.sum)), h('div', { class: 'l' }, p.label + ' now')),
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, RF.fmtWeight(p, bsum)), h('div', { class: 'l' }, 'baseline' + (scale !== 1 ? ' (scaled ×' + scale.toFixed(3) + ')' : ''))),
+      h('div', { class: 'tile' }, h('div', { class: 'v ' + (ratio > 1.02 ? 'up' : ratio < 0.98 ? 'down' : '') }, RF.signedPct(ratio)), h('div', { class: 'l' }, 'change' + (S.norm === 'share' ? ' (always 0 when comparing shares)' : '')))));
+    if (!flameDiff) flameDiff = new Flame({ diff: true });
+    var trie = getTrie(prof, { byLine: false, appOnly: S.appOnly, invert: false, trimRoot: S.trimRoot }, true, scale);
+    root.appendChild(h('div', { class: 'panel' }, h('div', { class: 'toolbar' }, h('h2', { style: 'margin:0' }, 'Differential flame graph'), toggle('Only your code', S.appOnly, 'Fold non-app frames into your nearest function', function (v) { S.appOnly = v; render(); }), legend(true)), flameDiff.el));
+    requestAnimationFrame(function () { flameDiff.set(trie, ''); });
+    var fd = RF.functionDiff(cur, base, prof, scale);
+    function dcell(v) { return h('span', { class: v > 0 ? 'up' : v < 0 ? 'down' : '' }, (v > 0 ? '+' : '') + RF.fmtWeight(p, v)); }
+    var cols = [
+      { key: 'name', label: 'Function', cls: 'name', fmt: fnCell },
+      { key: 'baseSelf', label: 'Self before', num: true, fmt: function (r) { return RF.fmtWeight(p, r.baseSelf); } },
+      { key: 'self', label: 'Self now', num: true, fmt: function (r) { return RF.fmtWeight(p, r.self); } },
+      { key: 'dSelf', label: 'Δ self', num: true, fmt: function (r) { return dcell(r.dSelf); } },
+      { key: 'dTotal', label: 'Δ total', num: true, fmt: function (r) { return dcell(r.dTotal); } },
+      { key: 'rel', label: 'total change', num: true, get: function (r) { return r.baseTotal > 0 ? r.total / r.baseTotal : (r.total > 0 ? 1e9 : 0); }, fmt: function (r) { var x = r.baseTotal > 0 ? r.total / r.baseTotal : Infinity; return h('span', { class: x > 1 ? 'up' : x < 1 ? 'down' : '' }, RF.signedPct(x)); } }
+    ];
+    var thr = Math.max(fd.curSum, fd.baseSum) * 0.0005;
+    var reg = fd.rows.filter(function (r) { return r.dSelf > thr || r.dTotal > thr; }).sort(function (a, b) { return b.dSelf - a.dSelf; });
+    var imp = fd.rows.filter(function (r) { return r.dSelf < -thr || r.dTotal < -thr; }).sort(function (a, b) { return a.dSelf - b.dSelf; });
+    root.appendChild(h('div', { class: 'grid2' },
+      h('div', { class: 'panel' }, h('h2', null, 'Biggest regressions ', h('span', { class: 'dim' }, reg.length + ' functions')), DataTable(cols, reg, { sortKey: 'dSelf', limit: 25 })),
+      h('div', { class: 'panel' }, h('h2', null, 'Biggest improvements ', h('span', { class: 'dim' }, imp.length + ' functions')), DataTable(cols, imp, { sortKey: 'dSelf', sortDir: 1, limit: 25 }))));
+    // inputs
+    if (cur.inputs.length && base.inputs.length) {
+      var fields = RF.numericFields(cur.inputs).filter(function (f) { return f.numeric && f.key !== 'size'; }).map(function (f) { return f.key; });
+      if (!S.diffMetric || fields.indexOf(S.diffMetric) < 0) S.diffMetric = fields.indexOf('ns') >= 0 ? 'ns' : fields[0];
+      var m = S.diffMetric;
+      var id = RF.inputDiff(cur.inputs, base.inputs, m);
+      var msel = h('select', { 'aria-label': 'input metric', onchange: function () { S.diffMetric = msel.value; render(); } }, fields.map(function (k) { return h('option', { value: k, selected: k === m ? true : null }, k); }));
+      var icols = [
+        { key: 'name', label: 'Input', cls: 'name mono' },
+        { key: 'size', label: 'size', num: true, fmt: function (r) { return RF.isNum(r.size) ? RF.fmtBytes(r.size) : ''; } },
+        { key: 'base', label: 'before', num: true, fmt: function (r) { return RF.fmtField(m, r.base); } },
+        { key: 'cur', label: 'now', num: true, fmt: function (r) { return RF.fmtField(m, r.cur); } },
+        { key: 'ratio', label: 'change', num: true, get: function (r) { return isFinite(r.ratio) ? r.ratio : 1e9; }, fmt: function (r) { return h('span', { class: r.ratio > 1.05 ? 'up' : r.ratio < 0.95 ? 'down' : '' }, RF.signedPct(r.ratio)); } }
+      ];
+      root.appendChild(h('div', { class: 'panel' }, h('div', { class: 'toolbar' }, h('h2', { style: 'margin:0' }, 'Per-input change'), h('label', null, 'Metric ', msel)),
+        h('p', { style: 'margin:0 0 8px' }, id.rows.length + ' inputs matched by name' + (id.onlyCur ? ', ' + id.onlyCur + ' only in this run' : '') + (id.onlyBase ? ', ' + id.onlyBase + ' only in baseline' : '') + '. ',
+          isFinite(id.median) ? h('span', null, 'Median change ', h('b', { class: id.median > 1.02 ? 'up' : id.median < 0.98 ? 'down' : '' }, RF.signedPct(id.median)), ', geometric mean ', h('b', null, RF.signedPct(id.geomean)), '; ' + id.worse + ' worse by >5%, ' + id.better + ' better by >5%.') : null),
+        DataTable(icols, id.rows, { sortKey: 'ratio', limit: 100 })));
+    }
+  };
+
+  // ---------- shell ----------
+  function tabsFor() {
+    var t = [];
+    var hasW = S.cur.profiles.some(function (p) { return p.sum > 0; });
+    if (hasW) t.push(['flame', 'Flame graph'], ['functions', 'Hot functions']);
+    if (S.cur.inputs.length) t.push(['inputs', 'Inputs']);
+    if (S.cur.coverage) t.push(['coverage', 'Coverage']);
+    if (S.base) t.push(['diff', 'Diff vs baseline']);
+    return t;
+  }
+  function header() {
+    var raw = S.cur.raw, el = h('div');
+    var themeBtn = h('button', { class: 'btn small', title: 'theme', onclick: function () {
+      var cur = document.documentElement.getAttribute('data-theme'), next = cur === 'dark' ? 'light' : cur === 'light' ? '' : 'dark';
+      if (next) document.documentElement.setAttribute('data-theme', next); else document.documentElement.removeAttribute('data-theme');
+      store('theme', next); themeChanged();
+    } }, 'Theme');
+    var baseInput = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: function () { loadFile(baseInput.files[0], true); } });
+    var meta = h('div', { class: 'meta' });
+    var wl = RF.workloadLine(raw); if (wl) meta.appendChild(h('span', null, wl));
+    S.cur.profiles.forEach(function (p) { if (p.key === 'cpu' && p.sum > 0) meta.appendChild(h('span', null, 'CPU ', h('b', null, RF.fmtWeightLong(p, p.total)))); });
+    var allocs = S.cur.profileMap.allocs; if (allocs && allocs.sum > 0) meta.appendChild(h('span', null, 'allocations ', h('b', null, RF.fmtInt(allocs.total))));
+    if (raw.executable) meta.appendChild(h('span', { class: 'mono', title: 'executable' }, raw.executable));
+    el.appendChild(h('header', { class: 'top' },
+      h('div', null, h('h1', null, h('span', { class: 'dim' }, 'roc-fuzz profile · '), raw.target || 'target'), meta),
+      h('div', { class: 'actions' }, baseInput, h('button', { class: 'btn small', onclick: function () { baseInput.click(); } }, S.base ? 'Change baseline…' : 'Compare with…'), themeBtn)));
+    if (!S.cur.debugInfo) el.appendChild(h('div', { class: 'banner', role: 'alert' }, h('b', null, 'No debug info. '), 'Your Roc functions appear as addresses. Rebuild with ', h('code', null, 'roc build --fuzz --debug'), ' for function names, lines and source coverage.'));
+    if (raw.schema && raw.schema !== 'roc-fuzz-profile/0') el.appendChild(h('div', { class: 'banner' }, 'This viewer was built for roc-fuzz-profile/0; the file says ', h('code', null, String(raw.schema)), '. Some views may be incomplete.'));
+    var notes = Array.isArray(raw.notes) ? raw.notes.filter(function (n) { return n != null && n !== ''; }) : [];
+    if (notes.length) el.appendChild(h('ul', { class: 'notes' }, notes.map(function (n) { return h('li', null, String(n)); })));
+    return el;
+  }
+  function render() {
+    hideTip();
+    redrawers = [];
+    clear(app);
+    if (!S.cur) { landing(); return; }
+    app.appendChild(header());
+    var tabs = tabsFor();
+    if (!tabs.length) { app.appendChild(h('div', { class: 'empty' }, 'This profile has no stacks, inputs or coverage to show.')); return; }
+    if (!tabs.some(function (t) { return t[0] === S.tab; })) S.tab = tabs[0][0];
+    var nav = h('nav', { class: 'tabs', role: 'tablist' });
+    tabs.forEach(function (t, i) {
+      nav.appendChild(h('button', { role: 'tab', 'aria-selected': t[0] === S.tab ? 'true' : 'false', tabindex: t[0] === S.tab ? '0' : '-1', onclick: function () { S.tab = t[0]; render(); },
+        onkeydown: function (e) { var d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0; if (d) { S.tab = tabs[(i + d + tabs.length) % tabs.length][0]; render(); var b = app.querySelector('nav.tabs [aria-selected="true"]'); if (b) b.focus(); } } }, t[1]));
+    });
+    app.appendChild(nav);
+    var view = h('section', { role: 'tabpanel' });
+    app.appendChild(view);
+    var t0 = performance.now();
+    views[S.tab](view);
+    var dt = performance.now() - t0;
+    if (dt > 500 && window.console) console.info('roc-fuzz report: ' + S.tab + ' rendered in ' + dt.toFixed(0) + ' ms');
+  }
+  function landing() {
+    var input = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: function () { loadFile(input.files[0], false); } });
+    var drop = h('div', { class: 'drop' }, h('h1', { style: 'font-size:20px' }, 'roc-fuzz profile viewer'), h('p', null, 'No profile is embedded in this page. Drop a profile JSON here or '), input,
+      h('button', { class: 'btn', onclick: function () { input.click(); } }, 'Choose a file…'), S.loadError ? h('p', { style: 'color:var(--crit)' }, S.loadError) : null);
+    app.appendChild(drop);
+  }
+  function loadFile(file, asBase) {
+    if (!file) return;
+    var fr = new FileReader();
+    fr.onload = function () {
+      try { setData(asBase ? S.cur.raw : JSON.parse(fr.result), asBase ? JSON.parse(fr.result) : (S.base ? S.base.raw : null)); if (asBase) S.tab = 'diff'; render(); }
+      catch (e) { S.loadError = 'Could not read ' + file.name + ': ' + e.message; if (!S.cur) render(); else alert(S.loadError); }
+    };
+    fr.readAsText(file);
+  }
+  function setData(curRaw, baseRaw) {
+    var shared = RF.newShared();
+    S.cur = RF.prepare(curRaw, shared);
+    S.base = baseRaw ? RF.prepare(baseRaw, shared) : null;
+    trieCache.clear(); statsCache.clear(); flameMain = null; flameDiff = null;
+    S.prof = RF.defaultProfile(S.cur);
+    S.hasApp = false;
+    for (var i = 0; i < S.cur.nFrames; i++) if (S.cur.kindOf[i] === 0) { S.hasApp = true; break; }
+    if (S.base) S.norm = RF.defaultNorm(S.cur, S.base);
+  }
+  function themeChanged() { readPalette(); if (flameMain && S.tab === 'flame') flameMain.draw(); if (flameDiff && S.tab === 'diff') flameDiff.draw(); redrawers.forEach(function (f) { f(); }); }
+
+  document.addEventListener('dragover', function (e) { e.preventDefault(); });
+  document.addEventListener('drop', function (e) { e.preventDefault(); var f = e.dataTransfer && e.dataTransfer.files[0]; if (f) loadFile(f, !!S.cur && e.shiftKey); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === '/' && document.activeElement && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) {
+      var sb = app.querySelector('input[type="search"]'); if (sb) { e.preventDefault(); sb.focus(); }
+    }
+  });
+  if (window.matchMedia) { var mq = window.matchMedia('(prefers-color-scheme: dark)'); if (mq.addEventListener) mq.addEventListener('change', themeChanged); }
+  var resizeTimer = 0;
+  window.addEventListener('resize', function () { clearTimeout(resizeTimer); resizeTimer = setTimeout(function () { if (flameMain && S.tab === 'flame') flameMain.draw(); if (flameDiff && S.tab === 'diff') flameDiff.draw(); redrawers.forEach(function (f) { f(); }); }, 100); });
+
+  var savedTheme = store('theme'); if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.setAttribute('data-theme', savedTheme);
+  var params = new URLSearchParams(location.hash.slice(1));
+  if (params.get('theme')) document.documentElement.setAttribute('data-theme', params.get('theme'));
+  try {
+    var cur = RF.parseEmbedded(document.getElementById('rf-profile').textContent);
+    var base = RF.parseEmbedded(document.getElementById('rf-baseline').textContent);
+    if (cur) setData(cur, base);
+  } catch (e) { S.loadError = 'The embedded profile could not be read: ' + e.message; }
+  if (params.get('tab')) S.tab = params.get('tab');
+  if (params.get('app') === '1') S.appOnly = true;
+  if (params.get('invert') === '1') S.invert = true;
+  if (params.get('line') === '1') S.byLine = true;
+  if (params.get('prof')) S.prof = params.get('prof');
+  if (params.get('search')) S.search = params.get('search');
+  readPalette();
+  render();
+})();
+</script>
+</body>
+</html>

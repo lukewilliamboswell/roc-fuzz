@@ -1,0 +1,17 @@
+(test "Clicking an input asks the target for it and shows its decoded value and bytes"
+  (steps
+    (stub-http "profile" :url "/api/profile" :status 200 :body "{\"schema\":\"roc-fuzz-profile/0\",\"target\":\"json-round-trip\",\"debug_info\":true,\"frames\":[{\"name\":\"main\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"name\":\"test!\",\"module\":\"app\",\"line\":2,\"kind\":\"roc\"}],\"stacks\":[[0,1]],\"profiles\":{\"cpu\":{\"unit\":\"samples\",\"total\":4,\"weights\":[[0,4]]}},\"inputs\":[{\"name\":\"corpus/a\",\"size\":3,\"accepted\":true,\"ns\":480},{\"name\":\"corpus/b\",\"size\":9,\"accepted\":false,\"ns\":900}]}")
+    (run-effect 1)
+    (stub-http "info" :url "/api/info" :status 200 :body "{\"live\":true,\"target\":\"json-round-trip\",\"search_metrics\":[\"ns\"],\"reprofile_seconds\":1.5}")
+    (run-effect 2)
+    (expect-visible (text "json-round-trip — roc-fuzz profile"))
+    (click (test-id "tab-inputs"))
+    (expect-visible (text "corpus/b"))
+    (click (text "corpus/b"))
+    (expect-request 1 :method "GET" :url "/api/input?name=corpus%2Fb")
+    (stub-http "input" :url "/api/input?name=corpus%2Fb" :status 200 :body "{\"name\":\"corpus/b\",\"size\":9,\"show\":\"[1, 2]\",\"hex\":\"5b312c20325d\",\"metrics\":{\"ns\":900}}")
+    (run-effect 3)
+    (expect-text (test-id "detail-show") "[1, 2]")
+    (expect-text (test-id "detail-hex") "0000  5b 31 2c 20 32 5d")
+    (expect-visible (test-id "reprofile"))
+  ))

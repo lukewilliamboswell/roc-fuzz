@@ -54,6 +54,46 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 		Targets(_) => crash "declare goals on each member before combining them with Fuzz.suite"
 	}
 
+	## Declare performance budgets: what one kept input may cost. An input
+	## over budget is a failure, saved, replayed and minimized like a crash.
+	##
+	## ```roc
+	## target = Fuzz.target_with!({ ... }).with_budget([MaxInstructionsPerByte(2_000), MaxAllocs(100), MaxStackBytes(64_000)])
+	## ```
+	##
+	## Instructions are retired instructions of the call into the property,
+	## judged on the minimum of five runs; every other quantity is exact. A
+	## per-byte budget divides by the input length, or by 32 for a shorter
+	## input. A command-line `--max-...` option for the same quantity replaces
+	## the declared one for that run.
+	##
+	## The budgets travel to the runner in the goal inventory under the
+	## reserved prefix `roc-fuzz-budget:`; they are not goals.
+	with_budget : Target, List([MaxInstructions(U64), MaxInstructionsPerByte(U64), MaxAllocs(U64), MaxAllocsPerByte(U64), MaxAllocBytes(U64), MaxAllocBytesPerByte(U64), MaxPeakLiveBytes(U64), MaxReallocMovedBytes(U64), MaxStackBytes(U64)]) -> Target
+	with_budget = |value, budgets| {
+		names = budgets.map(|b| {
+			spec = match b {
+				MaxInstructions(n) => "max-instructions=${n.to_str()}"
+				MaxInstructionsPerByte(n) => "max-instructions-per-byte=${n.to_str()}"
+				MaxAllocs(n) => "max-allocs=${n.to_str()}"
+				MaxAllocsPerByte(n) => "max-allocs-per-byte=${n.to_str()}"
+				MaxAllocBytes(n) => "max-alloc-bytes=${n.to_str()}"
+				MaxAllocBytesPerByte(n) => "max-alloc-bytes-per-byte=${n.to_str()}"
+				MaxPeakLiveBytes(n) => "max-peak-live-bytes=${n.to_str()}"
+				MaxReallocMovedBytes(n) => "max-realloc-moved-bytes=${n.to_str()}"
+				MaxStackBytes(n) => "max-stack-bytes=${n.to_str()}"
+			}
+			"roc-fuzz-budget:${spec}"
+		})
+		match value {
+			Target(inner) => {
+				declared = inner.goals
+				Target({ ..inner, goals: || declared().concat(names) })
+			}
+			Targets(_) => crash "declare budgets on each member before combining them with Fuzz.suite"
+		}
+	}
+
 	## The goals this target declares, in declaration order.
 	goals : Target -> List(Str)
 	goals = |value| match value {

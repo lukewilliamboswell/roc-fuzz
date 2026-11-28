@@ -461,6 +461,7 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
         const markers = .{
             .{ "[roc-fuzz invalid observation]", "invalid_observation" },
             .{ "[roc-fuzz observation failure]", "invalid_observation" },
+            .{ "[roc-fuzz budget exceeded]", "performance_budget" },
             .{ "[roc crashed]", "roc_crash" },
             .{ "[roc expect failed]", "assertion" },
             .{ "[roc-fuzz leak]", "leak" },
@@ -490,6 +491,13 @@ fn monotonicMilliseconds() u64 {
 }
 
 var target_argument: ?[]const u8 = null;
+var performance_arguments: []const []const u8 = &.{};
+
+/// Budgets and worst-case search options (src/perf/search.zig), forwarded to
+/// every supervised child like the target selector.
+pub fn setPerformanceArguments(arguments: []const []const u8) void {
+    performance_arguments = arguments;
+}
 
 /// Borrow a stable selector to forward to each supervised invocation.
 pub fn setTargetArgument(argument: []const u8) void {
@@ -504,11 +512,13 @@ fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8
     const output = std.Io.File{ .handle = fileno(log), .flags = .{ .nonblocking = false } };
     var forwarded: std.ArrayList([]const u8) = .empty;
     defer forwarded.deinit(allocator);
-    if (target_argument) |argument| {
-        try forwarded.appendSlice(allocator, &.{ argv[0], argument });
+    if (target_argument != null or performance_arguments.len != 0) {
+        try forwarded.append(allocator, argv[0]);
+        if (target_argument) |argument| try forwarded.append(allocator, argument);
+        try forwarded.appendSlice(allocator, performance_arguments);
         try forwarded.appendSlice(allocator, argv[1..]);
     }
-    const child_argv = if (target_argument != null) forwarded.items else argv;
+    const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
     var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = 0 });
     const process_group = child.id.?;
     defer {
@@ -660,6 +670,8 @@ const ExplorationReport = struct {
     original_trace_input_matches: bool = false,
     breadcrumbs: ?[]const u8 = null,
     breadcrumb_complete: bool = true,
+    /// `worst/summary.json` of a worst-case search (`--maximize`).
+    worst_case_summary: ?[]const u8 = null,
 };
 const Report = struct {
     format: []const u8 = report_format,
@@ -687,7 +699,30 @@ const Configuration = struct {
     detailed_capture: bool = false,
     corpus: ?[]const u8 = null,
     exploration_options: []const []const u8 = &.{},
+    /// Budgets and worst-case search options (src/perf/search.zig), as given.
+    performance_options: []const []const u8 = &.{},
 };
+
+/// The performance options every process of this campaign inherited.
+fn performanceOptions(allocator: Allocator) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    for (performance_arguments) |option| if (!std.mem.startsWith(u8, option, "--progress-fd=")) try list.append(allocator, option);
+    return list.toOwnedSlice(allocator);
+}
+
+/// Where a worst-case search left its summary, when this campaign ran one.
+fn worstCaseSummary(allocator: Allocator, options: []const []const u8) !?[]const u8 {
+    var searching = false;
+    var directory: []const u8 = ".roc-fuzz/worst";
+    for (options) |option| {
+        if (std.mem.startsWith(u8, option, "--maximize=") or std.mem.startsWith(u8, option, "--max-growth=")) searching = true;
+        if (valueAfter(option, "--worst-dir=")) |value| directory = value;
+    }
+    if (!searching) return null;
+    const path = try std.fs.path.join(allocator, &.{ directory, "summary.json" });
+    _ = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return null;
+    return path;
+}
 
 const PreparationReport = struct {
     status: []const u8 = "not_requested",
@@ -831,6 +866,7 @@ fn configuration(allocator: Allocator, options: Options) !Configuration {
         .detailed_capture = options.detailed,
         .corpus = if (exploring) options.corpus else null,
         .exploration_options = try native_options.toOwnedSlice(allocator),
+        .performance_options = try performanceOptions(allocator),
     };
 }
 
@@ -1126,6 +1162,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.breadcrumbs = breadcrumb_path;
         report.breadcrumb_complete = health.breadcrumb_sequence % 2 == 0 and health.breadcrumb_truncated == 0;
     }
+    report.worst_case_summary = try worstCaseSummary(allocator, try performanceOptions(allocator));
     return report;
 }
 
@@ -1568,7 +1605,20 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     try arguments.appendSlice(allocator, &.{ "-minimize_crash=1", try std.fmt.allocPrint(allocator, "-exact_artifact_path={s}", .{staged_output}), staged_input });
     const result = try runChild(allocator, arguments.items, log_path, deadline);
     try printLog(log_path, allocator);
-    if (!result.passed()) return 1;
+    if (!result.passed()) {
+        // Each minimization step writes the smaller failing input it found
+        // to the staged output before the next step re-runs it, so a
+        // minimization stopped by the deadline still leaves a smaller
+        // witness (possibly not yet re-verified by a fresh process). Keep it.
+        if (result.timed_out) if (readFile(allocator, staged_output, max_input_len)) |partial| {
+            if (partial.len < original.len) {
+                try atomicWrite(allocator, output, partial);
+                writeFd(2, try std.fmt.allocPrint(allocator, "roc-fuzz: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}; replay it to confirm\n", .{ partial.len, original.len, output }));
+                return 0;
+            }
+        } else |_| {};
+        return 1;
+    }
     const reduced = readFile(allocator, staged_output, max_input_len) catch |err| switch (err) {
         error.FileNotFound => original,
         else => return err,
