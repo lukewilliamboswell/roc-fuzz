@@ -59,10 +59,10 @@ pub fn noisy(m: Metric) bool {
 pub const Costs = struct {
     values: [metric_count]u64 = @splat(0),
     pub fn get(self: Costs, m: Metric) u64 {
-        return self.values[@intFromEnum(m)];
+        return self.values[@backingInt(m)];
     }
     fn set(self: *Costs, m: Metric, v: u64) void {
-        self.values[@intFromEnum(m)] = v;
+        self.values[@backingInt(m)] = v;
     }
 };
 
@@ -322,7 +322,7 @@ fn parseOption(arg: []const u8) bool {
         const value = arg["--max-growth=".len..];
         const colon = std.mem.indexOfScalar(u8, value, ':') orelse fatal("--max-growth needs METRIC:EXPONENT, for example instructions:1", .{});
         const m = metricFromFlag(value[0..colon]) orelse fatal("unknown --max-growth metric: {s}", .{value[0..colon]});
-        growth_claims[@intFromEnum(m)] = std.fmt.parseFloat(f64, value[colon + 1 ..]) catch fatal("invalid exponent in {s}", .{arg});
+        growth_claims[@backingInt(m)] = std.fmt.parseFloat(f64, value[colon + 1 ..]) catch fatal("invalid exponent in {s}", .{arg});
         addSpec(.{ .metric = m, .per_byte = false });
         return true;
     }
@@ -718,7 +718,7 @@ fn printBest(i: usize, label: []const u8) void {
     var name_buffer: [64]u8 = undefined;
     const len = st.best_input.items.len;
     progress("[roc-fuzz worst] {s} {s}: {d:.1} for a {d}-byte input ({d:.1} per byte) at {d:.1} s, input {d}\n", .{
-        specName(&name_buffer, s),                                       label, st.best, len,
+        specName(&name_buffer, s),                                                label,                                        st.best,      len,
         specValue(.{ .metric = s.metric, .per_byte = true }, st.best_costs, len), @as(f64, @floatFromInt(st.best_ms)) / 1000.0, st.best_exec,
     });
 }
@@ -936,7 +936,7 @@ fn summaryAtExit() callconv(.c) void {
             progress("    worst case grows as size^{d:.2} (r2 {d:.2}, {d} size classes){s}\n", .{ f.exponent, f.r2, f.points, if (f.exponent > 1.3 and f.r2 > 0.8) ": faster than linear" else "" });
         }
         if (typical) |f| progress("    typical input grows as size^{d:.2} (r2 {d:.2}, {d} sampled inputs)\n", .{ f.exponent, f.r2, f.points });
-        const claim = if (s.per_byte) null else growth_claims[@intFromEnum(s.metric)];
+        const claim = if (s.per_byte) null else growth_claims[@backingInt(s.metric)];
         var holds: ?bool = null;
         if (claim) |c| {
             if (worst_fit) |f| {
@@ -1057,11 +1057,11 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
         };
         const c = r.costs;
         progress("{d:>12} {d:>8.1} {d:>14} {d:>10} {d:>8} {d:>12} {d:>12} {d:>12} {d:>8} {s:>12}  {s}\n", .{
-            c.get(.instructions),                  @as(f64, @floatFromInt(c.get(.instructions))) / @as(f64, @floatFromInt(@max(r.len, budget.per_byte_floor))),
-            c.get(.allocs),                        c.get(.alloc_bytes),
-            c.get(.peak_live_bytes),               c.get(.realloc_moved_bytes),
-            c.get(.stack_bytes),                   c.get(.ns),
-            r.len,                                 verdict,
+            c.get(.instructions),    @as(f64, @floatFromInt(c.get(.instructions))) / @as(f64, @floatFromInt(@max(r.len, budget.per_byte_floor))),
+            c.get(.allocs),          c.get(.alloc_bytes),
+            c.get(.peak_live_bytes), c.get(.realloc_moved_bytes),
+            c.get(.stack_bytes),     c.get(.ns),
+            r.len,                   verdict,
             r.name,
         });
         if (r.accepted) {

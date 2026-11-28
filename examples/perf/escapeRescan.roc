@@ -21,7 +21,7 @@ hash = 35
 
 ## Comment markers before `end`: the planted rescan.
 comments_before : List(U8), U64 -> U64
-comments_before = |bytes, end| bytes.take_first(end).fold(0, |n, b| if b == hash n + 1 else n)
+comments_before = |bytes, end| bytes.take_first(end).fold(0, |n, b| if (b == hash) n + 1 else n)
 
 scan : List(U8) -> U64
 scan = |bytes| {
@@ -42,7 +42,7 @@ scan = |bytes| {
 }
 
 test : List(U8) -> U8
-test = |input| if scan(input) > input.len() crash "more escapes than bytes" else 0
+test = |input| if (scan(input) > input.len()) crash "more escapes than bytes" else 0
 
 target = Fuzz.from_bytes({
 	name: "escape-rescan",

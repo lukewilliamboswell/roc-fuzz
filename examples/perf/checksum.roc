@@ -13,15 +13,18 @@ import fuzz.Fuzz
 ## Fletcher-16 over the input.
 fletcher : List(U8) -> U64
 fletcher = |bytes| {
-	sums = bytes.fold({ a: 0, b: 0 }, |s, byte| {
-		a = (s.a + byte.to_u64()) % 255
-		{ a, b: (s.b + a) % 255 }
-	})
+	sums = bytes.fold(
+		{ a: 0, b: 0 },
+		|s, byte| {
+			a = (s.a + byte.to_u64()) % 255
+			{ a, b: (s.b + a) % 255 }
+		},
+	)
 	sums.b * 256 + sums.a
 }
 
 test : List(U8) -> U8
-test = |input| if fletcher(input) > 65535 crash "a Fletcher-16 sum exceeds 16 bits" else 0
+test = |input| if (fletcher(input) > 65535) crash "a Fletcher-16 sum exceeds 16 bits" else 0
 
 target = Fuzz.from_bytes({
 	name: "checksum",

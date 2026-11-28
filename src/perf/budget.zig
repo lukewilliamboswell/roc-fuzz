@@ -135,15 +135,15 @@ pub fn describe(buffer: []u8, v: Violation) []const u8 {
     const runs: []const u8 = if (v.runs > 1) ", minimum of 5 runs" else "";
     if (v.budget.per_byte) {
         return std.fmt.bufPrint(buffer, "[roc-fuzz budget exceeded] {s} per byte: measured {d:.1} ({d} over {d} bytes{s}{s}), budget {d} ({s}, {s})\n", .{
-            metrics.metricFlag(v.budget.metric),                                 v.measured,
+            metrics.metricFlag(v.budget.metric),                                                           v.measured,
             @as(u64, @intFromFloat(v.measured * @as(f64, @floatFromInt(@max(v.length, per_byte_floor))))), v.length,
-            if (v.length < per_byte_floor) " charged at the per-byte floor" else "", runs,
-            v.budget.limit,                                                      flag(&flag_buffer, v.budget),
+            if (v.length < per_byte_floor) " charged at the per-byte floor" else "",                       runs,
+            v.budget.limit,                                                                                flag(&flag_buffer, v.budget),
             if (v.budget.source == .declared) "declared by Target.with_budget" else "command line",
         }) catch "[roc-fuzz budget exceeded]\n";
     }
     return std.fmt.bufPrint(buffer, "[roc-fuzz budget exceeded] {s}: measured {d:.0} ({d}-byte input{s}), budget {d} ({s}, {s})\n", .{
-        metrics.metricFlag(v.budget.metric), v.measured, v.length, runs, v.budget.limit, flag(&flag_buffer, v.budget),
+        metrics.metricFlag(v.budget.metric),                                                    v.measured, v.length, runs, v.budget.limit, flag(&flag_buffer, v.budget),
         if (v.budget.source == .declared) "declared by Target.with_budget" else "command line",
     }) catch "[roc-fuzz budget exceeded]\n";
 }

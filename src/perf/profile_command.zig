@@ -711,7 +711,6 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     return .{ .json = json, .rows = rows };
 }
 
-
 pub const Folded = struct {
     rooted: u64 = 0,
     lr_used: u64 = 0,

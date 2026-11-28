@@ -35,12 +35,12 @@ deepest = |bytes, best| match bytes {
 	[] => best
 	[_, .. as rest] => {
 		found = group(bytes)
-		deepest(if found.depth == 0 rest else found.rest, if found.depth > best found.depth else best)
+		deepest(if (found.depth == 0) rest else found.rest, if (found.depth > best) found.depth else best)
 	}
 }
 
 test : List(U8) -> U8
-test = |input| if deepest(input, 0) > input.len() crash "deeper than the input is long" else 0
+test = |input| if (deepest(input, 0) > input.len()) crash "deeper than the input is long" else 0
 
 target = Fuzz.from_bytes({
 	name: "nested-depth",

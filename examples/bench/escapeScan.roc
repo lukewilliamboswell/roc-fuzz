@@ -18,7 +18,7 @@ hash : U8
 hash = 35
 
 comments_before : List(U8), U64 -> U64
-comments_before = |bytes, end| bytes.take_first(end).fold(0, |n, b| if b == hash n + 1 else n)
+comments_before = |bytes, end| bytes.take_first(end).fold(0, |n, b| if (b == hash) n + 1 else n)
 
 scan : List(U8) -> U64
 scan = |bytes| {
