@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import pf.Arbitrary
 
 ## Persistence checker for `Dict.insert` with *refcounted* keys and values.
@@ -241,7 +242,7 @@ check_alloc_invariants! = |count| {
 		match List.first($triples) {
 			Ok((k, _v1, v2)) => {
 				alias = $ad
-				$ad = Fuzz.expect_allocs_at_least!(
+				$ad = Star.expect_allocs_at_least!(
 					1,
 					|| Dict.insert($ad, k, List.concat(v2, [0])),
 				)

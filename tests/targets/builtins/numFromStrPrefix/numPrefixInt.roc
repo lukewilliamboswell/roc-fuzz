@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import NumText
 import Prefix
 
@@ -36,7 +37,7 @@ check! = |case| {
 
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
-	Fuzz.expect_no_leaks!(|| check!(case))
+	Star.expect_no_leaks!(|| check!(case))
 	Fuzz.keep
 }
 

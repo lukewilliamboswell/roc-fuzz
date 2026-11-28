@@ -1,11 +1,12 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Allocation invariant: doing nothing must allocate nothing.
 main! : List(U8) => U8
 main! = |_data| {
-	Fuzz.expect_allocs_at_most!(0, || {})
+	Star.expect_allocs_at_most!(0, || {})
 	0
 }
 

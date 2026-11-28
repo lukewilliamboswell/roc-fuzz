@@ -1,13 +1,14 @@
 app [target] { fuzz: platform "../../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 ## Scalar decoding owns no allocation. Large source fixtures, maker closures,
 ## the target config and raw entropy must all be dropped before the callback.
 ## This catches capturing the complete config record in any adapter closure.
 test! : U8 => Fuzz.Outcome
 test! = |_value| {
-	if Fuzz.live_alloc_count!() != 0 {
+	if Star.live_alloc_count!() != 0 {
 		crash "example preparation or decoding retained an unintended fixture"
 	}
 	Fuzz.keep

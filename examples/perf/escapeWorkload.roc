@@ -7,6 +7,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 #     ./escape-workload profile
 
 import fuzz.Fuzz
+import fuzz.Star
 
 backslash : U8
 backslash = 92
@@ -59,7 +60,7 @@ target = Fuzz.target_with!({
 	generator: Fuzz.u64_in(0, 16384),
 	test!: |pairs| {
 		input = escapes(pairs)
-		_ = Fuzz.measure!("scan", || scan(input))
+		_ = Star.measure!("scan", || scan(input))
 		Fuzz.keep
 	},
 	show: |n| n.to_str(),

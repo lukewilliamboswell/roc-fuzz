@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 # A goal is judged over a campaign, and a declared example reaches each of
 # these, so `check` passes with no exploration. One is reached by a mark and
@@ -11,16 +12,16 @@ test! = |bytes| {
 	if bytes.len() > 16 {
 		return Fuzz.reject
 	}
-	Fuzz.trace_rules!([Count("checked", 1), Forbidden("failed")])
+	Star.trace_rules!([Count("checked", 1), Forbidden("failed")])
 	if bytes.is_empty() {
-		Fuzz.mark!("saw nothing")
+		Star.mark!("saw nothing")
 	} else {
-		measured = Fuzz.measure!("saw something", || bytes.len())
+		measured = Star.measure!("saw something", || bytes.len())
 		if measured.value == 0 {
-			Fuzz.mark!("failed")
+			Star.mark!("failed")
 		}
 	}
-	Fuzz.mark!("checked")
+	Star.mark!("checked")
 	Fuzz.keep
 }
 

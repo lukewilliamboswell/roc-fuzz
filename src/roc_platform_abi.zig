@@ -1073,9 +1073,9 @@ comptime {
     }
 }
 
-/// Return type record for Fuzz.scope_finish!
+/// Return type record for Star.scope_finish!
 /// Fields ordered by compiler-emitted ABI offsets.
-pub const FuzzScope_finishRetRecord = if (@sizeOf(usize) == 4) extern struct {
+pub const StarScope_finishRetRecord = if (@sizeOf(usize) == 4) extern struct {
     allocs: u64,
     deallocs: u64,
     entry_live_allocs: u64,
@@ -1099,18 +1099,18 @@ pub const FuzzScope_finishRetRecord = if (@sizeOf(usize) == 4) extern struct {
 
 comptime {
     if (@sizeOf(usize) == 8) {
-        if (@sizeOf(FuzzScope_finishRetRecord) != 72) @compileError("FuzzScope_finishRetRecord size mismatch");
-        if (@alignOf(FuzzScope_finishRetRecord) != 8) @compileError("FuzzScope_finishRetRecord alignment mismatch");
+        if (@sizeOf(StarScope_finishRetRecord) != 72) @compileError("StarScope_finishRetRecord size mismatch");
+        if (@alignOf(StarScope_finishRetRecord) != 8) @compileError("StarScope_finishRetRecord alignment mismatch");
     }
     if (@sizeOf(usize) == 4) {
-        if (@sizeOf(FuzzScope_finishRetRecord) != 72) @compileError("FuzzScope_finishRetRecord size mismatch");
-        if (@alignOf(FuzzScope_finishRetRecord) != 8) @compileError("FuzzScope_finishRetRecord alignment mismatch");
+        if (@sizeOf(StarScope_finishRetRecord) != 72) @compileError("StarScope_finishRetRecord size mismatch");
+        if (@alignOf(StarScope_finishRetRecord) != 8) @compileError("StarScope_finishRetRecord alignment mismatch");
     }
 }
 
-/// Return type record for Fuzz.scope_finish_return!
+/// Return type record for Star.scope_finish_return!
 /// Fields ordered by compiler-emitted ABI offsets.
-pub const FuzzScope_finish_returnRetRecord = if (@sizeOf(usize) == 4) extern struct {
+pub const StarScope_finish_returnRetRecord = if (@sizeOf(usize) == 4) extern struct {
     stats: __AnonStruct_2466dab754f47a46,
     value: RocBox,
 } else extern struct {
@@ -1120,72 +1120,72 @@ pub const FuzzScope_finish_returnRetRecord = if (@sizeOf(usize) == 4) extern str
 
 comptime {
     if (@sizeOf(usize) == 8) {
-        if (@sizeOf(FuzzScope_finish_returnRetRecord) != 80) @compileError("FuzzScope_finish_returnRetRecord size mismatch");
-        if (@alignOf(FuzzScope_finish_returnRetRecord) != 8) @compileError("FuzzScope_finish_returnRetRecord alignment mismatch");
+        if (@sizeOf(StarScope_finish_returnRetRecord) != 80) @compileError("StarScope_finish_returnRetRecord size mismatch");
+        if (@alignOf(StarScope_finish_returnRetRecord) != 8) @compileError("StarScope_finish_returnRetRecord alignment mismatch");
     }
     if (@sizeOf(usize) == 4) {
-        if (@sizeOf(FuzzScope_finish_returnRetRecord) != 80) @compileError("FuzzScope_finish_returnRetRecord size mismatch");
-        if (@alignOf(FuzzScope_finish_returnRetRecord) != 8) @compileError("FuzzScope_finish_returnRetRecord alignment mismatch");
+        if (@sizeOf(StarScope_finish_returnRetRecord) != 80) @compileError("StarScope_finish_returnRetRecord size mismatch");
+        if (@alignOf(StarScope_finish_returnRetRecord) != 8) @compileError("StarScope_finish_returnRetRecord alignment mismatch");
     }
 }
 
-/// Arguments for Fuzz.before!
+/// Arguments for Star.before!
 /// Roc signature: Str, Str => {}
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzBeforeArgs = extern struct {
+pub const StarBeforeArgs = extern struct {
     arg0: RocStr,
     arg1: RocStr,
 };
 
-/// Arguments for Fuzz.count!
+/// Arguments for Star.count!
 /// Roc signature: Str, U64 => {}
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzCountArgs = extern struct {
+pub const StarCountArgs = extern struct {
     arg0: RocStr,
     arg1: u64,
 };
 
-/// Arguments for Fuzz.forbidden!
+/// Arguments for Star.forbidden!
 /// Roc signature: Str => {}
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzForbiddenArgs = extern struct {
+pub const StarForbiddenArgs = extern struct {
     arg0: RocStr,
 };
 
-/// Arguments for Fuzz.mark!
+/// Arguments for Star.mark!
 /// Roc signature: Str => {}
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzMarkArgs = extern struct {
+pub const StarMarkArgs = extern struct {
     arg0: RocStr,
 };
 
-/// Arguments for Fuzz.scope_finish!
+/// Arguments for Star.scope_finish!
 /// Roc signature: U64 => { allocs : U64, deallocs : U64, entry_live_allocs : U64, entry_live_bytes : U64, exit_live_allocs : U64, exit_live_bytes : U64, peak_live_bytes : U64, reallocs : U64, requested_bytes : U64 }
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzScope_finishArgs = extern struct {
+pub const StarScope_finishArgs = extern struct {
     arg0: u64,
 };
 
-/// Arguments for Fuzz.scope_finish_return!
+/// Arguments for Star.scope_finish_return!
 /// Roc signature: U64, Box(rigid) => { stats : { allocs : U64, deallocs : U64, entry_live_allocs : U64, entry_live_bytes : U64, exit_live_allocs : U64, exit_live_bytes : U64, peak_live_bytes : U64, reallocs : U64, requested_bytes : U64 }, value : Box(rigid) }
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzScope_finish_returnArgs = extern struct {
+pub const StarScope_finish_returnArgs = extern struct {
     arg0: u64,
     arg1: RocBox,
 };
 
-/// Arguments for Fuzz.scope_start!
+/// Arguments for Star.scope_start!
 /// Roc signature: Str => U64
 /// Refcounted fields are owned by the hosted function.
-pub const FuzzScope_startArgs = extern struct {
+pub const StarScope_startArgs = extern struct {
     arg0: RocStr,
 };
 
 // Platform Type Aliases
 
-pub const FuzzScope_finish = __AnonStruct_2466dab754f47a46;
-pub const FuzzScope_finish_return = __AnonStruct_b94d4088b4417d03;
-pub const FuzzScope_finish_returnStats = __AnonStruct_2466dab754f47a46;
+pub const StarScope_finish = __AnonStruct_2466dab754f47a46;
+pub const StarScope_finish_return = __AnonStruct_b94d4088b4417d03;
+pub const StarScope_finish_returnStats = __AnonStruct_2466dab754f47a46;
 pub const Build_for_host = Target;
 pub const Build_for_hostPayload = TargetPayload;
 pub const Build_for_hostTag = TargetTag;
@@ -1329,11 +1329,11 @@ pub extern fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void;
 // The platform host must export these symbols with the exact direct C ABI signatures.
 // Refcounted arguments are owned by the hosted function.
 
-/// Hosted symbol for Fuzz.alloc_count!
+/// Hosted symbol for Star.alloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_fuzz_alloc_count() callconv(.c) u64;
 
-/// Hosted symbol for Fuzz.before!
+/// Hosted symbol for Star.before!
 /// Roc signature: Str, Str => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
@@ -1341,52 +1341,52 @@ pub extern fn roc_fuzz_alloc_count() callconv(.c) u64;
 ///     arg1.decref(roc_host);
 pub extern fn roc_fuzz_before(arg0: RocStr, arg1: RocStr) callconv(.c) void;
 
-/// Hosted symbol for Fuzz.count!
+/// Hosted symbol for Star.count!
 /// Roc signature: Str, U64 => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
 pub extern fn roc_fuzz_count(arg0: RocStr, arg1: u64) callconv(.c) void;
 
-/// Hosted symbol for Fuzz.dealloc_count!
+/// Hosted symbol for Star.dealloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_fuzz_dealloc_count() callconv(.c) u64;
 
-/// Hosted symbol for Fuzz.forbidden!
+/// Hosted symbol for Star.forbidden!
 /// Roc signature: Str => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
 pub extern fn roc_fuzz_forbidden(arg0: RocStr) callconv(.c) void;
 
-/// Hosted symbol for Fuzz.live_alloc_count!
+/// Hosted symbol for Star.live_alloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_fuzz_live_alloc_count() callconv(.c) u64;
 
-/// Hosted symbol for Fuzz.mark!
+/// Hosted symbol for Star.mark!
 /// Roc signature: Str => {}
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
 ///     arg0.decref(roc_host);
 pub extern fn roc_fuzz_mark(arg0: RocStr) callconv(.c) void;
 
-/// Hosted symbol for Fuzz.prepare_return_box!
+/// Hosted symbol for Star.prepare_return_box!
 /// Roc signature: {} => {}
 pub extern fn roc_fuzz_prepare_return_box() callconv(.c) void;
 
-/// Hosted symbol for Fuzz.realloc_count!
+/// Hosted symbol for Star.realloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_fuzz_realloc_count() callconv(.c) u64;
 
-/// Hosted symbol for Fuzz.requested_bytes!
+/// Hosted symbol for Star.requested_bytes!
 /// Roc signature: {} => U64
 pub extern fn roc_fuzz_requested_bytes() callconv(.c) u64;
 
-/// Hosted symbol for Fuzz.scope_finish!
+/// Hosted symbol for Star.scope_finish!
 /// Roc signature: U64 => { allocs : U64, deallocs : U64, entry_live_allocs : U64, entry_live_bytes : U64, exit_live_allocs : U64, exit_live_bytes : U64, peak_live_bytes : U64, reallocs : U64, requested_bytes : U64 }
 pub extern fn roc_fuzz_scope_finish(arg0: u64) callconv(.c) __AnonStruct_2466dab754f47a46;
 
-/// Hosted symbol for Fuzz.scope_finish_return!
+/// Hosted symbol for Star.scope_finish_return!
 /// Roc signature: U64, Box(rigid) => { stats : { allocs : U64, deallocs : U64, entry_live_allocs : U64, entry_live_bytes : U64, exit_live_allocs : U64, exit_live_bytes : U64, peak_live_bytes : U64, reallocs : U64, requested_bytes : U64 }, value : Box(rigid) }
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:
@@ -1394,7 +1394,7 @@ pub extern fn roc_fuzz_scope_finish(arg0: u64) callconv(.c) __AnonStruct_2466dab
 /// The result is owned by Roc: return exactly one owned reference.
 pub extern fn roc_fuzz_scope_finish_return(arg0: u64, arg1: RocBox) callconv(.c) __AnonStruct_b94d4088b4417d03;
 
-/// Hosted symbol for Fuzz.scope_start!
+/// Hosted symbol for Star.scope_start!
 /// Roc signature: Str => U64
 /// Owned arguments. Release each exactly once before returning, unless it is
 /// moved into storage or into the result:

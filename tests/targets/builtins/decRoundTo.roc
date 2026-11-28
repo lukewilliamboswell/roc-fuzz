@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Input := { hi : U64, lo : U64, value_mode : U8, offset_mode : U8, step_raw : U64, step_exp : U8, step_mode : U8, even : Bool }.{
 	parser_for : _
@@ -120,7 +121,7 @@ test! = |input| {
 	ties = if (input.even) ToEven else AwayFromZero
 	options = { step, ties }
 
-	result = Fuzz.expect_allocs_at_most!(0, || Dec.round_to_try(x, options))
+	result = Star.expect_allocs_at_most!(0, || Dec.round_to_try(x, options))
 
 	if result != reference(x_attos, step_attos, ties) {
 		crash "Dec.round_to_try disagreed with the reference"

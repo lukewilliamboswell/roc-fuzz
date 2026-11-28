@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Insert into an already sorted list, after every item that is not greater.
 ##
@@ -35,7 +36,7 @@ reference_sort = |values| List.fold(values, [], insert_sorted)
 ## with the number of elements.
 test! : List(U64) => Fuzz.Outcome
 test! = |values| {
-	sorted = Fuzz.expect_allocs_at_most!(4, || List.sort(values))
+	sorted = Star.expect_allocs_at_most!(4, || List.sort(values))
 
 	if List.len(sorted) != List.len(values) {
 		crash "List.sort changed the length of the list"

@@ -36,8 +36,8 @@ target = Fuzz.target_with!({
     generator: Fuzz.bytes,
     test!: |input| {
         match parse(input) {
-            Ok(_) => Fuzz.mark!("parsed a document")
-            Err(_) => Fuzz.mark!("refused a document")
+            Ok(_) => Star.mark!("parsed a document")
+            Err(_) => Star.mark!("refused a document")
         }
         Fuzz.keep
     },
@@ -49,7 +49,7 @@ target = Fuzz.target_with!({
 before any input runs and can name the ones no input reached.
 
 An input reaches a goal when an event of that name occurs anywhere in its
-property: a `Fuzz.mark!`, or the completion of a `Fuzz.measure!` region. The
+property: a `Star.mark!`, or the completion of a `Star.measure!` region. The
 event is an ordinary one, so
 xref:observations.adoc#declare-logical-trace-rules[trace rules] apply to it in its region. Only a
 kept input counts: an input that marks a goal and then returns `Fuzz.reject`,
@@ -59,7 +59,7 @@ Names are unique, nonempty and at most 128 bytes, the limit of an event name,
 and a target declares at most 1024. A command run on a target whose inventory
 breaks these rules stops before any input with exit status `2`, and the
 message names the goal at fault. In a suite, each member declares its own goals
-before `Fuzz.suite` combines them; calling `with_goals` on the combined suite
+before `Star.suite` combines them; calling `with_goals` on the combined suite
 crashes.
 
 Goals grade a campaign; they do not steer it. During exploration the first
@@ -134,9 +134,9 @@ native engine:
 
 [source,roc]
 ----
-Fuzz.measure! : Str, (() => a) => { value : a, stats : Fuzz.Stats }
-Fuzz.start_measure! : Str => Fuzz.Measurement
-Fuzz.Measurement.finish! : Fuzz.Measurement => Fuzz.Stats
+Star.measure! : Str, (() => a) => { value : a, stats : Star.Stats }
+Star.start_measure! : Str => Star.Measurement
+Star.Measurement.finish! : Star.Measurement => Star.Stats
 ----
 
 Use `test!` with `Fuzz.target_with!` when adding measurements or trace marks to
@@ -148,17 +148,18 @@ prepend operation and its allocation behavior:
 app [target] { fuzz: platform "PLATFORM_URL" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 test! : List(U8) => Fuzz.Outcome
 test! = |input| {
     if input.len() > 32 { return Fuzz.reject }
-    Fuzz.trace_rules!([Before("prepend", "checked"), Count("checked", 1)])
-    measured = Fuzz.measure!("prepend", || List.prepend(input, 0))
+    Star.trace_rules!([Before("prepend", "checked"), Count("checked", 1)])
+    measured = Star.measure!("prepend", || List.prepend(input, 0))
     if measured.value.first() != Ok(0) or measured.value.drop_first(1) != input {
         crash "prepend changed the input or inserted the wrong item"
     }
     if measured.stats.reallocs != 0 { crash "prepend unexpectedly reallocated" }
-    Fuzz.mark!("checked")
+    Star.mark!("checked")
     Fuzz.keep
 }
 
@@ -180,7 +181,7 @@ effectful `test!`, a manual window uses the same engine:
 
 [source,roc]
 ----
-window = Fuzz.start_measure!("manual")
+window = Star.start_measure!("manual")
 value = List.prepend(input, 0)
 stats = window.finish!()
 if value.first() != Ok(0) or value.drop_first(1) != input {
@@ -239,14 +240,14 @@ assert on differences, never their absolute process-wide totals.
 
 [source,roc]
 ----
-Fuzz.trace_rules!([
+Star.trace_rules!([
     Before("decode", "checked"),
     Count("checked", 1),
     Forbidden("fallback"),
 ])
-measured = Fuzz.measure!("decode", || decode(input))
+measured = Star.measure!("decode", || decode(input))
 check_result(measured.value)
-Fuzz.mark!("checked")
+Star.mark!("checked")
 ----
 
 Register rules before the region's first event. Events are direct marks and

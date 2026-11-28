@@ -211,11 +211,11 @@ xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
 
 == What roc-fuzz provides
 
-Applications use three of the platform's modules. `Fuzz` builds targets from
-typed generators for common Roc values and tools for combining them, declared
-examples, marks, trace rules and allocation measurements. `Model` describes and
-checks state machines. `Solve` states and answers claims about fixed-width
-integers.
+Applications use four of the platform's modules. `Fuzz` builds targets from
+typed generators for common Roc values and declared examples. `Star` holds what
+every kind of target shares: suites that combine targets into one executable,
+marks, trace rules and allocation measurements. `Model` describes and checks
+state machines. `Solve` states and answers claims about fixed-width integers.
 
 A target builds into one self-contained executable:
 

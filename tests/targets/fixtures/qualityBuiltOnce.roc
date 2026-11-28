@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 # The runner evaluates `target` once in a process and holds what it built, so
 # nothing the expression allocates belongs to an input. The expression builds
@@ -27,7 +28,7 @@ target = {
 		examples: [Fuzz.example({ name: "a word", revision: "1", make: || 3.U8 })],
 		generator: Fuzz.u8,
 		test!: |index| {
-			if Fuzz.live_alloc_count!() != 0 {
+			if Star.live_alloc_count!() != 0 {
 				crash "this input holds an allocation it did not make: the target was built again for it"
 			}
 			match table.get(index.to_u64() % table.len()) {

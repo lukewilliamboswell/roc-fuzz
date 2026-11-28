@@ -1,5 +1,6 @@
 app [target] { fuzz: platform "../platform/main.roc" }
 import fuzz.Fuzz
+import fuzz.Star
 
 unsigned = Fuzz.target_with({
 	name: "u64-roundtrip",
@@ -27,4 +28,4 @@ signed = Fuzz.target_with({
 	examples: [Fuzz.example({ name: "negative", revision: "1", make: || -42.I64 }), Fuzz.example({ name: "minimum", revision: "1", make: || I64.lowest })],
 })
 
-target = Fuzz.suite([unsigned, signed])
+target = Star.suite([unsigned, signed])

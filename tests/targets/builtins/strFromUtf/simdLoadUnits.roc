@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Checker for the public `U16x8.load_units` / `U32x4.load_units` loads, which
 ## read SIMD vectors out of a list of code units (roc-lang/roc#11700). The
@@ -59,7 +60,7 @@ check16! = |case| {
 	units = slice_of(parent, case.how, case.before, fresh.len())
 	len = units.len()
 	for index in indices(len, case.far) {
-		{ value: loaded, stats: allocations_stats } = Fuzz.measure!("loaded", || U16x8.load_units(units, index))
+		{ value: loaded, stats: allocations_stats } = Star.measure!("loaded", || U16x8.load_units(units, index))
 		allocations = allocations_stats.allocs + allocations_stats.reallocs
 		if allocations != 0 {
 			crash "U16x8.load_units allocated ${allocations.to_str()} times"
@@ -75,7 +76,7 @@ check16! = |case| {
 				}
 		}
 	}
-	Fuzz.expect_no_leaks!(|| U16x8.load_units(units, 0))
+	Star.expect_no_leaks!(|| U16x8.load_units(units, 0))
 }
 
 check32! : Case => {}
@@ -85,7 +86,7 @@ check32! = |case| {
 	units = slice_of(parent, case.how, case.before, fresh.len())
 	len = units.len()
 	for index in indices(len, case.far) {
-		{ value: loaded, stats: allocations_stats } = Fuzz.measure!("loaded", || U32x4.load_units(units, index))
+		{ value: loaded, stats: allocations_stats } = Star.measure!("loaded", || U32x4.load_units(units, index))
 		allocations = allocations_stats.allocs + allocations_stats.reallocs
 		if allocations != 0 {
 			crash "U32x4.load_units allocated ${allocations.to_str()} times"
@@ -101,7 +102,7 @@ check32! = |case| {
 				}
 		}
 	}
-	Fuzz.expect_no_leaks!(|| U32x4.load_units(units, 0))
+	Star.expect_no_leaks!(|| U32x4.load_units(units, 0))
 }
 
 test! : Case => Fuzz.Outcome

@@ -9,6 +9,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 
 import fuzz.Bench
 import fuzz.Fuzz
+import fuzz.Star
 import fuzz.Model
 
 Queue : { front : List(U8), back : List(U8) }
@@ -96,7 +97,7 @@ prefilled = |n| {
 	$queue
 }
 
-target = Fuzz.suite([
+target = Star.suite([
 	Model.walk_target({ name: "queue", machine, examples: [Model.walk_example(machine, { name: "every goal", revision: "1", trace: tour })] }),
 	Bench.workload({
 		name: "fill then drain",

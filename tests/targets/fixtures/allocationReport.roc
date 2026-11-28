@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 ## Regions with known allocator counts, each reported under `measure`.
 ##
@@ -9,9 +10,9 @@ import fuzz.Fuzz
 ## builds, so its drop would not be a known count. Requested bytes include the
 ## compiler's allocation header, so they are checked by difference: two
 ## regions that differ only in capacity differ by exactly that many bytes.
-expect_counts! : Str, { allocs : U64, reallocs : U64, deallocs : U64 }, (() => a) => Fuzz.Stats
+expect_counts! : Str, { allocs : U64, reallocs : U64, deallocs : U64 }, (() => a) => Star.Stats
 expect_counts! = |label, expected, body!| {
-	measured = Fuzz.measure!(label, body!)
+	measured = Star.measure!(label, body!)
 	actual = { allocs: measured.stats.allocs, reallocs: measured.stats.reallocs, deallocs: measured.stats.deallocs }
 	if actual != expected {
 		crash "${label}: expected ${Str.inspect(expected)}, measured ${Str.inspect(actual)}"
@@ -56,7 +57,7 @@ test! = |input| {
 	if grown.requested_bytes == 0 {
 		crash "growing a list requested no bytes"
 	}
-	combined_stats = Fuzz.measure!("grow again", grow!).stats
+	combined_stats = Star.measure!("grow again", grow!).stats
 	combined = combined_stats.allocs + combined_stats.reallocs
 	if combined != grown.allocs + grown.reallocs {
 		crash "named measurement counted ${combined.to_str()}, but allocs + reallocs is ${(grown.allocs + grown.reallocs).to_str()}"
@@ -75,7 +76,7 @@ test! = |input| {
 		crash "a region that allocates nothing requested ${nothing.requested_bytes.to_str()} bytes"
 	}
 
-	_ = Fuzz.measure!("label with \" and \\ and a\ttab", || {})
+	_ = Star.measure!("label with \" and \\ and a\ttab", || {})
 	0
 }
 

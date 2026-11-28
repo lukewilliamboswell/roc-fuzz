@@ -1,14 +1,15 @@
 app [target] { fuzz: platform "../../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 # Registering a rule after its region has emitted an event is an explicit
 # trace declaration error. Its original-run trace must preserve valid allocator
 # metrics separately from invalid and failed trace rules.
 test! : U8 => Fuzz.Outcome
 test! = |_| {
-	Fuzz.mark!("already emitted")
-	Fuzz.count!("late declaration", 0)
+	Star.mark!("already emitted")
+	Star.count!("late declaration", 0)
 	Fuzz.keep
 }
 

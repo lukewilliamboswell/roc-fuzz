@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 # A value discarded with `_ =` should be released right away. Here it is
 # released late when it is the result of a function that uses `?` and is
@@ -9,12 +10,12 @@ import pf.Fuzz
 # call made directly (`make(data)`), or through the function value to an
 # equivalent function written with `if` instead of `?`, releases it before
 # the second count. Nothing leaks in the end, so the runner's per-input leak
-# check passes, but `Fuzz.expect_no_leaks!` reports a leak, since it reads the
+# check passes, but `Star.expect_no_leaks!` reports a leak, since it reads the
 # balance after dropping its body's result.
 #
 # Found while porting the wide-UTF targets: `Str.from_utf16_bom` and the
 # other `_bom` decoders use `?`, so calling them through a record field and
-# discarding the result inside `Fuzz.expect_no_leaks!` reported one leaked
+# discarding the result inside `Star.expect_no_leaks!` reported one leaked
 # allocation whenever the output was longer than 23 bytes (a heap string).
 # Reproduces on nightly-2026-10-23-18478ff (exit 77). Fixed by roc#12652
 # (eca4b94008f364406ae18c10910d5af46d0de81c), present in
@@ -40,15 +41,15 @@ apply = |f, x| f(x)
 keep_input_alive! : List(U8) => {}
 keep_input_alive! = |bytes| {
 	if bytes.contains(42) {
-		_ = Fuzz.live_alloc_count!()
+		_ = Star.live_alloc_count!()
 	}
 }
 
 main! : List(U8) => U8
 main! = |data| {
-	before = Fuzz.live_alloc_count!()
+	before = Star.live_alloc_count!()
 	_ = apply(make, data)
-	after = Fuzz.live_alloc_count!()
+	after = Star.live_alloc_count!()
 	keep_input_alive!(data)
 	if after != before {
 		crash "apply(make, data) changed live allocations from ${before.to_str()} to ${after.to_str()} after its result was discarded"

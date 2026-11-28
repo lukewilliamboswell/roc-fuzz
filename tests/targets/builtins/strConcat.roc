@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -17,7 +18,7 @@ main! = |data| {
 	tmp1 = if (retain1) str1 else ""
 	tmp2 = if (retain2) str2 else ""
 
-	out = Fuzz.expect_allocs_at_most!(
+	out = Star.expect_allocs_at_most!(
 		1,
 		|| Str.concat(str1, str2),
 	)

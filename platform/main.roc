@@ -1,15 +1,17 @@
 ## A platform for testing Roc code: typed, coverage-guided fuzz targets with a
 ## self-contained libFuzzer runner, state machines searched and fuzzed with
-## `Model`, and proofs about fixed-width integer arithmetic with `Solve`. Start
-## with the `Fuzz` module. `Target` is the value a target expression makes, and
-## its `with_goals` declares what a campaign must reach. `Arbitrary` is an
-## advanced interface for custom generators. `Bench` declares benchmark
-## workloads that `TARGET bench` measures.
+## `Model`, proofs about fixed-width integer arithmetic with `Solve`, and
+## benchmark workloads that `TARGET bench` measures with `Bench`. Start with the
+## `Fuzz` module for fuzz targets. `Star` is the utility module every kind of
+## target shares: suites, measured regions, allocation counters and assertions,
+## and trace events and rules. `Target` is the value a target expression makes,
+## and its `with_goals` declares what a campaign must reach. `Arbitrary` is an
+## advanced interface for custom generators.
 platform "roc-fuzz"
 	requires {
 		target : Target
 	}
-	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Target]
+	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Star, Target]
 	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
 	provides {
 		"roc_fuzz_build": build_for_host,
@@ -22,19 +24,19 @@ platform "roc-fuzz"
 		"roc_fuzz_target_count": target_count_for_host,
 	}
 	hosted {
-		"roc_fuzz_alloc_count": Fuzz.alloc_count!,
-		"roc_fuzz_before": Fuzz.before!,
-		"roc_fuzz_count": Fuzz.count!,
-		"roc_fuzz_dealloc_count": Fuzz.dealloc_count!,
-		"roc_fuzz_forbidden": Fuzz.forbidden!,
-		"roc_fuzz_live_alloc_count": Fuzz.live_alloc_count!,
-		"roc_fuzz_mark": Fuzz.mark!,
-		"roc_fuzz_prepare_return_box": Fuzz.prepare_return_box!,
-		"roc_fuzz_realloc_count": Fuzz.realloc_count!,
-		"roc_fuzz_requested_bytes": Fuzz.requested_bytes!,
-		"roc_fuzz_scope_finish": Fuzz.scope_finish!,
-		"roc_fuzz_scope_finish_return": Fuzz.scope_finish_return!,
-		"roc_fuzz_scope_start": Fuzz.scope_start!,
+		"roc_fuzz_alloc_count": Star.alloc_count!,
+		"roc_fuzz_before": Star.before!,
+		"roc_fuzz_count": Star.count!,
+		"roc_fuzz_dealloc_count": Star.dealloc_count!,
+		"roc_fuzz_forbidden": Star.forbidden!,
+		"roc_fuzz_live_alloc_count": Star.live_alloc_count!,
+		"roc_fuzz_mark": Star.mark!,
+		"roc_fuzz_prepare_return_box": Star.prepare_return_box!,
+		"roc_fuzz_realloc_count": Star.realloc_count!,
+		"roc_fuzz_requested_bytes": Star.requested_bytes!,
+		"roc_fuzz_scope_finish": Star.scope_finish!,
+		"roc_fuzz_scope_finish_return": Star.scope_finish_return!,
+		"roc_fuzz_scope_start": Star.scope_start!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -47,6 +49,7 @@ import Bench
 import Fuzz
 import Model
 import Solve
+import Star
 import Target
 
 # `target` holds functions, so it is not a constant: every function that names

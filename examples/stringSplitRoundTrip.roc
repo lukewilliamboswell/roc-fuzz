@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 Input := { delimiter : Str, value : Str }.{
 	parser_for : _
@@ -24,7 +25,7 @@ Input := { delimiter : Str, value : Str }.{
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	limit = 2 * Str.count_utf8_bytes(input.value) + 4
-	rejoined = Fuzz.expect_allocs_at_most!(
+	rejoined = Star.expect_allocs_at_most!(
 		limit,
 		|| {
 			parts = input.value.split_on(input.delimiter)

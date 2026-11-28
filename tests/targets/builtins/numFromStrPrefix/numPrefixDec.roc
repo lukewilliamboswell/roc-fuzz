@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import Prefix
 
 ## Dec prefix parsing (roc-lang/roc#11705).
@@ -16,7 +17,7 @@ generator = Prefix.case_generator
 
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
-	Fuzz.expect_no_leaks!(|| Prefix.check_dec!(case))
+	Star.expect_no_leaks!(|| Prefix.check_dec!(case))
 	Fuzz.keep
 }
 

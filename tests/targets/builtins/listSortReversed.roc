@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Insert into an already descending list, after every item that is not less.
 ##
@@ -34,7 +35,7 @@ reference_sort_reversed = |values| List.fold(values, [], insert_descending)
 ## across list lengths, never scaling with the number of elements.
 test! : List(U64) => Fuzz.Outcome
 test! = |values| {
-	sorted = Fuzz.expect_allocs_at_most!(4, || List.sort_reversed(values))
+	sorted = Star.expect_allocs_at_most!(4, || List.sort_reversed(values))
 
 	if List.len(sorted) != List.len(values) {
 		crash "List.sort_reversed changed the length of the list"

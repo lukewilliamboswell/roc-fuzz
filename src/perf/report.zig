@@ -332,7 +332,7 @@ pub fn foldedText(arena: Allocator, model: *const Model, p: *const Profile) ![]u
 
 // ---------------------------------------------------------------- summary
 
-const platform_modules = [_][]const u8{ "Fuzz", "Target", "Arbitrary", "Binary", "Blast", "Circuit", "Engine", "Model", "Solve", "Term", "solver", "main", "Builtin" };
+const platform_modules = [_][]const u8{ "Fuzz", "Star", "Target", "Arbitrary", "Binary", "Blast", "Circuit", "Engine", "Model", "Solve", "Term", "solver", "main", "Builtin" };
 
 fn isPlatformModule(m: []const u8) bool {
     for (platform_modules) |p| if (std.mem.eql(u8, p, m)) return true;

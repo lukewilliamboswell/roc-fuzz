@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -19,11 +20,11 @@ main! : List(U8) => U8
 main! = |data| {
 	input = Arbitrary.new(data).arbitrary_list_u8().value |> Str.from_utf8_lossy
 	limit = 4 * input.count_utf8_bytes() + 16
-	result = Fuzz.expect_allocs_at_most!(limit, || parse_u64(input))
+	result = Star.expect_allocs_at_most!(limit, || parse_u64(input))
 
 	match result {
 		Ok(decoded) => {
-			encoded = Fuzz.expect_allocs_at_most!(1, || Json.to_str(decoded))
+			encoded = Star.expect_allocs_at_most!(1, || Json.to_str(decoded))
 			redecoded : U64
 			redecoded = match Json.parse(encoded) {
 				Ok(value) => value

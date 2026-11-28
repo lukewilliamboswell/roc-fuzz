@@ -7,7 +7,7 @@
 //! and an example's bytes are the case's size in decimal (see
 //! platform/Bench.roc). Each run of a case calls the target once: Roc builds
 //! the input (`setup`, not measured), then runs the body inside a
-//! `Fuzz.measure!` region labelled `roc-fuzz-bench:run`. The host's scope
+//! `Star.measure!` region labelled `roc-fuzz-bench:run`. The host's scope
 //! hooks call `regionStart` / `regionStop` here, so only that region is
 //! timed, counted, sampled and allocation-profiled.
 //!
@@ -458,7 +458,7 @@ fn isAnalysed(kind: symbols.Kind) bool {
 
 /// Harness frames: the platform glue every sample passes through.
 fn isHarness(name: []const u8, module: []const u8) bool {
-    const glue = [_][]const u8{ "Bench", "Fuzz", "Target", "main" };
+    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target", "main" };
     for (glue) |m| if (std.mem.eql(u8, module, m)) return true;
     _ = name;
     return false;

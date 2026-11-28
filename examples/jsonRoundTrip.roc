@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 ## Allocation invariant: encoding a `U64` to JSON and parsing it back
 ## performs exactly one allocation (the encoded `Str`'s backing buffer, since
@@ -10,7 +11,7 @@ import fuzz.Fuzz
 ## trip across 20000 fuzzer runs.
 test! : U64 => Fuzz.Outcome
 test! = |input| {
-	decoded = Fuzz.expect_allocs_at_most!(
+	decoded = Star.expect_allocs_at_most!(
 		1,
 		|| {
 			encoded = Json.to_str(input)

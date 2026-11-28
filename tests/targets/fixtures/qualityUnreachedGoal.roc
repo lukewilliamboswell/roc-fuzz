@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 # Inconclusive by design: no input can reach "more than sixteen bytes", since
 # the generator makes at most sixteen. Every rule holds, so `check` and `run`
@@ -8,9 +9,9 @@ import fuzz.Fuzz
 test! : List(U8) => Fuzz.Outcome
 test! = |bytes| {
 	if bytes.len() > 16 {
-		Fuzz.mark!("more than sixteen bytes")
+		Star.mark!("more than sixteen bytes")
 	}
-	Fuzz.mark!("checked")
+	Star.mark!("checked")
 	Fuzz.keep
 }
 

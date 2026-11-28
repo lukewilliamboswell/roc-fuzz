@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## An item carrying its original position, so ties expose sort stability.
 Item : { key : U64, position : U64 }
@@ -57,7 +58,7 @@ test! = |input| {
 	}
 
 	items = decorate(input)
-	sorted = Fuzz.expect_allocs_at_most!(5, || List.sort_by(items, |item| item.key))
+	sorted = Star.expect_allocs_at_most!(5, || List.sort_by(items, |item| item.key))
 
 	if List.len(sorted) != List.len(items) {
 		crash "List.sort_by changed the length of the list"

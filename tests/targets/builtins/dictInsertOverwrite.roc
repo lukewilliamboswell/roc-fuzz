@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Regression target for a defect recorded in `trophy-case/README.md`. It
 ## passes with nightly-2026-10-11-7d256b9.
@@ -27,23 +28,23 @@ main! = |data| {
 	n = 50 + List.len(data) % 20
 
 	var $d = Dict.with_capacity(n)
-	missing_before = Fuzz.alloc_count!()
+	missing_before = Star.alloc_count!()
 	var $i = 0
 	while $i < n {
 		$d = Dict.insert($d, $i, $i)
 		$i = $i + 1
 	}
-	missing_allocs = Fuzz.alloc_count!() - missing_before
+	missing_allocs = Star.alloc_count!() - missing_before
 
 	# Every key already exists and the capacity is untouched, so this loop
 	# should mutate in place exactly like the loop above.
-	found_before = Fuzz.alloc_count!()
+	found_before = Star.alloc_count!()
 	var $j = 0
 	while $j < n {
 		$d = Dict.insert($d, $j, $j + 1)
 		$j = $j + 1
 	}
-	found_allocs = Fuzz.alloc_count!() - found_before
+	found_allocs = Star.alloc_count!() - found_before
 
 	if Dict.len($d) != n {
 		crash "overwriting existing keys changed the dictionary's length"

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -17,7 +18,7 @@ main! = |data| {
 	tmp2 = if (retain2) delimiter else ""
 
 	limit = 2 * string.count_utf8_bytes() + 4
-	parts = Fuzz.expect_allocs_at_most!(limit, || string.split_on(delimiter))
+	parts = Star.expect_allocs_at_most!(limit, || string.split_on(delimiter))
 	if Str.join_with(parts, delimiter) != string {
 		crash "split string did not rejoin to the original"
 	}

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Allocation balance for `Stream.custom` (roc-lang/roc#11695) with
 ## heap-backed state and items. Each scenario must release everything it
@@ -86,10 +87,10 @@ drop_after! = |stream, limit| {
 
 test! : Case => Fuzz.Outcome
 test! = |{ items, pulls, fail_at, known }| {
-	Fuzz.expect_no_leaks!(|| Stream.collect!(finite(items, known)))
-	Fuzz.expect_no_leaks!(|| drop_after!(finite(items, known), pulls.to_u64()))
-	Fuzz.expect_no_leaks!(|| drop_after!(infinite(items), pulls.to_u64()))
-	Fuzz.expect_no_leaks!(
+	Star.expect_no_leaks!(|| Stream.collect!(finite(items, known)))
+	Star.expect_no_leaks!(|| drop_after!(finite(items, known), pulls.to_u64()))
+	Star.expect_no_leaks!(|| drop_after!(infinite(items), pulls.to_u64()))
+	Star.expect_no_leaks!(
 		|| {
 			out = Stream.collect!(failing(items, fail_at.to_u64()))
 			if fail_at.to_u64() < items.len() {

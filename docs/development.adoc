@@ -1,9 +1,12 @@
 = Contributing to roc-fuzz
 
-The platform has four layers:
+The platform has five layers:
 
 * `platform/Fuzz.roc` defines typed generators, record-builder
 composition, and statically dispatched target construction.
+* `platform/Star.roc` defines what every kind of target shares: suites,
+measured regions, allocation counters and assertions, and trace events and
+rules. Its effects are hosted functions that `src/main.zig` implements.
 * `platform/Target.roc` erases the app's input type behind closures.
 * `platform/main.roc` exposes the byte-oriented native boundary and
 declares the x64-musl and Apple Silicon macOS targets.
@@ -379,7 +382,7 @@ supervisor lifecycle suite, type-checks the platform and runs its
 `tests/targets.json`. After native inputs are prepared, `test-targets`
 provides the focused operations shown above.
 
-For an application built with `Fuzz.suite`, add a `suites` entry in
+For an application built with `Star.suite`, add a `suites` entry in
 `tests/targets.json` with the case name and its `members`, each containing
 `name` and `expected_failure`. Both the target driver and release archive use
 this inventory to select every member while sharing one executable.
@@ -502,7 +505,7 @@ an older release's frozen source.
 
 Every property callback has an automatic allocation observation. Source examples
 run independently of the coverage corpus and can be accepted into an exact
-baseline. Explicit named regions use `Fuzz.measure!` or manual measurement
+baseline. Explicit named regions use `Star.measure!` or manual measurement
 windows; ordinary Roc assertions inspect their statistics. Existing builtin
 regressions also use allocation assertion helpers around specific operations.
 The `quality` stage exercises the real executable's unbaselined, acceptance and

@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 
 ## Targets the `Iter` protocol paths that `Dict.iter`/`Dict.from_iter`
 ## (roc-lang/roc#10735) branch on. Entries carry a `255` sentinel key that
@@ -44,7 +45,7 @@ test! = |entries| {
 		return Fuzz.reject
 	}
 
-	Fuzz.expect_no_leaks!(
+	Star.expect_no_leaks!(
 		|| {
 			real_pairs = List.drop_if(entries, |(k, _)| k == junk_key)
 
@@ -62,7 +63,7 @@ test! = |entries| {
 				crash "Dict.iter's yielded pairs did not match Dict.to_list order"
 			}
 
-			round_tripped = Fuzz.expect_allocs_at_most!(
+			round_tripped = Star.expect_allocs_at_most!(
 				round_trip_alloc_budget,
 				|| Dict.from_iter(Dict.iter(dict)),
 			)

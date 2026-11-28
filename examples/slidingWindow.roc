@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 import fuzz.Solve
 
 ## A sliding-window link counts messages in `U64`s but puts only the low 16
@@ -67,7 +68,7 @@ test! = |proposal| match state(proposal) {
 			crash "the solver returned a state that breaks the rules"
 		}
 		if sent % 65_536 < acked % 65_536 {
-			Fuzz.mark!("window crosses the wrap")
+			Star.mark!("window crosses the wrap")
 		}
 		if outstanding(acked.to_u16_wrap(), sent.to_u16_wrap()).to_u64() != sent - acked {
 			crash "the receiver miscounted the messages in flight"

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import Prefix
 
 ## Float prefix parsing (roc-lang/roc#11705) for F32 and F64.
@@ -30,7 +31,7 @@ check! = |case| {
 
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
-	Fuzz.expect_no_leaks!(|| check!(case))
+	Star.expect_no_leaks!(|| check!(case))
 	Fuzz.keep
 }
 

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Input := { a : F32, b_raw : F32, b_mode : U8, ulps : U8, rel_raw : U64, rel_mode : U8, abs_raw : F32, abs_mode : U8 }.{
 	parser_for : _
@@ -92,7 +93,7 @@ test! = |input| {
 	abs = pick_abs(input)
 	tol = { rel, abs }
 
-	result = Fuzz.expect_allocs_at_most!(0, || F32.is_approx_eq(a, b, tol))
+	result = Star.expect_allocs_at_most!(0, || F32.is_approx_eq(a, b, tol))
 
 	if result != reference(a, b, rel, abs) {
 		crash "F32.is_approx_eq disagreed with the reference definition"

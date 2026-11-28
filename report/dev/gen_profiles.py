@@ -17,7 +17,7 @@ APP_FUNCS = [
     ("unusedValidate", 236, 10),
 ]
 UNREACHED = {"unusedPrettyPrint", "unusedValidate"}
-PLATFORM = [("main.main!", "main", 3, 6), ("Fuzz.run!", "Fuzz", 120, 30), ("Fuzz.measure!", "Fuzz", 141, 12),
+PLATFORM = [("main.main!", "main", 3, 6), ("Fuzz.run!", "Fuzz", 120, 30), ("Star.measure!", "Star", 141, 12),
             ("Target.call!", "Target", 30, 8)]
 BUILTINS = ["Builtin.List.append", "Builtin.List.concat", "Builtin.Str.concat", "Builtin.Str.from_utf8",
             "Builtin.Num.to_str", "Builtin.List.walk", "Builtin.Dict.insert", "Builtin.List.get"]

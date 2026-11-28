@@ -1,4 +1,5 @@
 import Fuzz
+import Star
 import Target
 
 ## Describe a system as a state machine, say what must be true of it, and check
@@ -875,7 +876,7 @@ Model := [].{
 kept! : List(Str) => Fuzz.Outcome
 kept! = |met| {
 	for goal in met {
-		Fuzz.mark!(goal)
+		Star.mark!(goal)
 	}
 	Fuzz.keep
 }

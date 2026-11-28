@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -16,15 +17,15 @@ main! = |data| {
 	tmp = if (retain) string else ""
 
 	out = if count == 0 {
-		before = Fuzz.alloc_count!()
+		before = Star.alloc_count!()
 		zero_out = string.repeat(count)
-		after = Fuzz.alloc_count!()
+		after = Star.alloc_count!()
 		if after != before {
 			crash "Str.repeat(_, 0) allocated ${(after - before).to_str()} times (expected 0)"
 		}
 		zero_out
 	} else {
-		Fuzz.expect_allocs_at_most!(
+		Star.expect_allocs_at_most!(
 			1,
 			|| string.repeat(count),
 		)

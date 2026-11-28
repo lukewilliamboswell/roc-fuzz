@@ -33,12 +33,12 @@ cannot find an ordinary wrong answer.
 == Share an executable across properties
 
 Keep properties independent while compiling their shared library code once.
-Pass existing target values to `Fuzz.suite` instead of combining their assertions
+Pass existing target values to `Star.suite` instead of combining their assertions
 or adding a selector byte to their input:
 
 [source,roc]
 ----
-target = Fuzz.suite([json_roundtrip, json_limits, xml_events])
+target = Star.suite([json_roundtrip, json_limits, xml_events])
 ----
 
 Members may use different input types and generators. Names must be nonempty

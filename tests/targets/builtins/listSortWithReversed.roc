@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Order : [Before, Same, After]
 
@@ -80,7 +81,7 @@ test! = |input| {
 	}
 
 	items = decorate(input)
-	sorted = Fuzz.expect_allocs_at_most!(4, || List.sort_with_reversed(items, compare_keys))
+	sorted = Star.expect_allocs_at_most!(4, || List.sort_with_reversed(items, compare_keys))
 
 	if List.len(sorted) != List.len(items) {
 		crash "List.sort_with_reversed changed the length of the list"

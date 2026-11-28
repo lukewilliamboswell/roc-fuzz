@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Order : [Before, Same, After]
 
@@ -97,7 +98,7 @@ test! = |values| {
 	items = List.map_with_index(values, |value, index| { key: value, position: index })
 	n = List.len(items)
 	limit = 4 * n * (bit_length(n) + 1) + 32
-	sorted = Fuzz.expect_allocs_at_most!(limit, || List.sort_with(items, compare_items))
+	sorted = Star.expect_allocs_at_most!(limit, || List.sort_with(items, compare_items))
 
 	if List.len(sorted) != List.len(items) {
 		crash "sorting a list of strings changed its length"

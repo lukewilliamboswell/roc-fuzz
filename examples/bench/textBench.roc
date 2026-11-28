@@ -8,6 +8,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 
 import fuzz.Bench
 import fuzz.Fuzz
+import fuzz.Star
 
 Input := { delimiter : Str, value : Str }.{
 	parser_for : _
@@ -56,7 +57,7 @@ entries = |n| {
 	$out
 }
 
-target = Fuzz.suite([
+target = Star.suite([
 	Fuzz.target_with!({
 		name: "string-split-round-trip",
 		examples: [Fuzz.example({ name: "representative", revision: "1", make: || Input.{ delimiter: ",", value: "one,two,,three" } })],

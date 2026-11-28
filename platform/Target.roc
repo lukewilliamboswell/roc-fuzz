@@ -1,9 +1,10 @@
 ## Advanced, type-erased bridge between a typed Roc property and the native
 ## runner.
 ##
-## Applications normally construct this value with `Fuzz.target` or
-## `Fuzz.target_with` and expose it as `target`. The methods here define the
-## small byte-oriented ABI consumed by the embedded runner.
+## Applications normally construct this value with `Fuzz.target`, a `Model`
+## or `Bench` constructor, or `Star.suite`, and expose it as `target`. The
+## methods here define the small byte-oriented ABI consumed by the embedded
+## runner.
 Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) }, goals : () -> List(Str) }), Targets(List(Target))].{
 
 	## Construct a target from low-level runner callbacks.
@@ -15,7 +16,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 
 	## Declare goals: named events that some kept input of a campaign must
 	## reach. An input reaches a goal by recording an event of that name with
-	## [`Fuzz.mark!`](#Fuzz.mark) or by completing a measured region of that
+	## [`Star.mark!`](#Star.mark) or by completing a measured region of that
 	## name. A campaign is the declared examples, the saved corpus and
 	## exploration together.
 	##
@@ -26,8 +27,8 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 	## 	generator: Fuzz.bytes,
 	## 	test!: |input| {
 	## 		match parse(input) {
-	## 			Ok(_) => Fuzz.mark!("parsed a document")
-	## 			Err(_) => Fuzz.mark!("refused a document")
+	## 			Ok(_) => Star.mark!("parsed a document")
+	## 			Err(_) => Star.mark!("refused a document")
 	## 		}
 	## 		Fuzz.keep
 	## 	},
@@ -51,7 +52,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 			declared = inner.goals
 			Target({ ..inner, goals: || declared().concat(names) })
 		}
-		Targets(_) => crash "declare goals on each member before combining them with Fuzz.suite"
+		Targets(_) => crash "declare goals on each member before combining them with Star.suite"
 	}
 
 	## Declare performance budgets: what one kept input may cost. An input
@@ -90,7 +91,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 				declared = inner.goals
 				Target({ ..inner, goals: || declared().concat(names) })
 			}
-			Targets(_) => crash "declare budgets on each member before combining them with Fuzz.suite"
+			Targets(_) => crash "declare budgets on each member before combining them with Star.suite"
 		}
 	}
 
@@ -101,7 +102,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 		Targets(_) => crash "select a suite member before using its bridge callbacks"
 	}
 
-	## Assemble a flat inventory for the native runner. Prefer `Fuzz.suite`.
+	## Assemble a flat inventory for the native runner. Prefer `Star.suite`.
 	new_suite : List(Target) -> Target
 	new_suite = |properties| {
 		var $members = []
@@ -146,7 +147,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 	## Decode and test one raw input, returning the runner status code.
 	##
 	## This is effectful so a target may read the platform's allocation
-	## counters (see `Fuzz.alloc_count!`). A target whose property needs no
+	## counters (see `Star.alloc_count!`). A target whose property needs no
 	## effects can still be written as a plain pure function
 	## a pure body
 	## satisfies this signature unchanged.

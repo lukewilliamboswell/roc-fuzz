@@ -44,8 +44,8 @@ pub const LineRow = struct { pc: usize, module: []const u8, line: u32 };
 
 /// Modules that belong to the roc-fuzz platform rather than the user's app.
 pub const platform_modules = [_][]const u8{
-    "Fuzz",  "Target", "Arbitrary", "Binary", "Blast", "Circuit", "Engine", "Bench",
-    "Model", "Solve",  "Term",      "solver", "main",
+    "Fuzz",   "Star",  "Target", "Arbitrary", "Binary", "Blast",  "Circuit",
+    "Engine", "Bench", "Model",  "Solve",     "Term",   "solver", "main",
 };
 
 const none: u32 = std.math.maxInt(u32);
@@ -1864,6 +1864,7 @@ test "classify symbols" {
 test "module kinds" {
     try std.testing.expectEqual(Kind.builtin, kindForModule("Builtin"));
     try std.testing.expectEqual(Kind.platform, kindForModule("Fuzz"));
+    try std.testing.expectEqual(Kind.platform, kindForModule("Star"));
     try std.testing.expectEqual(Kind.roc, kindForModule("jsonRoundTrip"));
     try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("./Fuzz"));
     try std.testing.expectEqualStrings("Fuzz", moduleFromFileName("/a/b/Fuzz.roc"));

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Regression target; it passes with nightly-2026-10-11-7d256b9. Follow-up to the primitive-key overwrite defect
 ## fixed by "Preserve Dict uniqueness across projected field takes"
@@ -33,13 +34,13 @@ overwrite_cost! = |n| {
 		$i = $i + 1
 	}
 
-	before = Fuzz.alloc_count!()
+	before = Star.alloc_count!()
 	var $j = 0
 	while $j < n {
 		$d = Dict.insert($d, List.get($keys, $j) ?? "", List.get($vals, $j) ?? [])
 		$j = $j + 1
 	}
-	after = Fuzz.alloc_count!()
+	after = Star.alloc_count!()
 	if Dict.len($d) != n {
 		crash "overwriting existing keys changed the dictionary's length"
 	}
@@ -57,7 +58,7 @@ control_cost! = |n| {
 		$vals = List.append($vals, [U64.to_u8_wrap($i), 9])
 		$i = $i + 1
 	}
-	before = Fuzz.alloc_count!()
+	before = Star.alloc_count!()
 	var $sink = 0
 	var $j = 0
 	while $j < n {
@@ -66,7 +67,7 @@ control_cost! = |n| {
 		$sink = $sink + Str.count_utf8_bytes(k) + List.len(v)
 		$j = $j + 1
 	}
-	after = Fuzz.alloc_count!()
+	after = Star.alloc_count!()
 	if $sink == 0 {
 		crash "control loop did no work"
 	}

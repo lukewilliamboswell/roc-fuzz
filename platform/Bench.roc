@@ -1,14 +1,14 @@
-import Fuzz
+import Star
 import Target
 
 ## Benchmark workloads: code run on purpose-built inputs to measure what it
 ## costs, not to search for failures.
 ##
 ## A workload is a value of the same `Target` type as a fuzz target, so it
-## lives in the same app file and joins the same `Fuzz.suite`:
+## lives in the same app file and joins the same `Star.suite`:
 ##
 ## ```roc
-## target = Fuzz.suite([
+## target = Star.suite([
 ## 	parse_round_trip,
 ## 	Bench.workload({
 ## 		name: "scan escapes",
@@ -94,7 +94,7 @@ Bench := [].{
 }
 
 # The kind travels in the goal inventory under a reserved prefix, and the
-# measured region is a `Fuzz.measure!` region with a reserved label: the
+# measured region is a `Star.measure!` region with a reserved label: the
 # runner measures only between its start and the moment the result is handed
 # over. Both are stand-ins for real fields of the platform interface.
 workload_kind : Str
@@ -105,6 +105,6 @@ scenario_kind = "roc-fuzz-bench:scenario"
 
 measured! : (() => b) => U8
 measured! = |body!| {
-	_ = Fuzz.measure!("roc-fuzz-bench:run", body!)
+	_ = Star.measure!("roc-fuzz-bench:run", body!)
 	0
 }

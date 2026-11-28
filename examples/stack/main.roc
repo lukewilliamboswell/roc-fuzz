@@ -1,6 +1,7 @@
 app [target] { fuzz: platform "../../platform/main.roc" }
 
 import fuzz.Fuzz
+import fuzz.Star
 import Stack
 import "regressions/nonempty.bin" as regression_bytes : List(U8)
 
@@ -25,9 +26,9 @@ Input := { initial : List(U8), pushed : U8 }.{
 ## `pop` allocates 0 times, regardless of `input.initial`'s length.
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	stack = Fuzz.expect_allocs_at_most!(1, || Stack.push(input.initial, input.pushed))
+	stack = Star.expect_allocs_at_most!(1, || Stack.push(input.initial, input.pushed))
 
-	popped = Fuzz.expect_allocs_at_most!(0, || Stack.pop(stack))
+	popped = Star.expect_allocs_at_most!(0, || Stack.pop(stack))
 
 	match popped {
 		Ok({ value, rest }) if value == input.pushed and rest == input.initial => Fuzz.keep

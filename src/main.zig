@@ -149,8 +149,8 @@ fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
     return @ptrFromInt(@intFromPtr(base_bytes) + header_len);
 }
 
-/// Allocation counters served to the running Roc target. `Fuzz.alloc_count!`
-/// and `Fuzz.live_alloc_count!` read these, so a target can assert how many
+/// Allocation counters served to the running Roc target. `Star.alloc_count!`
+/// and `Star.live_alloc_count!` read these, so a target can assert how many
 /// allocations a region performed and whether that region left anything
 /// outstanding.
 ///
@@ -268,28 +268,28 @@ pub export fn roc_realloc(ptr: *anyopaque, new_length: usize, alignment: usize) 
     return new_ptr;
 }
 
-/// Fuzz.alloc_count! (hosted): () => U64 involves no refcounted values, so
+/// Star.alloc_count! (hosted): () => U64 involves no refcounted values, so
 /// under the hosted C ABI it takes no parameters.
 fn hostedAllocCount() callconv(.c) u64 {
     return g_alloc_count;
 }
 
-/// Fuzz.live_alloc_count! (hosted): () => U64.
+/// Star.live_alloc_count! (hosted): () => U64.
 fn hostedLiveAllocCount() callconv(.c) u64 {
     return g_live_alloc_count;
 }
 
-/// Fuzz.realloc_count! (hosted): () => U64.
+/// Star.realloc_count! (hosted): () => U64.
 fn hostedReallocCount() callconv(.c) u64 {
     return g_realloc_count;
 }
 
-/// Fuzz.dealloc_count! (hosted): () => U64.
+/// Star.dealloc_count! (hosted): () => U64.
 fn hostedDeallocCount() callconv(.c) u64 {
     return g_dealloc_count;
 }
 
-/// Fuzz.requested_bytes! (hosted): () => U64.
+/// Star.requested_bytes! (hosted): () => U64.
 fn hostedRequestedBytes() callconv(.c) u64 {
     return g_requested_bytes;
 }
@@ -307,12 +307,12 @@ fn hostedScopeStart(label: abi.RocStr) callconv(.c) u64 {
     return id;
 }
 
-fn hostedScopeFinish(id: u64) callconv(.c) abi.FuzzScope_finish {
+fn hostedScopeFinish(id: u64) callconv(.c) abi.StarScope_finish {
     if (return_box.scope != null) invalidMetric(error.UnfinishedReturnBox);
     const stats = engine.finish(id) catch |err| observationFailure(err);
     // A completed child region is an event in its parent, as a mark is.
     if (goal_tracker.count != 0 and engine.depth != 0) goal_tracker.event(engine.regionName(id));
-    var result: abi.FuzzScope_finish = undefined;
+    var result: abi.StarScope_finish = undefined;
     inline for (@typeInfo(observation.Stats).@"struct".field_names) |name| {
         @field(result, name) = @field(stats, name);
     }
@@ -328,7 +328,7 @@ fn hostedPrepareReturnBox() callconv(.c) void {
     return_box.prepare(id) catch |err| invalidMetric(err);
 }
 
-fn hostedScopeFinishReturn(id: u64, value: abi.RocBox) callconv(.c) abi.FuzzScope_finish_return {
+fn hostedScopeFinishReturn(id: u64, value: abi.RocBox) callconv(.c) abi.StarScope_finish_return {
     return_box.finish(id, @intFromPtr(value)) catch |err| invalidMetric(err);
     // Transfer the opaque owned box back to Roc unchanged. Its payload remains
     // alive through finish even when the caller projects only the statistics.

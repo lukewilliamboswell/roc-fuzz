@@ -10,6 +10,7 @@ app [target] { fuzz: platform "../../platform/main.roc" }
 
 import fuzz.Bench
 import fuzz.Fuzz
+import fuzz.Star
 
 round_trip! : U64 => Fuzz.Outcome
 round_trip! = |input| {
@@ -40,7 +41,7 @@ encode_and_parse = |values| Json.parse(Json.to_str(values))
 config_text : Str
 config_text = Json.to_str(numbers(500))
 
-target = Fuzz.suite([
+target = Star.suite([
 	Fuzz.target_with!({
 		name: "json-round-trip",
 		examples: [Fuzz.example({ name: "zero", revision: "1", make: || 0 }), Fuzz.example({ name: "highest", revision: "1", make: || U64.highest })],
