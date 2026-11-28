@@ -26,18 +26,18 @@ pop = |queue| match queue.front {
 turned : List(U8) -> List(U8)
 turned = |items| items.fold([], |out, item| [item].concat(out))
 
-World : { queue : Queue, items : List(U8) }
+State : { queue : Queue, items : List(U8) }
 
-machine : Model.Machine(World, [Push(U8), Pop])
+machine : Model.Machine(State, [Push(U8), Pop])
 machine = {
 	init: { queue: { front: [], back: [] }, items: [] },
-	actions: |world| if (world.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
-	step: |world, action| match action {
-		Push(item) => { queue: push(world.queue, item), items: world.items.append(item) }
-		Pop => { queue: pop(world.queue).1, items: world.items.drop_first(1) }
+	enabled: |state| if (state.items.len() < 3) [Push(1), Push(2), Pop] else [Pop],
+	step: |state, event| match event {
+		Push(item) => { queue: push(state.queue, item), items: state.items.append(item) }
+		Pop => { queue: pop(state.queue).1, items: state.items.drop_first(1) }
 	},
 	rules: [
-		Model.always("the queue holds its items in order", |world| world.queue.front.concat(turned(world.queue.back)) == world.items),
+		Model.always("the queue holds its items in order", |state| state.queue.front.concat(turned(state.queue.back)) == state.items),
 	],
 }
 
