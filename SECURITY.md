@@ -8,7 +8,7 @@ latest published release and the current `trunk` branch are supported.
 ## Report a vulnerability privately
 
 Do not disclose a suspected vulnerability in a public issue, discussion, pull
-request, or chat. Use [GitHub private vulnerability reporting](https://github.com/lukewilliamboswell/roc-fuzz/security/advisories/new)
+request, or chat. Use [GitHub private vulnerability reporting](https://github.com/lukewilliamboswell/roc-star/security/advisories/new)
 so details remain private while they are investigated.
 
 Include the affected version or commit, supported platform, impact, reproduction

@@ -58,7 +58,7 @@ Download a bundle from the GitHub release, then run:
 [source,console]
 ----
 gh attestation verify roc-star-<version>.tar.zst \
-  --repo lukewilliamboswell/roc-fuzz
+  --repo lukewilliamboswell/roc-star
 ----
 
 Verification checks the bundle digest, Sigstore signature, certificate
@@ -73,7 +73,7 @@ For offline or archived verification, download the matching
 ----
 gh attestation verify roc-star-<version>.tar.zst \
   --bundle roc-star-<version>.tar.zst.intoto.jsonl \
-  --repo lukewilliamboswell/roc-fuzz
+  --repo lukewilliamboswell/roc-star
 ----
 
 The SBOM documents are attested with the bundle. Each names the bundle's

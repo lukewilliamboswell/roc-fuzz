@@ -56,7 +56,7 @@ cli_parser = Cli.assert_valid(
 	Cli.finish(
 		{
 			docs_version: Opt.str({ short: "", long: "docs-version", help: "Version label embedded in the manual. [default: unreleased]", default: Value("unreleased") }),
-			site_url: Opt.str({ short: "", long: "site-url", help: "Where this build is published, for links the PDF cannot resolve within itself. [default: the site's unreleased/ directory]", default: Value("https://lukewilliamboswell.github.io/roc-fuzz/unreleased/") }),
+			site_url: Opt.str({ short: "", long: "site-url", help: "Where this build is published, for links the PDF cannot resolve within itself. [default: the site's unreleased/ directory]", default: Value("https://lukewilliamboswell.github.io/roc-star/unreleased/") }),
 		}.Cli,
 		{
 			name: "build-docs",

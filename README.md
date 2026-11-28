@@ -1,6 +1,6 @@
 # roc-star
 
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lukewilliamboswell/roc-fuzz/badge)](https://scorecard.dev/viewer/?uri=github.com/lukewilliamboswell/roc-fuzz)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lukewilliamboswell/roc-star/badge)](https://scorecard.dev/viewer/?uri=github.com/lukewilliamboswell/roc-star)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14753/badge)](https://www.bestpractices.dev/projects/14753)
 
 `roc-star` (informally `roc-*`) is a toolbox for the correctness and
@@ -63,11 +63,11 @@ target = Fuzz.target_with({
 })
 ```
 
-The [roc-star manual](https://lukewilliamboswell.github.io/roc-fuzz/) starts by
+The [roc-star manual](https://lukewilliamboswell.github.io/roc-star/) starts by
 [choosing a technique](docs/overview.adoc) and covers target design, models,
 proofs, campaigns, CI evidence, release verification, and platform development.
 The site also provides the
-[generated API reference](https://lukewilliamboswell.github.io/roc-fuzz/api/)
+[generated API reference](https://lukewilliamboswell.github.io/roc-star/api/)
 and a downloadable PDF manual.
 
 Examples under [`examples/`](examples/) demonstrate round trips, parser

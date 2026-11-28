@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/lukewilliamboswell/roc-fuzz/refs/heads/trunk/docs/roc-star-ci-report.schema.json",
+  "$id": "https://raw.githubusercontent.com/lukewilliamboswell/roc-star/refs/heads/trunk/docs/roc-star-ci-report.schema.json",
   "title": "roc-star quality evidence report",
   "type": "object",
   "additionalProperties": false,

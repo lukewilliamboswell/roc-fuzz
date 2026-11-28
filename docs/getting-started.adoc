@@ -68,7 +68,7 @@ target = Fuzz.target_with({
 ----
 
 Replace `PLATFORM_URL` with the platform URL in the notes of the
-https://github.com/lukewilliamboswell/roc-fuzz/releases/latest[latest release].
+https://github.com/lukewilliamboswell/roc-star/releases/latest[latest release].
 
 The target connects the three ideas from the previous chapter:
 
@@ -93,7 +93,7 @@ roc-star how to render the generated value for a person.
 
 The application header selects an immutable roc-star release. Install the
 compatible Roc compiler documented with that release separately. For another project, select a release from
-https://github.com/lukewilliamboswell/roc-fuzz/releases[GitHub Releases] and use
+https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases] and use
 the compiler documented with that release. Roc obtains the platform through its
 normal package mechanism; there is no separate roc-star installer.
 

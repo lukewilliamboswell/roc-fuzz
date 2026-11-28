@@ -8,8 +8,8 @@
       "producer": "Person: Luke Boswell",
       "license": "MIT",
       "license_url": "",
-      "identity": "https://github.com/lukewilliamboswell/roc-fuzz",
-      "download": "https://github.com/lukewilliamboswell/roc-fuzz",
+      "identity": "https://github.com/lukewilliamboswell/roc-star",
+      "download": "https://github.com/lukewilliamboswell/roc-star",
       "sha256": "",
       "modified": "",
       "target": "",
@@ -156,13 +156,13 @@
       "scope": "native-closure",
       "status": "incomplete",
       "reason": "Each archive member is listed by digest. Which upstream sources each library holds is stated per library above, not per object file.",
-      "contact": "https://github.com/lukewilliamboswell/roc-fuzz/security"
+      "contact": "https://github.com/lukewilliamboswell/roc-star/security"
     },
     {
       "scope": "bundling-compiler",
       "status": "incomplete",
       "reason": "roc bundle runs the latest nightly at release time; the release notes name it under Compilers. It compresses files and adds nothing of its own.",
-      "contact": "https://github.com/lukewilliamboswell/roc-fuzz/security"
+      "contact": "https://github.com/lukewilliamboswell/roc-star/security"
     }
   ],
   "inputs": [

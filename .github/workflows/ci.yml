@@ -117,7 +117,7 @@ jobs:
 
       - name: Generate and audit the API reference
         env:
-          ROC_DOCS_URL_ROOT: /roc-fuzz/main
+          ROC_DOCS_URL_ROOT: /roc-star/main
         run: |
           roc docs --output=.test-cache/docs platform/main.roc
           blueprint run check-docs -- .test-cache/docs

@@ -24,7 +24,7 @@ inspection, replay, retention and minimization.
 ifdef::backend-html5[]
 link:api/index.html[Browse the generated API reference] ·
 link:roc-star.pdf[Download the standalone PDF manual] ·
-https://github.com/lukewilliamboswell/roc-fuzz[View roc-star on GitHub].
+https://github.com/lukewilliamboswell/roc-star[View roc-star on GitHub].
 endif::[]
 
 .How to use this manual
