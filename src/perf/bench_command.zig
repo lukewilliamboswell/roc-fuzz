@@ -2077,6 +2077,17 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
 const SelfPair = struct { name: []const u8, w: u64 };
 
 /// Self time in a case's CPU profile by leaf function name, largest first.
+/// Host frames by what they are: the platform allocator (`allocator:
+/// c_malloc.aligned_alloc_inner`) and the platform's own measurement code
+/// (one entry, `roc-star measurement`).
+fn hostLabel(arena: std.mem.Allocator, name: []const u8) []const u8 {
+    const allocator_names = [_][]const u8{ "roc_alloc", "roc_dealloc", "roc_realloc", "malloc", "free", "realloc", "posix_memalign", "aligned_alloc", "_malloc_zone_malloc", "_free" };
+    for (allocator_names) |n| if (std.mem.eql(u8, name, n)) return std.fmt.allocPrint(arena, "allocator: {s}", .{name}) catch name;
+    if (std.mem.startsWith(u8, name, "c_malloc.") or std.mem.startsWith(u8, name, "main.large_blocks") or std.mem.startsWith(u8, name, "main.allocImpl") or std.mem.startsWith(u8, name, "main.deallocImpl")) return std.fmt.allocPrint(arena, "allocator: {s}", .{name}) catch name;
+    if (std.mem.startsWith(u8, name, "perf.") or std.mem.startsWith(u8, name, "main.hostScope") or std.mem.startsWith(u8, name, "observation.")) return "roc-star measurement";
+    return name;
+}
+
 fn selfTime(arena: std.mem.Allocator, table: *const model.Table, c: *const Case) []const SelfPair {
     const frames = table.frames();
     const stacks_ = table.stacks();
@@ -2084,7 +2095,7 @@ fn selfTime(arena: std.mem.Allocator, table: *const model.Table, c: *const Case)
     for (c.cpu) |wt| {
         const st = stacks_[@intCast(wt[0])];
         if (st.len == 0) continue;
-        const e = self.getOrPut(arena, frames[st[st.len - 1]].name) catch continue;
+        const e = self.getOrPut(arena, hostLabel(arena, frames[st[st.len - 1]].name)) catch continue;
         if (!e.found_existing) e.value_ptr.* = 0;
         e.value_ptr.* += wt[1];
     }

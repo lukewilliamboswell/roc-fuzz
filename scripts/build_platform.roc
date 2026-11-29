@@ -282,8 +282,9 @@ build_libfuzzer! = |root, zig, ar, source, output, work, spec| {
 ##
 ## * Debug information records the absolute paths of Zig's installation, its
 ##   cache and the working directory, so nothing is compiled with it: `-g0` for
-##   C and C++, `-s` for the link that makes Zig build its runtimes, and
-##   `-fstrip` for the host.
+##   C and C++ and `-s` for the link that makes Zig build its runtimes. The
+##   host keeps its symbols and is built in a fixed directory instead; see
+##   `build_host!`.
 ## * Zig names an archive member after its cache path, which holds a hash of
 ##   those same directories and, for the host, a random one. `flatten_archive!`
 ##   renames members to their file names.
@@ -375,16 +376,76 @@ capture_combined! = |command| {
 	}
 }
 
+## The host keeps its symbol table, so profiles name the platform's own
+## functions (its allocator, its measurement code), and is still the same
+## bytes wherever it is built. Its debug information would record where the
+## sources, the caches and Zig's library are, and a random name in Zig's
+## cache, so it is removed: `llvm-objcopy --strip-debug` drops the debug
+## sections of every member and keeps the symbol table (Zig's own objcopy
+## reads only ELF). A Mach-O object keeps the addresses its other sections
+## had, which depend on the size of the debug sections, so Zig compiles in
+## one fixed directory, `host_build_dir`, holding a copy of the sources and
+## of Zig's library and the caches: the debug sections then have the same
+## size wherever the build runs.
+host_build_dir = "/tmp/roc-star-host-build"
+
 build_host! : Path, Script.Command, Cmd.Command, Path, Project.TargetSpec => Try({}, _)
 build_host! = |root, zig, ar, work, spec| {
 	directory = Project.Target.dir(spec.target, root)
 	Path.create_all!(directory)?
 	host = Path.join(directory, "libhost.a")
-	zig.run!(["build-lib", Path.to_os_str(Path.join(Path.join(root, "src"), "main.zig")), "-target", OsStr.from_str(spec.zig_target)].concat(["-O", "ReleaseFast", "-fPIC", "-fstrip", OsStr.from_str("-femit-bin=${Path.display(host)}"), "-fcompiler-rt", "-lc"]))?
+	fixed = Path.utf8(host_build_dir)
+	if Path.exists!(fixed)? {
+		Path.delete_all!(fixed)?
+	}
+	Path.create_all!(fixed)?
+	Path.copy_dir!(Path.join(root, "src"), Path.join(fixed, "src"))?
+	Path.copy_dir!(zig_lib_dir!(zig, work)?, Path.join(fixed, "zig-lib"))?
+	raw = Path.join(fixed, "libhost.a")
+	# Run in the fixed directory: the debug information records the
+	# working directory too.
+	_ = zig.capture!(["build-lib", "src/main.zig", "-target", OsStr.from_str(spec.zig_target)].concat(["-O", "ReleaseFast", "-fPIC", "-fno-strip", OsStr.from_str("-femit-bin=${Path.display(raw)}"), "-fcompiler-rt", "-lc", "--zig-lib-dir", OsStr.from_str("${host_build_dir}/zig-lib"), "--cache-dir", OsStr.from_str("${host_build_dir}/cache"), "--global-cache-dir", OsStr.from_str("${host_build_dir}/global-cache")]), fixed, [])?
 	if spec.target == Project.Target.Arm64Mac {
 		stack = Path.join(work, "macos_sancov.o")
 		zig.run!(["cc", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-g0", "-fPIC", "-c", Path.to_os_str(Path.join(Path.join(root, "src"), "macos_sancov.c")), "-o", Path.to_os_str(stack)]))?
-		ar.args([archive_flags, Path.to_os_str(host), Path.to_os_str(stack)]).call!()?
+		ar.args([archive_flags, Path.to_os_str(raw), Path.to_os_str(stack)]).call!()?
 	}
-	flatten_archive!(ar, host, work, "${Project.Target.name(spec.target)}-libhost.a")
+	flatten_archive!(ar, raw, work, "${Project.Target.name(spec.target)}-libhost.a")?
+	strip_debug_sections!(ar, raw, work)?
+	if Path.exists!(host)? {
+		Path.delete!(host)?
+	}
+	Path.copy!(raw, host)?
+	Path.delete_all!(fixed)
+}
+
+## Where Zig's standard library is, from `zig env`.
+zig_lib_dir! : Script.Command, Path => Try(Path, _)
+zig_lib_dir! = |zig, work| {
+	env = Str.from_utf8_lossy(Script.run_capture!(zig.base, ["env"], work, [])?)
+	after = Str.split_first(env, ".lib_dir = \"").map_err(|_| ZigEnvHasNoLibDir)?.after
+	Ok(Path.utf8(Str.split_first(after, "\"").map_err(|_| ZigEnvHasNoLibDir)?.before))
+}
+
+## Remove the debug sections of every member of an archive, keeping the
+## symbol table, and write the archive again in the same member order.
+strip_debug_sections! : Cmd.Command, Path, Path => Try({}, _)
+strip_debug_sections! = |ar, archive, work| {
+	objcopy = Script.command("llvm-objcopy")
+	members_dir = Path.join(work, "host-members")
+	if Path.exists!(members_dir)? {
+		Path.delete_all!(members_dir)?
+	}
+	Path.create_all!(members_dir)?
+	listed = Str.from_utf8_lossy(Script.run_capture!(ar, ["t", Path.to_os_str(archive)], work, [])?)
+	members = Str.split_on(listed, "\n").keep_if(|member| !member.is_empty())
+	_ = Script.run_capture!(ar, ["x", Path.to_os_str(archive)], members_dir, [])?
+	for member in members {
+		object = Path.join(members_dir, member)
+		stripped = Path.join(members_dir, "${member}.stripped")
+		_ = objcopy.capture!(["--strip-debug", Path.to_os_str(object), Path.to_os_str(stripped)], members_dir, [])?
+		Path.rename!(stripped, object)?
+	}
+	Path.delete!(archive)?
+	ar.args([archive_flags, Path.to_os_str(archive)].concat(members.map(|member| Path.to_os_str(Path.join(members_dir, member))))).call!()
 }

@@ -96,6 +96,18 @@ Linker inputs have an independent, content-addressed release cycle;
 update. This separation means a host or Roc source change does not rebuild large,
 stable runtime inputs. The builder uses `zig ar`.
 
+The host keeps its symbol table, so `bench` and `profile` name the platform's
+own functions, such as its allocator, and drops its debug information, which
+would record the paths of the sources, the caches and Zig's library: Zig
+compiles it with `-fno-strip` in the fixed directory `/tmp/roc-star-host-build`,
+holding copies of the sources and of Zig's library and the caches, and
+`llvm-objcopy --strip-debug` (from the `llvm` tool in `Blueprint.roc`) removes
+the debug sections from each member. Building in the fixed directory keeps the
+Mach-O sections' addresses the same wherever the build starts, so two builds
+from different checkouts give the same bytes. The host is about 8.2 MB for
+`arm64mac` and 9.2 MB for `x64musl`, and adds about 0.3 MB of symbols to a
+built executable.
+
 Repository examples use relative paths to the working-tree platform. Each
 release provides `roc-star-examples-VERSION.zip` with complete applications,
 supporting modules, the cases that describe them, and that release's exact

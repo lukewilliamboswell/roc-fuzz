@@ -420,8 +420,8 @@ const CodeRange = struct { lo: u64, hi: u64 };
 
 /// Builds non-overlapping function entries from symbols (with optional sizes),
 /// extra known function starts (Mach-O LC_FUNCTION_STARTS) and code ranges.
-/// A function start without a symbol (the host is built -fstrip, so its
-/// internal functions have none) gets a generated name instead of being
+/// A function start without a symbol (code built without symbols; the
+/// roc-star host keeps its own) gets a generated name instead of being
 /// silently attributed to the preceding symbol.
 fn buildSymEntries(a: Allocator, raw: []RawSym, extra_starts: []const u64, code: []const CodeRange) ![]const SymEntry {
     std.mem.sort(RawSym, raw, {}, struct {
