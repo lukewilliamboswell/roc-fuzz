@@ -59,6 +59,13 @@ quantity the cost depends on: items in a list, bytes of a document, rows of a
 table. To try other sizes without a rebuild, pass them on the command line
 (see <<Run a bench>>).
 
+The growth is fitted against the size you give, not against the input's
+bytes. When the input grows faster than the size, as nested indentation does
+(depth n takes about n² bytes), a cost linear in the bytes fits as super-linear
+in n. Make the size the quantity the cost should depend on, for example by
+building an input of n bytes, or read the growth against the bytes the
+`setup` produces.
+
 `Bench.scenario` is a workload with one fixed case and no size. Use it for a
 representative job, such as rendering one real document, where the question is
 where the time goes and not how it grows.
@@ -341,6 +348,9 @@ compared with the bench-summary.json the previous run left here (plain build the
   rates. Shares stay unbiased, only noisier.
 * Time is the figure that matters to a user and the least repeatable. Compare
   instructions to judge a change, and use time to confirm it.
+* A run includes the runner's entry into the measured region and its return,
+  about two hundred instructions: a `run` that only reads a field measures
+  205. Treat a few hundred instructions as the floor, not as the operation.
 
 Retired instructions and cycles are available on Apple Silicon macOS and on
 Linux x86-64 when the kernel permits access to hardware perf events. Linux
