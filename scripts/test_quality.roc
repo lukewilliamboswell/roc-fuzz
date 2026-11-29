@@ -17,6 +17,9 @@ main! = |_args| {
 	zig.run!(["test", "src/observation.zig", "-lc"])?
 	zig.run!(["test", "src/goals.zig", "-lc"])?
 	zig.run!(["test", "src/quality_runner.zig", "-lc"])?
+	# The report server: its HTTP checks, access token and child processes.
+	zig.run!(["test", "src/perf/bench_serve.zig", "-lc"])?
+	zig.run!(["test", "src/perf/report.zig", "-lc"])?
 	Env.with_temp_dir!(
 		|temporary| {
 			fixture = Path.join(temporary, "quality-runner-fixture")
