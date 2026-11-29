@@ -351,10 +351,7 @@ fn hostedScopeStart(label: abi.RocStr) callconv(.c) u64 {
     const len = bytes.len;
     @memcpy(copy[0..len], bytes);
     label.decref(&roc_host);
-    const id = engine.start(copy[0..len]) catch |err| observationFailure(err);
-    // Last, so the bench command's clocks start after the hook's own work.
-    if (bench_command.armed) bench_command.regionStart(copy[0..len], id);
-    return id;
+    return engine.start(copy[0..len]) catch |err| observationFailure(err);
 }
 
 fn hostedScopeFinish(id: u64) callconv(.c) abi.StarScope_finish {
@@ -371,9 +368,6 @@ fn hostedScopeFinish(id: u64) callconv(.c) abi.StarScope_finish {
 
 fn hostedPrepareReturnBox() callconv(.c) void {
     if (engine.depth == 0) invalidMetric(error.NoActiveScope);
-    // First, so the bench command's clocks stop before the hook's own work
-    // and before the result is boxed.
-    if (bench_command.measuring) bench_command.regionStop(engine.regions[engine.stack[engine.depth - 1]].id);
     const id = engine.regions[engine.stack[engine.depth - 1]].id;
     return_box.prepare(id) catch |err| invalidMetric(err);
 }
@@ -405,6 +399,55 @@ fn hostedCount(label: abi.RocStr, expected: u64) callconv(.c) void {
 fn hostedForbidden(label: abi.RocStr) callconv(.c) void {
     defer label.decref(&roc_host);
     engine.forbidden(label.asSlice()) catch |err| observationFailure(err);
+}
+
+// The measured region of a Bench run (platform/Bench.roc). Each hook does as
+// little as it can: `start` reads the clocks last and `stop` reads them first,
+// so what lies between them is the run and the call into it.
+
+/// Bench.input! (hosted): Box(a) => Box(a). The runner hands the input back
+/// unchanged; the compiler cannot see that it does, so it cannot fold a
+/// `setup` it could evaluate at build time into `run`.
+fn hostedBenchInput(value: abi.RocBox) callconv(.c) abi.RocBox {
+    return value;
+}
+
+/// Bench.start! (hosted): () => {}.
+fn hostedBenchStart() callconv(.c) void {
+    bench_command.regionStart();
+}
+
+/// Bench.stop! (hosted): () => {}.
+fn hostedBenchStop() callconv(.c) void {
+    bench_command.regionStop();
+}
+
+/// Bench.done! (hosted): Box(a) => Box(a). Receives the run's input and result
+/// after the clocks stopped and hands them back for Roc to release, so their
+/// release is outside the measurement and the result is used.
+fn hostedBenchDone(value: abi.RocBox) callconv(.c) abi.RocBox {
+    bench_command.regionDone();
+    return value;
+}
+
+/// Bench.wants_size! (hosted): () => Bool.
+fn hostedBenchWantsSize() callconv(.c) bool {
+    return bench_command.wants_size;
+}
+
+/// Bench.size! (hosted): List(U8) => {}. The encoded sizes `measure` read.
+fn hostedBenchSize(encoded: abi.RocListWith(u8, false)) callconv(.c) void {
+    defer encoded.decref(&roc_host);
+    bench_command.reportSize(encoded.items());
+}
+
+comptime {
+    @export(&hostedBenchInput, .{ .name = "roc_star_bench_input", .visibility = .hidden });
+    @export(&hostedBenchStart, .{ .name = "roc_star_bench_start", .visibility = .hidden });
+    @export(&hostedBenchStop, .{ .name = "roc_star_bench_stop", .visibility = .hidden });
+    @export(&hostedBenchDone, .{ .name = "roc_star_bench_done", .visibility = .hidden });
+    @export(&hostedBenchWantsSize, .{ .name = "roc_star_bench_wants_size", .visibility = .hidden });
+    @export(&hostedBenchSize, .{ .name = "roc_star_bench_size", .visibility = .hidden });
 }
 
 comptime {
@@ -557,23 +600,38 @@ fn loadGoals() void {
     const names = abi.roc_star_goals(heldTarget(), selected_target);
     defer names.deinit(&roc_host);
     for (names.items()) |name| {
-        // `Target.with_budget` declares budgets through the goal inventory
-        // under a reserved prefix; they are not goals.
-        if (perf_budget.parseDeclared(name.asSlice()) catch |err| budgetInventoryError(err, name.asSlice())) continue;
-        // `Bench` declares a workload's kind the same way.
-        if (std.mem.startsWith(u8, name.asSlice(), bench_command.reserved_prefix)) continue;
         _ = goal_tracker.declare(name.asSlice()) catch |err| goalInventoryError(err, name.asSlice());
     }
+    loadBudgets();
     perf.refresh();
 }
 
-fn budgetInventoryError(err: anyerror, name: []const u8) noreturn {
-    writeErr("roc-star: invalid budget declared by Target.with_budget: ");
-    writeErr(name);
-    writeErr(": ");
-    writeErr(@errorName(err));
-    writeErr("\n");
-    std.c._exit(2);
+/// The budgets `Target.with_budget` declared for the selected target.
+fn loadBudgets() void {
+    const declared = abi.roc_star_budgets(heldTarget(), selected_target);
+    defer declared.decref(&roc_host);
+    for (declared.items()) |b| {
+        const Tag = @TypeOf(b.tag);
+        const metric: perf_budget.Metric, const per_byte: bool = switch (b.tag) {
+            Tag.MaxInstructions => .{ .instructions, false },
+            Tag.MaxInstructionsPerByte => .{ .instructions, true },
+            Tag.MaxAllocs => .{ .allocs, false },
+            Tag.MaxAllocsPerByte => .{ .allocs, true },
+            Tag.MaxAllocBytes => .{ .alloc_bytes, false },
+            Tag.MaxAllocBytesPerByte => .{ .alloc_bytes, true },
+            Tag.MaxPeakLiveBytes => .{ .peak_live_bytes, false },
+            Tag.MaxReallocMovedBytes => .{ .realloc_moved_bytes, false },
+            Tag.MaxStackBytes => .{ .stack_bytes, false },
+        };
+        // Every payload is the U64 limit.
+        const limit = b.payload_max_instructions();
+        perf_budget.addDeclared(metric, per_byte, limit) catch |err| {
+            writeErr("roc-star: invalid budgets declared by Target.with_budget: ");
+            writeErr(@errorName(err));
+            writeErr("\n");
+            std.c._exit(2);
+        };
+    }
 }
 
 fn goalInventoryError(err: goals.Error, name: []const u8) noreturn {
@@ -717,16 +775,14 @@ fn dispatchProfile(argc: *c_int, argv: *[*][*:0]u8) void {
     });
 }
 
-/// The bench kind of a suite member: its goal inventory carries
-/// `roc-star-bench:workload` or `roc-star-bench:scenario` (platform/Bench.roc).
+/// The bench kind of a suite member, from its `kind` field; null for a
+/// property.
 fn benchKind(index: u64) ?bench_command.Kind {
-    const names = abi.roc_star_goals(heldTarget(), index);
-    defer names.deinit(&roc_host);
-    for (names.items()) |name| {
-        if (std.mem.eql(u8, name.asSlice(), bench_command.workload_goal)) return .workload;
-        if (std.mem.eql(u8, name.asSlice(), bench_command.scenario_goal)) return .scenario;
-    }
-    return null;
+    return switch (abi.roc_star_kind(heldTarget(), index)) {
+        .property => null,
+        .workload => .workload,
+        .scenario => .scenario,
+    };
 }
 
 fn benchTargetCount() u64 {
@@ -739,17 +795,38 @@ fn benchName(allocator: std.mem.Allocator, index: u64) []const u8 {
     return allocator.dupe(u8, name.asSlice()) catch outOfMemory();
 }
 
-fn benchGoals(allocator: std.mem.Allocator, index: u64) []const []const u8 {
-    const names = abi.roc_star_goals(heldTarget(), index);
-    defer names.deinit(&roc_host);
-    const out = allocator.alloc([]const u8, names.items().len) catch outOfMemory();
-    for (names.items(), 0..) |name, i| out[i] = allocator.dupe(u8, name.asSlice()) catch outOfMemory();
-    return out;
+/// A workload's plan: its encoded cases, its growth ceiling and what its
+/// growth is fitted against, copied out of Roc.
+fn benchPlan(allocator: std.mem.Allocator, index: u64) bench_command.Plan {
+    const plan = abi.roc_star_plan(heldTarget(), index);
+    defer plan.decref(&roc_host);
+    const cases = allocator.alloc([]const u8, plan.cases.items().len) catch outOfMemory();
+    for (plan.cases.items(), 0..) |case, i| {
+        cases[i] = allocator.dupe(u8, case.items()) catch outOfMemory();
+    }
+    const G = @TypeOf(plan.max_growth.tag);
+    const ceiling: ?bench_command.Ceiling = switch (plan.max_growth.tag) {
+        G.Unlimited => null,
+        G.Constant => .{ .shape = .constant },
+        G.Logarithmic => .{ .shape = .logarithmic },
+        G.Linear => .{ .shape = .linear },
+        G.NLogN => .{ .shape = .n_log_n },
+        G.Quadratic => .{ .shape = .quadratic },
+        G.Cubic => .{ .shape = .cubic },
+        G.Power => .{ .shape = .power, .power = plan.max_growth.payload_power() },
+        G.Exponential => .{ .shape = .exponential },
+    };
+    const M = @TypeOf(plan.measure);
+    return .{ .cases = cases, .max_growth = ceiling, .measure = switch (plan.measure) {
+        M.case => .case,
+        M.input => .input,
+        M.output => .output,
+    } };
 }
 
-fn benchExamples(allocator: std.mem.Allocator, index: u64) anyerror![]const quality.Example {
-    selected_target = index;
-    return prepareExamples(allocator);
+/// One run of an empty workload through the same measured region.
+fn benchFloorRun() void {
+    _ = abi.roc_star_bench_floor();
 }
 
 /// `TARGET bench ...` runs before target selection: it runs every workload
@@ -770,8 +847,9 @@ fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
     bench_command.run(count, argv.*, .{
         .target_count = &benchTargetCount,
         .name = &benchName,
-        .goals = &benchGoals,
-        .examples = &benchExamples,
+        .kind = &benchKind,
+        .plan = &benchPlan,
+        .floor_run = &benchFloorRun,
         .held_target = &heldTarget,
         .reset = &profileReset,
         .make_input = &makeInput,
@@ -876,8 +954,9 @@ fn printHelp() void {
         \\  TARGET profile [PATH...] [--time=SECONDS] [--iterations=N] [--output=DIR] [--interval-us=N] [--serve]
         \\                                     profile CPU, allocations and coverage over examples and a corpus
         \\  TARGET cost [PATH...] [--runs=N]   measure the cost of saved inputs (default .roc-star/worst)
-        \\  TARGET bench [WORKLOAD...] [--time=SECONDS] [--output=DIR] [--serve]
-        \\                                     measure Bench workloads: per-case statistics, profiles, growth
+        \\  TARGET bench [WORKLOAD...] [--time=SECONDS] [--sizes=...] [--list] [--fail-on=...] [--output=DIR] [--serve]
+        \\                                     measure Bench workloads: per-case statistics, profiles, growth;
+        \\                                     exit 1 when a cost grows faster than its declared max_growth
         \\                                     (profile, bench --serve [--port=N] [--no-open]: then serve the
         \\                                     interactive report on 127.0.0.1; bench re-runs workloads from it)
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls

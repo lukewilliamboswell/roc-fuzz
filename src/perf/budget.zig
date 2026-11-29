@@ -7,9 +7,8 @@
 //! * command-line limits, `--max-METRIC=N` and `--max-METRIC-per-byte=N`,
 //!   which reach every worker process through the `ROC_STAR_PERF`
 //!   environment variable (see search.zig `configure`);
-//! * `Target.with_budget` in Roc, which travels to the host through the goal
-//!   inventory as names with the reserved prefix `roc-star-budget:` (no
-//!   change to the generated ABI; see `parseDeclared`).
+//! * `Target.with_budget` in Roc, which the host reads from the target's
+//!   `budgets` field (`roc_star_budgets`; see `addDeclared`).
 //!
 //! A per-byte budget divides the cost by `max(input length, floor)`, so a tiny
 //! input is not judged on fixed per-call overhead alone.
@@ -19,7 +18,6 @@ const metrics = @import("search.zig");
 
 pub const Metric = metrics.Metric;
 pub const max_budgets = 32;
-pub const declared_prefix = "roc-star-budget:";
 
 pub const Source = enum { command_line, declared };
 
@@ -86,17 +84,14 @@ pub fn parseFlag(arg: []const u8) !bool {
     return true;
 }
 
-/// A goal-inventory name declared by `Target.with_budget`. Returns false for
-/// an ordinary goal. Command-line budgets parsed earlier win over declared
+/// A budget declared by `Target.with_budget`, read through the target's
+/// `budgets` field. Command-line budgets parsed earlier win over declared
 /// ones for the same quantity.
-pub fn parseDeclared(name: []const u8) !bool {
-    if (!std.mem.startsWith(u8, name, declared_prefix)) return false;
-    const b = try parseSpec(name[declared_prefix.len..], .declared);
+pub fn addDeclared(metric: Metric, per_byte: bool, limit: u64) !void {
     for (list[0..count]) |existing| {
-        if (existing.metric == b.metric and existing.per_byte == b.per_byte and existing.source == .command_line) return true;
+        if (existing.metric == metric and existing.per_byte == per_byte and existing.source == .command_line) return;
     }
-    try add(b);
-    return true;
+    try add(.{ .metric = metric, .per_byte = per_byte, .limit = limit, .source = .declared });
 }
 
 pub fn value(b: Budget, costs: metrics.Costs, length: usize) f64 {
@@ -168,9 +163,9 @@ test "budget flags parse, replace and describe" {
     try std.testing.expect(try parseFlag("--max-allocs=50"));
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectEqual(@as(u64, 50), list[1].limit);
-    try std.testing.expect(try parseDeclared("roc-star-budget:max-allocs=7"));
+    try addDeclared(.allocs, false, 7);
     try std.testing.expectEqual(@as(u64, 50), list[1].limit);
-    try std.testing.expect(try parseDeclared("roc-star-budget:max-stack-bytes=4096"));
+    try addDeclared(.stack_bytes, false, 4096);
     try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expectError(error.UnknownBudgetMetric, parseFlag("--max-bogus=1"));
     count = 0;

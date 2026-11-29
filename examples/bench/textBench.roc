@@ -67,14 +67,34 @@ target = Star.suite([
 	}),
 	Bench.workload({
 		name: "split and join fields",
-		sizes: [256, 1024, 4096, 16384],
+		cases: [256, 1024, 4096, 16384],
 		setup: |n| fields(n),
 		run: |text| Str.join_with(text.split_on(","), ","),
 	}),
 	Bench.workload({
 		name: "dict from list then iterate",
-		sizes: [256, 1024, 4096, 16384],
+		cases: [256, 1024, 4096, 16384],
 		setup: |n| entries(n),
 		run: |pairs| Dict.from_iter(Dict.iter(Dict.from_list(pairs))),
 	}),
+	# Four instances of every size, each with keys in another order: the
+	# figure of a size is its median instance, reported with their spread.
+	Bench.workload({
+		name: "dict from shuffled keys",
+		cases: Bench.seeded([256, 1024, 4096, 16384], 4),
+		setup: |c| shuffled(c.size, c.seed),
+		run: |pairs| Dict.from_list(pairs).len(),
+	}),
 ])
+
+## `n` entries with distinct keys in an order that depends on `seed`.
+shuffled : U64, U64 -> List((U64, U64))
+shuffled = |n, seed| {
+	var $out = List.with_capacity(n)
+	var $i = 0
+	while $i < n {
+		$out = $out.append((($i * 2654435761 + seed * 40503) % 1000000007, $i))
+		$i = $i + 1
+	}
+	$out
+}

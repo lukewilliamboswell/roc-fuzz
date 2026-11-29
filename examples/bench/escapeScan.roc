@@ -52,7 +52,10 @@ escapes = |pairs| {
 
 target = Bench.workload({
 	name: "scan escapes",
-	sizes: [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384],
+	cases: [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384],
 	setup: |pairs| escapes(pairs),
 	run: |doc| scan(doc),
+	# A scan is one pass over the document. The planted bug makes it
+	# quadratic, so `bench` reports it over this ceiling and exits with 1.
+	max_growth: Linear,
 })

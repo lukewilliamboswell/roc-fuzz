@@ -101,13 +101,13 @@ target = Star.suite([
 	Model.walk_target({ name: "queue", machine, examples: [Model.walk_example(machine, { name: "every goal", revision: "1", trace: tour })] }),
 	Bench.workload({
 		name: "fill then drain",
-		sizes: [250, 500, 1000, 2000, 4000, 8000],
+		cases: [250, 500, 1000, 2000, 4000, 8000],
 		setup: |n| n,
 		run: |n| fill_and_drain(n),
 	}),
 	Bench.workload({
 		name: "steady state",
-		sizes: [250, 500, 1000, 2000, 4000, 8000],
+		cases: [250, 500, 1000, 2000, 4000, 8000],
 		setup: |n| { queue: prefilled(n), n },
 		run: |input| steady(input.queue, input.n),
 	}),

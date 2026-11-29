@@ -41,7 +41,7 @@ bump = |list| {
 target = Star.suite([
 	Bench.workload({
 		name: "read the title",
-		sizes: [250, 500, 1000, 2000, 4000],
+		cases: [250, 500, 1000, 2000, 4000],
 		setup: |n| doc(n),
 		run: |d| title(d),
 	}),
@@ -49,14 +49,14 @@ target = Star.suite([
 	# list: one allocation of the whole list per run.
 	Bench.workload({
 		name: "bump a shared list",
-		sizes: [1000, 2000, 4000, 8000, 16000],
+		cases: [1000, 2000, 4000, 8000, 16000],
 		setup: |n| List.repeat(1, n),
 		run: |list| bump(list),
 	}),
 	# `update` owns its input, so every `set` is in place: no allocation.
 	Bench.in_place({
 		name: "bump an owned list",
-		sizes: [1000, 2000, 4000, 8000, 16000],
+		cases: [1000, 2000, 4000, 8000, 16000],
 		setup: |n| List.repeat(1, n),
 		update: |list| bump(list),
 	}),

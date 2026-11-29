@@ -5,14 +5,48 @@
 ## or `Bench` constructor, or `Star.suite`, and expose it as `target`. The
 ## methods here define the small byte-oriented ABI consumed by the embedded
 ## runner.
-Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) }, goals : () -> List(Str) }), Targets(List(Target))].{
+Target := [Target({ name : Str, kind : Target.Kind, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) }, goals : () -> List(Str), budgets : List(Target.Budget), plan : () -> Target.Plan }), Targets(List(Target))].{
 
-	## Construct a target from low-level runner callbacks.
+	## What a target is for. The correctness commands (`check`, `explore` and
+	## the others) run a `Property`; `bench` measures a `Workload` or a
+	## `Scenario`, and the correctness commands skip it.
+	Kind : [Property, Workload, Scenario]
+
+	## A limit on what one kept input of a property may cost; see
+	## [`with_budget`](#Target.with_budget).
+	Budget : [MaxInstructions(U64), MaxInstructionsPerByte(U64), MaxAllocs(U64), MaxAllocsPerByte(U64), MaxAllocBytes(U64), MaxAllocBytesPerByte(U64), MaxPeakLiveBytes(U64), MaxReallocMovedBytes(U64), MaxStackBytes(U64)]
+
+	## The fastest a workload's cost may grow: one of the shapes `bench`
+	## reports, from the slowest to the fastest (`Power(k)` is `n^k`), or
+	## `Unlimited`, the default, for no ceiling.
+	Growth : [Constant, Logarithmic, Linear, NLogN, Quadratic, Cubic, Power(F64), Exponential, Unlimited]
+
+	## What `bench` reads from a workload: its cases, each encoded with the
+	## platform's binary codec; the growth its cost may not exceed; and what
+	## the growth is fitted against (`Case`: the case's parameters; `Input`
+	## or `Output`: the sizes its `measure` reports).
+	Plan : { cases : List(List(U8)), max_growth : Target.Growth, measure : [Case, Input, Output] }
+
+	## Construct a property from low-level runner callbacks.
 	##
 	## `run!` returns zero for a kept input and a non-zero status for a rejected
 	## input. Failures should use `crash` or `expect` rather than status codes.
 	new : { name : Str, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) } } -> Target
-	new = |inner| Target({ name: inner.name, run!: inner.run!, show: inner.show, example_count: inner.example_count, example: inner.example, goals: || [] })
+	new = |inner| Target({ name: inner.name, kind: Property, run!: inner.run!, show: inner.show, example_count: inner.example_count, example: inner.example, goals: || [], budgets: [], plan: || no_plan })
+
+	## Construct a workload or scenario from low-level runner callbacks.
+	## Prefer the `Bench` constructors. `run!` receives one case of `plan`,
+	## encoded, and runs it once through the measured region of `Bench`.
+	new_bench : { name : Str, kind : [Workload, Scenario], run! : List(U8) => U8, plan : () -> Target.Plan } -> Target
+	new_bench = |inner| {
+		label = inner.name
+		purpose : Target.Kind
+		purpose = match inner.kind {
+			Workload => Workload
+			Scenario => Scenario
+		}
+		Target({ name: label, kind: purpose, run!: inner.run!, show: |_| label, example_count: || 0, example: |_| crash "a bench target has no examples; its cases are in its plan", goals: || [], budgets: [], plan: inner.plan })
+	}
 
 	## Declare goals: named events that some kept input of a campaign must
 	## reach. An input reaches a goal by recording an event of that name with
@@ -66,35 +100,34 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 	## judged on the minimum of five runs; every other quantity is exact. A
 	## per-byte budget divides by the input length, or by 32 for a shorter
 	## input. A command-line `--max-...` option for the same quantity replaces
-	## the declared one for that run.
-	##
-	## The budgets travel to the runner in the goal inventory under the
-	## reserved prefix `roc-star-budget:`; they are not goals.
-	with_budget : Target, List([MaxInstructions(U64), MaxInstructionsPerByte(U64), MaxAllocs(U64), MaxAllocsPerByte(U64), MaxAllocBytes(U64), MaxAllocBytesPerByte(U64), MaxPeakLiveBytes(U64), MaxReallocMovedBytes(U64), MaxStackBytes(U64)]) -> Target
-	with_budget = |value, budgets| {
-		names = budgets.map(
-			|b| {
-				spec = match b {
-					MaxInstructions(n) => "max-instructions=${n.to_str()}"
-					MaxInstructionsPerByte(n) => "max-instructions-per-byte=${n.to_str()}"
-					MaxAllocs(n) => "max-allocs=${n.to_str()}"
-					MaxAllocsPerByte(n) => "max-allocs-per-byte=${n.to_str()}"
-					MaxAllocBytes(n) => "max-alloc-bytes=${n.to_str()}"
-					MaxAllocBytesPerByte(n) => "max-alloc-bytes-per-byte=${n.to_str()}"
-					MaxPeakLiveBytes(n) => "max-peak-live-bytes=${n.to_str()}"
-					MaxReallocMovedBytes(n) => "max-realloc-moved-bytes=${n.to_str()}"
-					MaxStackBytes(n) => "max-stack-bytes=${n.to_str()}"
-				}
-				"roc-star-budget:${spec}"
-			},
-		)
-		match value {
-			Target(inner) => {
-				declared = inner.goals
-				Target({ ..inner, goals: || declared().concat(names) })
-			}
-			Targets(_) => crash "declare budgets on each member before combining them with Star.suite"
-		}
+	## the declared one for that run. Calling this again adds to the budgets
+	## already declared, and a later budget for a quantity replaces an earlier
+	## one.
+	with_budget : Target, List(Target.Budget) -> Target
+	with_budget = |value, declared| match value {
+		Target(inner) => Target({ ..inner, budgets: inner.budgets.concat(declared) })
+		Targets(_) => crash "declare budgets on each member before combining them with Star.suite"
+	}
+
+	## The budgets this target declares, in declaration order.
+	budgets : Target -> List(Target.Budget)
+	budgets = |value| match value {
+		Target(inner) => inner.budgets
+		Targets(_) => crash "select a suite member before using its bridge callbacks"
+	}
+
+	## What this target is for.
+	kind : Target -> Target.Kind
+	kind = |value| match value {
+		Target(inner) => inner.kind
+		Targets(_) => crash "select a suite member before using its bridge callbacks"
+	}
+
+	## A `Bench` target's cases and settings; no cases for a property.
+	plan : Target -> Target.Plan
+	plan = |value| match value {
+		Target(inner) => (inner.plan)()
+		Targets(_) => crash "select a suite member before using its bridge callbacks"
 	}
 
 	## The goals this target declares, in declaration order.
@@ -181,3 +214,6 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 		Targets(_) => crash "select a suite member before using its bridge callbacks"
 	}
 }
+
+no_plan : Target.Plan
+no_plan = { cases: [], max_growth: Unlimited, measure: Case }

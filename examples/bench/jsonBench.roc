@@ -51,13 +51,29 @@ target = Star.suite([
 	}),
 	Bench.workload({
 		name: "encode and parse numbers",
-		sizes: [100, 200, 400, 800, 1600, 3200, 6400],
+		cases: [100, 200, 400, 800, 1600, 3200, 6400],
 		setup: |n| numbers(n),
 		run: |values| encode_and_parse(values),
+		# A ceiling for CI: `bench` exits with 1 if this ever grows faster.
+		max_growth: Linear,
+	}),
+	# The numbers' texts get longer with n, so the cost of parsing is fitted
+	# against the bytes of the document rather than the count of numbers.
+	Bench.workload({
+		name: "parse numbers by bytes",
+		cases: [100, 200, 400, 800, 1600, 3200, 6400],
+		setup: |n| Json.to_str(numbers(n)),
+		run: |text| {
+			parsed : Try(List(U64), _)
+			parsed = Json.parse(text)
+			parsed
+		},
+		measure: Bench.input(|text| { bytes: text.count_utf8_bytes() }),
+		max_growth: Linear,
 	}),
 	Bench.workload({
 		name: "encode numbers",
-		sizes: [100, 400, 1600, 6400],
+		cases: [100, 400, 1600, 6400],
 		setup: |n| numbers(n),
 		run: |values| Json.to_str(values),
 	}),

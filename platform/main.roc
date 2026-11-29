@@ -15,11 +15,15 @@ platform "roc-star"
 	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Star, Target]
 	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
 	provides {
+		"roc_star_bench_floor": bench_floor_for_host!,
+		"roc_star_budgets": budgets_for_host,
 		"roc_star_build": build_for_host,
 		"roc_star_example": example_for_host,
 		"roc_star_example_count": example_count_for_host,
 		"roc_star_goals": goals_for_host,
+		"roc_star_kind": kind_for_host,
 		"roc_star_name": name_for_host,
+		"roc_star_plan": plan_for_host,
 		"roc_star_run": run_for_host!,
 		"roc_star_show": show_for_host,
 		"roc_star_target_count": target_count_for_host,
@@ -27,6 +31,12 @@ platform "roc-star"
 	hosted {
 		"roc_star_alloc_count": Star.alloc_count!,
 		"roc_star_before": Star.before!,
+		"roc_star_bench_done": Bench.done!,
+		"roc_star_bench_input": Bench.input!,
+		"roc_star_bench_size": Bench.size!,
+		"roc_star_bench_start": Bench.start!,
+		"roc_star_bench_stop": Bench.stop!,
+		"roc_star_bench_wants_size": Bench.wants_size!,
 		"roc_star_count": Star.count!,
 		"roc_star_dealloc_count": Star.dealloc_count!,
 		"roc_star_forbidden": Star.forbidden!,
@@ -82,3 +92,15 @@ run_for_host! = |built, index, input| selected(built, index).run!(input)
 
 show_for_host : Box(Target), U64, List(U8) -> Str
 show_for_host = |built, index, input| selected(built, index).show(input)
+
+kind_for_host : Box(Target), U64 -> Target.Kind
+kind_for_host = |built, index| selected(built, index).kind()
+
+budgets_for_host : Box(Target), U64 -> List(Target.Budget)
+budgets_for_host = |built, index| selected(built, index).budgets()
+
+plan_for_host : Box(Target), U64 -> Target.Plan
+plan_for_host = |built, index| selected(built, index).plan()
+
+bench_floor_for_host! : () => U8
+bench_floor_for_host! = || Bench.empty_run!()
