@@ -1015,7 +1015,8 @@ fn failureWords(arena: std.mem.Allocator, stderr_text: []const u8, status: u32) 
     }
     const text = reason orelse last orelse return how;
     const capped = if (text.len > 400) text[0..400] else text;
-    return std.fmt.allocPrint(arena, "{s} ({s})", .{ capped, how }) catch capped;
+    const where: []const u8 = if (std.mem.indexOf(u8, stderr_text, " (in setup)") != null) "in setup: " else if (std.mem.indexOf(u8, stderr_text, " (in run)") != null) "in run: " else "";
+    return std.fmt.allocPrint(arena, "{s}{s} ({s})", .{ where, capped, how }) catch capped;
 }
 
 // ---------------------------------------------------------------------------
@@ -2320,7 +2321,14 @@ fn writeFolded(arena: std.mem.Allocator, table: *const model.Table, path: []cons
     var buf: std.ArrayList(u8) = .empty;
     const frames = table.frames();
     for (weights) |wt| {
-        const st = table.stacks()[@intCast(wt[0])];
+        const full = table.stacks()[@intCast(wt[0])];
+        // The platform's own frames above the workload (`Bench.workload!`,
+        // `Target`, the entry point) are the same in every stack: leave
+        // them out, keeping at least the innermost frame.
+        var skip: usize = 0;
+        while (skip + 1 < full.len and frames[full[skip]].kind != .roc and frames[full[skip]].kind != .builtin) skip += 1;
+        while (skip + 1 < full.len and isHarness(frames[full[skip]].name, frames[full[skip]].module)) skip += 1;
+        const st = full[skip..];
         for (st, 0..) |fid, i| {
             if (i > 0) try buf.append(arena, ';');
             for (frames[fid].name) |ch| try buf.append(arena, if (ch == ';' or ch == ' ' or ch == '\n') '_' else ch);

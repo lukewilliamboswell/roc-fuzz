@@ -126,10 +126,13 @@ per workload when their sizes mean different things:
 ./queue-bench bench 'steady state' --sizes=500,1000,2000,4000,8000,16000
 ----
 
-Each case runs in a process of its own. A case that crashes, fails an
-`expect` or runs out of memory is reported as `FAILED` with its message, the
-other cases and workloads still run, the report is written, and `bench` exits
-with status 1. A case that runs longer than `--timeout=SECONDS` (by default
+Each case runs in a process of its own. A case that crashes (a `crash`, a
+failed safety check such as an integer overflow, a stack overflow) or runs out
+of memory is reported as `FAILED` with its message and whether it failed in
+`setup` or in `run`, the other cases and workloads still run, the report is
+written, and `bench` exits with status 1. An inline `expect` does not fail a
+case: `roc build` leaves inline expects out of the executable, with or without
+`--debug`. A case that runs longer than `--timeout=SECONDS` (by default
 ten times what the passes ask for, at least five minutes) or whose process
 holds more than `--memory-limit=MB` (by default half the machine's memory) is
 killed and reported the same way, and a crash by a signal is named, such as a

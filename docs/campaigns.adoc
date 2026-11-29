@@ -90,6 +90,11 @@ stable corpus directory across campaigns:
 TARGET run quality/corpus/my-target --time=3600 --max-input-size=4096
 ----
 
+The campaign writes every new input it keeps into that directory, thousands
+in an hour. Point it at a directory under version control only when you mean
+to commit what it finds; otherwise use one under `.roc-star/` or a CI cache,
+and keep the seeds you want in a separate, reviewed directory.
+
 Declare a few small `Fuzz.example` values that reach meaningfully different
 behavior; they become encoded corpus seeds that the fuzzer can mutate. Use
 `Fuzz.saved` for original entropy or encoded witnesses. Both forms reach the
@@ -112,7 +117,9 @@ control. Use a deliberate directory such as `fuzz/corpus/<target>/`,
 document why each seed matters, and replay it in tests. Generated
 `.roc-star/` directories are ignored at every depth; keep evolving
 campaign corpora in local storage or CI caches, and preserve findings as
-CI artifacts until reduced to regressions. Run them after code changes
+CI artifacts until reduced to regressions. `.roc-star/` grows quickly
+during exploration (a gigabyte or more in minutes of fuzzing a large target):
+delete old runs under `.roc-star/reports/` and reduce corpora you keep. Run them after code changes
 so the target does not silently stop compiling or exercising the
 intended behavior.
 

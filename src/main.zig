@@ -499,7 +499,7 @@ fn finishRocFailure() noreturn {
         // case failed and goes on.
         writeErr("[roc-star bench] the case that failed: ");
         writeErr(name);
-        writeErr("\n");
+        writeErr(if (bench_command.measuring) " (in run)\n" else " (in setup)\n");
         std.c._exit(1);
     }
     if (profile_command.current_name) |name| {
@@ -1117,6 +1117,12 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
             if (benchKind(@intCast(index)) != null) continue;
             properties += 1;
             only = @intCast(index);
+        }
+        if (properties == 0 and output >= 2 and !std.mem.startsWith(u8, std.mem.span(argv.*[1]), "-")) {
+            writeOut("nothing to check: every member of this suite is a Bench workload; measure them with ");
+            writeOut(executable_name);
+            writeOut(" bench\n");
+            std.c._exit(0);
         }
         if (properties == 1) {
             const name = abi.roc_star_name(heldTarget(), only.?);
