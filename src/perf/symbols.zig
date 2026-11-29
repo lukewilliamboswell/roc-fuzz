@@ -178,6 +178,25 @@ pub const Symbolizer = struct {
         return 0;
     }
 
+    /// The module whose file declares the function named `name`, when that
+    /// is not `module`: the debug entry names code of `module` after a
+    /// function of another file (merged identical procedures, or code
+    /// inlined without an inline record). "" when there is none.
+    /// Seen in roc-parser: `skip_ws_and_comments`, declared in JsonValue,
+    /// over lines of Parser.
+    pub fn declaredElsewhere(self: *const Symbolizer, name: []const u8, module: []const u8) []const u8 {
+        var other: []const u8 = "";
+        for (self.dwarf.funcs) |f| {
+            if (f.anonymous or f.module.len == 0 or !std.mem.eql(u8, f.display, name)) continue;
+            if (std.mem.eql(u8, f.module, module)) return "";
+            other = f.module;
+        }
+        // Builtin code is inlined into every module without a record, and
+        // a module's code into a builtin it calls: neither is shared code.
+        if (std.mem.eql(u8, other, "Builtin") or std.mem.eql(u8, module, "Builtin")) return "";
+        return other;
+    }
+
     /// Line-table rows for Roc code, sorted by address (for line coverage).
     /// A row covers [pc, next row's pc); rows with line 0 mark compiler
     /// generated code with no source line.

@@ -296,6 +296,12 @@ pub const Table = struct {
         return sym.declLine(name, module);
     }
 
+    /// See `Symbolizer.declaredElsewhere`.
+    pub fn declaredElsewhere(self: *const Table, name: []const u8, module: []const u8) []const u8 {
+        const sym = self.builder.symbolizer orelse return "";
+        return sym.declaredElsewhere(name, module);
+    }
+
     pub fn frameKind(f: FrameKey) []const u8 {
         return if (f.instrumentation) "instrumentation" else @tagName(f.kind);
     }
