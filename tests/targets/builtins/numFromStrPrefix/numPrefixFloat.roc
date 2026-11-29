@@ -13,9 +13,6 @@ import Prefix
 ## the special words may parse to a non-finite value. The split, maximality,
 ## Str/List(U8) agreement, zero-allocation, round-trip, and leak properties
 ## are the same as for integers.
-generator : Fuzz.Generator(Prefix.Case)
-generator = Prefix.case_generator
-
 ## Floats are compared by their bits, so NaN payloads and signed zeros count.
 f32_bits : F32 -> Str
 f32_bits = |v| v.to_bits().to_str()
@@ -38,7 +35,9 @@ test! = |case| {
 target = Fuzz.target_with!({
 	examples: [],
 	name: "numPrefixFloat",
-	generator,
+	# Not a top-level alias: nightly-2026-11-27-f79ae91 panics when an app
+	# constant re-exports an imported record-builder generator.
+	generator: Prefix.case_generator,
 	test!,
 	show: Prefix.show_case,
 })
