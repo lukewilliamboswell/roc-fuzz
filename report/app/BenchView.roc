@@ -98,12 +98,17 @@ BenchView := [].{
 		{ ..p, cards }
 	}
 
-	## "24.8x less", "1.3x more" or "same" (within 1%).
-	ratio_words : F64, F64 -> Str
-	ratio_words = |before, after|
+	## How much a metric may move between runs of unchanged code: time by a
+	## few percent, instructions by a fraction of one; the rest are exact.
+	noise : Str -> F64
+	noise = |k| if (k == "ns" or k == "cycles") 0.03 else if (k == "instructions") 0.005 else 0.001
+
+	## "24.8x less", "1.3x more", or "same" within the metric's noise.
+	ratio_words : Str, F64, F64 -> Str
+	ratio_words = |k, before, after|
 		if before <= 0 or after <= 0 {
 			"–"
-		} else if (after - before).abs() <= 0.01 * before {
+		} else if (after - before).abs() <= BenchView.noise(k) * before {
 			"same"
 		} else if after < before {
 			"${BenchView.times(before / after)} less"
@@ -112,29 +117,31 @@ BenchView := [].{
 		}
 
 	times : F64 -> Str
-	times = |r| "${Fmt.fixed(r, if (r >= 10) 0 else 1)}x"
+	times = |r| "${Fmt.fixed(r, if (r >= 10) 0 else if (r < 1.1) 2 else 1)}x"
 
 	## What a re-run changed: per size both runs measured, the headline
-	## metrics before and after; the sizes only one of them has; the growth
-	## exponents before and after.
+	## metrics before and after (sizes where nothing moved beyond noise share
+	## one line); the sizes only one of them has; the growth exponents.
 	change_lines : Bench.Workload, Bench.Workload -> List(Str)
 	change_lines = |before, after| {
 		keys = ["instructions", "ns", "alloc_bytes"]
 		same_case = |a, b| if (a.sized and b.sized) a.size == b.size else a.label == b.label
-		per_case = after.cases.keep_oks(
+		compared = after.cases.keep_oks(
 			|c| match before.cases.find_first(|b| same_case(b, c)) {
 				Ok(b) => {
 					parts = keys.keep_oks(
 						|k| match (Bench.stat(b, k), Bench.stat(c, k)) {
-							(Ok(x), Ok(y)) => Ok("${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${BenchView.ratio_words(x.median, y.median)})")
+							(Ok(x), Ok(y)) => Ok({ text: "${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${BenchView.ratio_words(k, x.median, y.median)})", same: BenchView.ratio_words(k, x.median, y.median) == "same" })
 							_ => Err(Missing)
 						},
 					)
-					if (parts.is_empty()) Err(Missing) else Ok("${BenchView.case_label(c)}: ${Str.join_with(parts, "; ")}")
+					if (parts.is_empty()) Err(Missing) else Ok({ label: BenchView.case_label(c), same: parts.all(|x| x.same), text: "${BenchView.case_label(c)}: ${Str.join_with(parts.map(|x| x.text), "; ")}" })
 				}
 				Err(_) => Err(Missing)
 			},
 		)
+		steady = compared.keep_if(|x| x.same).map(|x| x.label)
+		per_case = compared.keep_if(|x| !x.same).map(|x| x.text).concat(if (steady.is_empty()) [] else ["unchanged within noise: ${Str.join_with(steady, ", ")}"])
 		new_sizes = after.cases.keep_if(|c| !before.cases.any(|b| same_case(b, c))).map(BenchView.case_label)
 		dropped = before.cases.keep_if(|b| !after.cases.any(|c| same_case(b, c))).map(BenchView.case_label)
 		added = if (new_sizes.is_empty()) [] else ["new: ${Str.join_with(new_sizes, ", ")}"]

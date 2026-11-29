@@ -374,7 +374,7 @@ fn finish(s: *Server, r: *Run) void {
     } else if (exists(s.gpa, report) and (r.job.succeeded() or !r.job.timed_out)) {
         // A report was written: cases that failed are in it, as failed.
         r.state = .done;
-        if (!r.job.succeeded()) r.message = std.fmt.allocPrint(s.gpa, "the target wrote its report and then ended with {s}", .{r.job.outcome(&buf)}) catch "";
+        if (!r.job.succeeded()) r.message = std.fmt.allocPrint(s.gpa, "the target wrote its report and then {s}", .{r.job.outcome(&buf)}) catch "";
     } else {
         r.state = .failed;
         const last = lastLine(r.job.out.items);

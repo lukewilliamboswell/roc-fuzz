@@ -220,13 +220,14 @@ pub const Job = struct {
         return std.c.W.IFEXITED(s) and std.c.W.EXITSTATUS(s) == 0;
     }
 
-    /// How the child ended, in words: "exit status 2", "killed by signal 11".
+    /// How the child ended, after "the target": "exited with status 2",
+    /// "was killed by signal 11".
     pub fn outcome(self: *const Job, buf: []u8) []const u8 {
-        if (self.cancelled) return "cancelled";
-        if (self.timed_out) return "stopped at its deadline";
-        const s = self.status orelse return "running";
-        if (std.c.W.IFEXITED(s)) return std.fmt.bufPrint(buf, "exit status {d}", .{std.c.W.EXITSTATUS(s)}) catch "exited";
-        if (std.c.W.IFSIGNALED(s)) return std.fmt.bufPrint(buf, "killed by signal {d}", .{@backingInt(std.c.W.TERMSIG(s))}) catch "killed";
+        if (self.cancelled) return "was cancelled";
+        if (self.timed_out) return "was stopped at its deadline";
+        const s = self.status orelse return "is running";
+        if (std.c.W.IFEXITED(s)) return std.fmt.bufPrint(buf, "exited with status {d}", .{std.c.W.EXITSTATUS(s)}) catch "exited";
+        if (std.c.W.IFSIGNALED(s)) return std.fmt.bufPrint(buf, "was killed by signal {d}", .{@backingInt(std.c.W.TERMSIG(s))}) catch "was killed";
         return "ended";
     }
 
@@ -984,6 +985,6 @@ test "a forked job's result arrives over its pipe and a cancelled one is reaped"
     }
     try std.testing.expect(hung.finished() and !hung.succeeded() and hung.cancelled);
     var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("cancelled", hung.outcome(&buf));
+    try std.testing.expectEqualStrings("was cancelled", hung.outcome(&buf));
     hung.deinit(gpa);
 }

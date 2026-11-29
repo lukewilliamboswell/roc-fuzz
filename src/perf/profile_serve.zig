@@ -22,6 +22,7 @@ const profile_command = @import("profile_command.zig");
 const model = @import("model.zig");
 const assets = @import("assets.zig");
 const serve = @import("serve.zig");
+const counters = @import("counters.zig");
 
 const Response = serve.Response;
 const Request = serve.Request;
@@ -250,6 +251,7 @@ fn startReprofile(state: *State, arena: std.mem.Allocator, body: []const u8) Res
 
 fn runChild(ctx: *anyopaque, fd: c_int) noreturn {
     const job: *Reprofile = @ptrCast(@alignCast(ctx));
+    counters.afterFork();
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     const result = profile_command.profile(job.session, arena_state.allocator(), job.workload, job.settings);
     var left: []const u8 = result.json;
