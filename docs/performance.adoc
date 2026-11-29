@@ -267,7 +267,8 @@ case, and the statistics of the runs.
 or `_` written as `%XX`.
 `bench-summary.json`:: Each workload's medians and growth from the last run
 that measured it, which the next `--agent` run compares against. A run of
-some workloads keeps the entries of the others.
+some workloads keeps the entries of the others. A workload no longer in the
+suite, removed or renamed, is named in the next report and dropped.
 
 A flame graph shows which functions the samples were in, and through which
 callers. Width is share of samples; the x-axis is not time. Use it after a
