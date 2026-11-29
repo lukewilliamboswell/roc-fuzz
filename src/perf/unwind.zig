@@ -106,8 +106,10 @@ pub const Result = struct {
     elided: usize = 0,
 };
 
-/// The most frames one unwind walks before it gives up.
-pub const max_walk = 1 << 16;
+/// The most frames one unwind walks before it gives up: a sample of a
+/// deeper stack costs too long in the signal handler (about 240 us at 32000
+/// frames), and is counted as stopped short.
+pub const max_walk = 8192;
 
 /// Signal safety: once `init` has run, `unwind` allocates nothing, takes no
 /// lock and reads stack memory only through its `Memory` window, so the

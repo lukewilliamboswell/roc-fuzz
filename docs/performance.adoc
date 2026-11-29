@@ -117,7 +117,9 @@ samples.
 `--sizes=A,B,C` runs a sized workload at those sizes instead of the declared
 ones, `--max-size=N` leaves out the declared sizes above N, and `--scale=F`
 multiplies them by F. Each applies to every sized workload the command runs,
-so name the workload when it should apply to one:
+and each workload's output says when its sizes came from the command line.
+`--sizes=NAME=A,B,C` sets the sizes of one workload, and can be given once
+per workload when their sizes mean different things:
 
 [source,sh]
 ----
@@ -133,7 +135,10 @@ holds more than `--memory-limit=MB` (by default half the machine's memory) is
 killed and reported the same way, and a crash by a signal is named, such as a
 stack overflow. `--in-process` runs every case in the `bench` process instead,
 for a debugger; a crash then ends the bench, after a line that names the
-case.
+case. Ctrl-C or a TERM stops the case that is running and skips the rest, and
+the report is still written for what was measured. When standard output is
+not a terminal, `bench` prints a line per workload on standard error as it
+goes.
 
 [source,text]
 ----
@@ -356,8 +361,11 @@ run with `--agent` also compares each workload with its last measurement at
 the same output path (kept in `bench-summary.json`), so the report after a fix
 states what changed. Re-running one workload does not lose the others'
 measurements. When there is nothing to compare with, the section says why.
-Each value carries its spread, and a change within three times the larger
-spread of the two runs (or 1%) is reported as within noise. Workloads the
+Each value carries its spread, and the comparison is made at the largest size
+both runs measured, for time, instructions, allocations, requested bytes and
+peak live bytes. A difference smaller than three combined standard errors of
+the two medians (or 1%, or 70 instructions) is reported as within noise, and
+time is not compared when the machine looked busy. Workloads the
 earlier state has and this run did not measure are listed.
 
 [source,text]
@@ -382,9 +390,12 @@ compared with the bench-summary.json the previous run left here (plain build the
   it `Module:LINE#N`, numbering the closures of one line; a closure keeps its
   name across builds while its line does. `~` before the line means the line
   was inferred from the closure's code.
-* A source excerpt comes from the file the report names. A file with the
-  module's name whose lines do not match the debug info (another copy of the
-  source) is not used, and the report says so.
+* A source excerpt comes from the file the report names, found below the
+  working directory, the executable's directory, `--source-dir` and Roc's
+  package cache (`$ROC_CACHE_DIR/packages`, else `~/.cache/roc/packages`). A
+  file with the module's name whose lines do not match the debug info
+  (another copy of the source), or that changed after the executable was
+  built, is not used, and the report says which file and why.
 * A function's line is its definition. For a function that exists only
   inlined, the line comes from the source when it is found; otherwise the
   report gives the first line of its code, marked "near".

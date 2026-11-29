@@ -51,8 +51,10 @@ pub const header_elided: usize = 1 << 50;
 /// Return addresses kept per sample. A deeper stack keeps its innermost and
 /// outermost halves, so its root (and the entry point) stays known.
 pub const max_frames = 1024;
-/// Average words reserved per expected sample; the buffer is mapped lazily.
-pub const reserve_words_per_sample = 4 + 256;
+/// Words reserved per expected sample: room for a whole kept stack, so deep
+/// recursion does not fill the buffer. The buffer is mapped lazily, so only
+/// what the samples use costs memory.
+pub const reserve_words_per_sample = tables_header_words + max_frames;
 
 /// The unwinder the `.tables` handler uses, set by `install`.
 var table_unwinder: ?*unwind.Unwinder = null;

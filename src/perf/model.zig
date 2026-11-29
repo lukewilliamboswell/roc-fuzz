@@ -735,9 +735,24 @@ fn skippedDirectory(name: []const u8) bool {
 /// `main.roc`, and so does the platform. The file whose lines declare the
 /// most of the module's functions at their debug-info lines wins, the first
 /// found on a tie.
-/// Files that had the module's name but not the compiled code, by module:
-/// the reports say an excerpt was refused and where the file was.
+/// Why no file was used for a module that had candidates, by module: the
+/// reports say an excerpt was refused, which file and why.
 pub var mismatched: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+
+/// Seconds since the epoch of a file's last change, 0 when unknown.
+fn modified(path: []const u8) i128 {
+    const st = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return 0;
+    return st.mtime.nanoseconds;
+}
+
+/// Where Roc keeps downloaded packages: `$ROC_CACHE_DIR/packages`, else
+/// `$XDG_CACHE_HOME/roc/packages`, else `~/.cache/roc/packages`.
+fn packageCache(arena: std.mem.Allocator) ?[]const u8 {
+    if (std.c.getenv("ROC_CACHE_DIR")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), "packages" }) catch null;
+    if (std.c.getenv("XDG_CACHE_HOME")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), "roc", "packages" }) catch null;
+    if (std.c.getenv("HOME")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), ".cache", "roc", "packages" }) catch null;
+    return null;
+}
 
 pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function, rows: []const symbols.LineRow) !SourceMap {
     var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
@@ -752,6 +767,9 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
     try roots.appendSlice(arena, extra);
     try roots.append(arena, ".");
     try roots.append(arena, std.fs.path.dirname(executable) orelse ".");
+    // Dependencies' sources are in Roc's package cache; the line-table check
+    // below keeps a same-named module of another package out.
+    if (packageCache(arena)) |cache| try roots.append(arena, cache);
     const Pending = struct { path: []const u8, depth: usize };
     var queue: std.ArrayList(Pending) = .empty;
     var visited: std.StringHashMapUnmanaged(void) = .empty;
@@ -786,12 +804,18 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
         var best: ?Source = null;
         var best_score: usize = 0;
         var refused: ?[]const u8 = null;
+        const built = if (executable.len > 0) modified(executable) else 0;
         for (candidates.items) |path| {
             const text = readSource(arena, path) orelse continue;
             // A copy of the source that is not what was compiled puts the
             // code's lines on blank lines, comments or past the end.
             if (!linesMatch(text, module, rows)) {
-                refused = path;
+                refused = try std.fmt.allocPrint(arena, "{s} has the module's name, but its lines do not match the debug info (another copy of the source, or edited since the build)", .{path});
+                continue;
+            }
+            // Edited after the build: its lines may have moved.
+            if (built != 0 and modified(path) > built) {
+                refused = try std.fmt.allocPrint(arena, "{s} changed after this executable was built; rebuild for excerpts that match", .{path});
                 continue;
             }
             const score = declarationMatches(text, module, hints);
@@ -800,7 +824,7 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
                 best_score = score;
             }
         }
-        if (best) |found| try result.put(arena, module, found) else if (refused) |path| try mismatched.put(std.heap.c_allocator, module, path);
+        if (best) |found| try result.put(arena, module, found) else if (refused) |why| try mismatched.put(std.heap.c_allocator, module, try std.heap.c_allocator.dupe(u8, why));
     }
     return result;
 }

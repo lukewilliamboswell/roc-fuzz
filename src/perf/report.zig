@@ -953,7 +953,7 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
     };
     if (field(v, "source_mismatches")) |m| if (m == .object) {
         var it = m.object.iterator();
-        while (it.next()) |e| try limits.append(arena, try std.fmt.allocPrint(arena, "no excerpts from {s}: {s} has that name but not the code that was built (its lines do not match the debug info); pass --source-dir=DIR with the copy you built", .{ e.key_ptr.*, string(e.value_ptr.*) orelse "?" }));
+        while (it.next()) |e| try limits.append(arena, try std.fmt.allocPrint(arena, "no excerpts from {s}: {s}", .{ e.key_ptr.*, string(e.value_ptr.*) orelse "?" }));
     };
     if (field(v, "sources") == null and top_app.len > 0) try limits.append(arena, "no source found for your modules (searched 4 levels below the current and executable directories); pass --source-dir=DIR for excerpts");
     out.raw("\n## Limits\n");

@@ -171,6 +171,10 @@ pub const Growth = struct {
     max_cost: f64 = 0,
     /// No named shape fitted: the growing part is `scale * n^power`.
     free: bool = false,
+    /// When the slope between the two largest sizes departs from the fit by
+    /// more than 0.5: that slope, from size `top_from` to `max_size`.
+    top_slope: f64 = 0,
+    top_from: f64 = 0,
     /// For `.exponential`: the factor one unit of size multiplies the cost
     /// by. For `.irregular`: the largest cost over the smallest.
     base: f64 = 0,
@@ -190,7 +194,7 @@ pub const Growth = struct {
             else => {},
         }
         if (g.low == g.high) {
-            if (g.free) return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
+            if (g.free) return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, powerWords(g.power) }) catch g.low.words();
             if (named(g.low)) return g.low.words();
             return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
         }
@@ -223,6 +227,29 @@ pub const Growth = struct {
         return @abs(g.fixed + g.growingAt(g.max_size) - g.max_cost) / g.max_cost;
     }
 };
+
+/// Words for a free power: the whole power it is close to, else the two it
+/// lies between.
+fn powerWords(k: f64) []const u8 {
+    const near = @round(k);
+    if (@abs(k - near) <= 0.1 and near >= 1 and near <= 3) return Class.ofFreePower(k).words();
+    if (k < 1) return "sub-linear";
+    if (k < 2) return "between linear and quadratic";
+    if (k < 3) return "between quadratic and cubic";
+    return "faster than cubic";
+}
+
+/// The exponent a named shape stands for, and how far a fitted power may
+/// lie from it for the name to hold.
+fn nominal(c: Class) ?[2]f64 {
+    return switch (c) {
+        .linear => .{ 1, 1 },
+        .n_log_n => .{ 1, 1.3 },
+        .quadratic => .{ 2, 2 },
+        .cubic => .{ 3, 3 },
+        else => null,
+    };
+}
 
 fn named(c: Class) bool {
     return switch (c) {
@@ -546,9 +573,14 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         // growing too little to see: the cost is constant at these sizes.
         if (shape == .constant) break;
     }
+    // A named shape stands only when its exponent lies in the band of
+    // powers that fit (cubic for a power of 2.43 to 2.92 does not).
+    if (low) |lo| if (lo == high.? and !(best.chi2 / dof <= 1)) if (nominal(lo)) |nom| {
+        if (nom[1] < k_low - 0.05 or nom[0] > k_high + 0.05) low = null;
+    };
     if (low) |lo| {
         const f = chosen.?;
-        return .{
+        return withTopSlope(.{
             .exponent = loglog.slope,
             .r2 = loglog.r2,
             .points = k,
@@ -565,11 +597,11 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             .fixed_share = if (max_cost > 0) @min(f.fixed / max_cost, 1) else 0,
             .misfit = best.chi2 / dof,
             .max_cost = max_cost,
-        };
+        }, ns[0..k], ys[0..k]);
     }
     // No named shape fits: report the free power with its own coefficient.
     const class = Class.ofFreePower(best_k);
-    return .{
+    return withTopSlope(.{
         .exponent = loglog.slope,
         .r2 = loglog.r2,
         .points = k,
@@ -587,7 +619,28 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         .misfit = best.chi2 / dof,
         .max_cost = max_cost,
         .free = true,
+    }, ns[0..k], ys[0..k]);
+}
+
+/// Note when the slope between the two largest sizes departs from the fit
+/// (a search budget saturating, a cache filling).
+fn withTopSlope(g: Growth, ns: []const f64, ys: []const f64) Growth {
+    var out = g;
+    var a: usize = 0;
+    var b: usize = 0;
+    for (ns, 0..) |n, i| if (n > ns[b]) {
+        b = i;
     };
+    for (ns, 0..) |n, i| if (i != b and (a == b or n > ns[a])) {
+        a = i;
+    };
+    if (a == b or ys[a] <= 0 or ys[b] <= 0) return out;
+    const local = @log(ys[b] / ys[a]) / @log(ns[b] / ns[a]);
+    if (@abs(local - g.power) > 0.5) {
+        out.top_from = ns[a];
+        out.top_slope = local;
+    }
+    return out;
 }
 
 /// The largest power of n the fit tries.
@@ -873,6 +926,26 @@ test "growth: exponential, faster than polynomial and irregular costs" {
     g = fit(&rs, &rc).?;
     try std.testing.expectEqual(Class.irregular, g.low);
     try std.testing.expect(!g.superLinear());
+}
+
+test "growth: a named shape holds only inside the fitted band" {
+    // roc-graph-layout: n^2.63 was called cubic and its growing part
+    // printed as 1881 G against 97.27 G measured.
+    const sizes = [_]f64{ 125, 250, 500, 1000, 2000 };
+    var costs: [5]f64 = undefined;
+    for (sizes, 0..) |n, i| costs[i] = 234 * std.math.pow(f64, n, 2.63);
+    const g = fit(&sizes, &costs).?;
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("n^2.63 (between quadratic and cubic)", g.label(&buf));
+    try std.testing.expectApproxEqRel(costs[4], g.fixed + g.measuredGrowing(), 1e-6);
+    // Local slopes 2.4, 2.8, 2.9, 2.7, 2.0: the top of the range bends.
+    const ls = [_]f64{ 100, 200, 400, 800, 1600, 3200 };
+    const slopes = [_]f64{ 2.4, 2.8, 2.9, 2.7, 2.0 };
+    var lc: [6]f64 = undefined;
+    lc[0] = 1e6;
+    for (slopes, 1..) |sl, i| lc[i] = lc[i - 1] * std.math.pow(f64, 2, sl);
+    const t = fit(&ls, &lc).?;
+    try std.testing.expect(t.top_slope > 0 and @abs(t.top_slope - 2.0) < 0.05);
 }
 
 test "growth: a step across a limit is a step, not quadratic" {
