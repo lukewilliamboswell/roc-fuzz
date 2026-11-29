@@ -442,7 +442,20 @@ const Attribution = struct {
     }
 };
 
-const GrowthRow = struct { metric: []const u8, fit: stats.Growth };
+const GrowthRow = struct {
+    metric: []const u8,
+    fit: stats.Growth,
+    /// The median over the cases of the runs' relative spread (MAD over
+    /// median). Above `max_spread` no shape is asserted for the metric.
+    spread: f64 = 0,
+
+    fn unsettled(g: GrowthRow) bool {
+        return g.spread > max_spread or (busy != null and std.mem.eql(u8, g.metric, "ns"));
+    }
+};
+
+/// Runs that vary more than this (relative MAD) do not settle a shape.
+const max_spread = 0.1;
 
 /// A function that carries part of a cost's growth.
 const Blamed = struct {
@@ -958,6 +971,18 @@ fn caseNotes(arena: std.mem.Allocator, w: *Workload) !void {
     if (sparse.items.len > 0) try w.notes.append(arena, try std.fmt.allocPrint(arena, "too few CPU samples to show shares at {s}{s}", .{ sparse.items, if (short_runs) "; a run is a few hundred instructions, below what sampling resolves" else "; raise --cpu-samples or --cpu-time" }));
 }
 
+/// The median over the measured cases of MAD / median for metric `m`.
+fn medianSpread(arena: std.mem.Allocator, cases: []const Case, m: usize) f64 {
+    var xs: std.ArrayList(f64) = .empty;
+    for (cases) |c| {
+        if (c.failed != null or c.summary[m].median <= 0) continue;
+        xs.append(arena, c.summary[m].mad / c.summary[m].median) catch return 0;
+    }
+    if (xs.items.len == 0) return 0;
+    std.mem.sort(f64, xs.items, {}, std.sort.asc(f64));
+    return xs.items[xs.items.len / 2];
+}
+
 /// The relative standard error of a case's median: the runs' spread (MAD
 /// scaled to a standard deviation) over the square root of their count.
 fn medianNoise(s: stats.Summary) f64 {
@@ -980,10 +1005,15 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
                 values[i] = if (c.failed != null) 0 else c.summary[mi].median;
                 noise[i] = medianNoise(c.summary[mi]);
             }
-            if (stats.fitWithNoise(sizes, values, noise)) |f| try w.growth.append(arena, .{ .metric = m, .fit = f });
+            if (stats.fitWithNoise(sizes, values, noise)) |f| try w.growth.append(arena, .{ .metric = m, .fit = f, .spread = medianSpread(arena, cases, mi) });
         }
     }
     try caseNotes(arena, w);
+    if (counters.available) if (growthOf(w, "ns")) |t| if (growthOf(w, "instructions")) |ins| {
+        if (t.superLinear() != ins.superLinear() or @abs(powerOf(t) - powerOf(ins)) > 0.3) {
+            try w.notes.append(arena, try std.fmt.allocPrint(arena, "time grows {s} while instructions grow {s}; findings use instructions, which repeat from run to run; time growth beyond them comes from memory effects (caches, page faults) or a busy machine", .{ try growPhrase(arena, t, null), try growPhrase(arena, ins, null) }));
+        }
+    };
     if (w.kind == .workload and w.growth.items.len == 0) {
         var listed: std.ArrayList(u8) = .empty;
         for (cases, 0..) |c, i| try listed.print(arena, "{s}{d}{s}", .{ if (i == 0) "" else ", ", c.size orelse 0, if (c.failed != null) " (failed)" else "" });
@@ -1179,6 +1209,7 @@ fn metricValue(arena: std.mem.Allocator, m: usize, v: f64) []const u8 {
 /// size", "quadratic: 1.00 M fixed + 3.15 M growing at n=1024", "constant".
 fn growthWords(arena: std.mem.Allocator, g: stats.Growth, m: usize) ![]const u8 {
     const shape = try shapeWords(arena, g);
+    if (g.step_to > 0) return std.fmt.allocPrint(arena, "{s} (no shape fits: most of the change happens there; look for a limit or a change of method at that size)", .{shape});
     if (g.low == .constant) return shape;
     const fixed = if (g.fixed_share >= 0.01) try std.fmt.allocPrint(arena, "{s} fixed + ", .{metricValue(arena, m, g.fixed)}) else "";
     if (g.shape == .linear) return std.fmt.allocPrint(arena, "{s}: {s}{s} per unit of size", .{ shape, fixed, metricValue(arena, m, g.scale) });
@@ -1189,6 +1220,7 @@ fn growthWords(arena: std.mem.Allocator, g: stats.Growth, m: usize) ![]const u8 
 /// the parts in the metric's unit when `m` is given.
 fn growPhrase(arena: std.mem.Allocator, g: stats.Growth, m: ?usize) ![]const u8 {
     const words = if (m) |metric| try growthWords(arena, g, metric) else try shapeWords(arena, g);
+    if (g.step_to > 0) return std.fmt.allocPrint(arena, "with {s}", .{words});
     if (g.low != g.high) return words;
     return std.fmt.allocPrint(arena, "as {s}", .{words});
 }
@@ -1347,9 +1379,17 @@ fn blameSet(arena: std.mem.Allocator, table: *const model.Table, rows: []const F
     return &.{};
 }
 
+/// The growth of `metric`, unless its runs vary too much to settle one.
 fn growthOf(w: *const Workload, metric: []const u8) ?stats.Growth {
-    for (w.growth.items) |g| if (std.mem.eql(u8, g.metric, metric)) return g.fit;
+    for (w.growth.items) |g| if (std.mem.eql(u8, g.metric, metric)) return if (g.unsettled()) null else g.fit;
     return null;
+}
+
+/// A growth line's words: the shape, or why none is given.
+fn growthLine(arena: std.mem.Allocator, g: GrowthRow) []const u8 {
+    if (g.spread > max_spread) return std.fmt.allocPrint(arena, "not classified: its runs vary by {d:.0}% (median over the cases), too much to tell a shape", .{g.spread * 100}) catch "not classified";
+    if (g.unsettled()) return "not classified: the machine looked busy (see the warning)";
+    return growthWords(arena, g.fit, metricIndex(g.metric)) catch "?";
 }
 
 /// The power of the growing part, 0 for a constant cost.
@@ -1495,7 +1535,11 @@ fn findings(arena: std.mem.Allocator, table: *const model.Table, w: *Workload, s
     if ((cpu.blame.len > 0 and cpu_stacks.caveat()) or (cpu_stacks.withheld() and total.low != .constant)) {
         cpu.text = try std.fmt.allocPrint(arena, "{s}{s}", .{ cpu.text, try attributionWords(arena, w, cpu_stacks, .cpu) });
     }
+    if (total.step_to > 0) cpu.severity = .minor;
     try w.ranked.append(arena, cpu);
+    if (growthOf(w, "alloc_bytes")) |bytes| if (bytes.step_to > 0 and total.step_to == 0) {
+        try w.ranked.append(arena, .{ .text = try std.fmt.allocPrint(arena, "requested bytes grow {s}", .{try growPhrase(arena, bytes, 4)}), .severity = .minor, .score = 0, .metric = "alloc_bytes", .growth = bytes, .profile = .alloc_bytes, .blame = &.{} });
+    };
     // Allocation traffic that grows faster than the work does.
     if (growthOf(w, "alloc_bytes")) |bytes| {
         if (bytes.superLinear() and bytes.power >= 1.3 and bytes.power >= powerOf(total) + 0.3) {
@@ -1635,7 +1679,7 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
         out.p("  growth (fixed cost + the part that grows with size):\n", .{});
         for (w.growth.items) |g| {
             if (std.mem.eql(u8, g.metric, "cycles") or std.mem.eql(u8, g.metric, "realloc_moved_bytes")) continue;
-            out.p("    {s:<16} {s}\n", .{ metricWords(g.metric), growthWords(out.arena, g.fit, metricIndex(g.metric)) catch "?" });
+            out.p("    {s:<16} {s}\n", .{ metricWords(g.metric), growthLine(out.arena, g) });
         }
     }
     for (w.findings.items) |f| out.p("  finding: {s}\n", .{f});
@@ -2291,7 +2335,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
     doc.p("# roc-star bench: {s} ({d} workload{s})\n", .{ std.fs.path.basename(ctx.executable), workloads.len, if (workloads.len == 1) "" else "s" });
     if (major + minor > 0) {
         const worst = ranked.items[0];
-        doc.p("verdict: {d} major and {d} minor finding{s} of super-linear growth in {d} of {d} workloads; worst: {s}: {s} grow {s}\n", .{
+        doc.p("verdict: {d} major and {d} minor finding{s} of super-linear growth or a step in {d} of {d} workloads; worst: {s}: {s} grow {s}\n", .{
             major,                       minor,                                               if (major + minor == 1) "" else "s", growing, workloads.len, worst.w.name,
             metricWords(worst.f.metric), growPhrase(arena, worst.f.growth.?, null) catch "?",
         });
@@ -2304,6 +2348,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         if (counters.available) "yes" else "no",
         @as(f64, @floatFromInt(ctx.total_ns)) / 1e9,
     });
+    if (busy) |b| doc.p("WARNING: {s}\n", .{b});
 
     doc.section("Findings");
     if (ranked.items.len == 0) doc.raw("none\n");
@@ -2315,7 +2360,9 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
             const m = metricIndex(f.metric);
             doc.p("### {d}. {s}: {s} grow {s}{s}\n", .{ number, w.name, metricWords(f.metric), growPhrase(arena, g, null) catch "?", if (f.severity == .minor) " [minor]" else "" });
             const smallest = &w.cases[0];
-            doc.p("- evidence: {s} {s} at {s} -> {s} at {s}; fitted as {s} (exponent of the growing part {d:.2}, plausible {d:.2} to {d:.2});", .{ metricWords(f.metric), caseValue(arena, smallest, m), sizeLabel(arena, smallest), caseValue(arena, largest, m), sizeLabel(arena, largest), growthWords(arena, g, m) catch "?", g.power, g.power_low, g.power_high });
+            doc.p("- evidence: {s} {s} at {s} -> {s} at {s}; fitted as {s}", .{ metricWords(f.metric), caseValue(arena, smallest, m), sizeLabel(arena, smallest), caseValue(arena, largest, m), sizeLabel(arena, largest), growthWords(arena, g, m) catch "?" });
+            if (g.step_to == 0) doc.p(" (exponent of the growing part {d:.2}, plausible {d:.2} to {d:.2})", .{ g.power, g.power_low, g.power_high });
+            doc.raw(";");
             var first = true;
             for (w.growth.items) |gr| {
                 if (std.mem.eql(u8, gr.metric, f.metric) or std.mem.eql(u8, gr.metric, "cycles") or std.mem.eql(u8, gr.metric, "realloc_moved_bytes")) continue;
@@ -2382,7 +2429,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
             doc.raw("growth (fixed cost + the part that grows):\n");
             for (w.growth.items) |g| {
                 if (std.mem.eql(u8, g.metric, "cycles") or std.mem.eql(u8, g.metric, "realloc_moved_bytes")) continue;
-                doc.p("- {s}: {s}\n", .{ metricWords(g.metric), growthWords(arena, g.fit, metricIndex(g.metric)) catch "?" });
+                doc.p("- {s}: {s}\n", .{ metricWords(g.metric), growthLine(arena, g) });
             }
         }
         // At most three cases: the smallest, one in the middle, the largest.
@@ -2515,6 +2562,35 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
 }
 
 // ---------------------------------------------------------------------------
+
+/// Why this run's times are not to be trusted, when the machine looked busy.
+var busy: ?[]const u8 = null;
+
+/// A busy machine shows as runs whose times vary much more than their
+/// instruction counts, and as sampling signals that arrive coalesced
+/// because the measured thread waited off the CPU.
+fn busyWords(arena: std.mem.Allocator, workloads: []const Workload) ?[]const u8 {
+    var spreads: std.ArrayList(f64) = .empty;
+    var signals: u64 = 0;
+    var ticks: u64 = 0;
+    for (workloads) |*w| for (w.cases) |*c| {
+        if (c.failed != null) continue;
+        if (c.summary[0].median > 0) spreads.append(arena, c.summary[0].mad / c.summary[0].median) catch {};
+        signals += c.unwind.signals;
+        ticks += c.unwind.ticks;
+    };
+    var reasons: std.ArrayList(u8) = .empty;
+    if (spreads.items.len > 0) {
+        std.mem.sort(f64, spreads.items, {}, std.sort.asc(f64));
+        const median = spreads.items[spreads.items.len / 2];
+        if (median > max_spread) reasons.print(arena, "times of the same case vary by {d:.0}% (median over the cases)", .{median * 100}) catch {};
+    }
+    if (ticks > 1000 and @as(f64, @floatFromInt(signals)) < 0.8 * @as(f64, @floatFromInt(ticks))) {
+        reasons.print(arena, "{s}only {d:.0}% of the sampling signals sent were taken, so the measured thread was often waiting for a CPU", .{ if (reasons.items.len == 0) "" else "; ", 100 * @as(f64, @floatFromInt(signals)) / @as(f64, @floatFromInt(ticks)) }) catch {};
+    }
+    if (reasons.items.len == 0) return null;
+    return std.fmt.allocPrint(arena, "the machine looked busy: {s}; time figures and their growth are unreliable in this run (instructions and allocations are not affected); re-run on a quiet machine to judge time", .{reasons.items}) catch null;
+}
 
 /// The cases of a sized workload after `--sizes`, `--scale` and
 /// `--max-size`. A case's input is its size in decimal (platform/Bench.roc),
@@ -2658,11 +2734,13 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     }
     // Before the analysis, which names closures by their place in the source.
     bench_sources = table.sources(arena, o.source_dirs.items, session.executable) catch null;
+    busy = busyWords(arena, workloads.items);
     for (workloads.items) |*w| analyse(arena, table, w) catch |err| fail("analysis failed: {s}", .{@errorName(err)});
 
     // Notes.
     var notes: std.ArrayList([]const u8) = .empty;
     notes.appendSlice(arena, table.notes.items) catch {};
+    if (busy) |b| notes.append(arena, std.fmt.allocPrint(arena, "machine: {s}", .{b}) catch b) catch {};
     for (skipped.items) |n| notes.append(arena, std.fmt.allocPrint(arena, "skipped: {s}", .{n}) catch n) catch {};
     const note = struct {
         fn add(list: *std.ArrayList([]const u8), a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
@@ -2749,6 +2827,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         std.c._exit(if (failed > 0) 1 else 0);
     }
     for (workloads.items) |*w| printWorkload(&out, table, w);
+    if (busy) |b| out.p("\nWARNING: {s}\n", .{b});
     out.p("\nmeasured in {d:.1} s; wrote {s}, {d} folded stack files in {s}", .{ @as(f64, @floatFromInt(total_ns)) / 1e9, json_path, folded_files, folded_dir });
     if (app_written) out.p(", {s}", .{app_path});
     out.p("\n", .{});

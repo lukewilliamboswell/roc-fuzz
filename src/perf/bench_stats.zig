@@ -143,10 +143,19 @@ pub const Growth = struct {
     /// The largest size fitted, and the fixed cost's share of the cost there.
     max_size: f64,
     fixed_share: f64,
+    /// The best fit's chi-square per degree of freedom: about 1 when the
+    /// costs follow a shape within their noise, far above it when they do
+    /// not.
+    misfit: f64 = 0,
+    /// When most of the growth happens between two neighbouring sizes and no
+    /// shape fits (a limit, a change of algorithm): those sizes. 0: none.
+    step_from: f64 = 0,
+    step_to: f64 = 0,
 
     /// "linear", "between linear and n log n", or "n^1.42" when no named
     /// shape fits.
     pub fn label(g: Growth, buf: []u8) []const u8 {
+        if (g.step_to > 0) return std.fmt.bufPrint(buf, "a step between n={d} and n={d}", .{ g.step_from, g.step_to }) catch "a step";
         if (g.low == g.high) {
             if (named(g.low)) return g.low.words();
             return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
@@ -156,6 +165,7 @@ pub const Growth = struct {
 
     /// Whether the growing part is a shape worse than linear beyond doubt.
     pub fn superLinear(g: Growth) bool {
+        if (g.step_to > 0) return false;
         return @backingInt(g.low) > @backingInt(Class.linear) and g.power_low > 1.05;
     }
 
@@ -282,7 +292,12 @@ pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
 /// which `noise_floor` is added. Needs three points with positive size
 /// spanning a factor of four; a point with no cost is left out.
 pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
-    const full = fitOnce(sizes, costs, noise) orelse return null;
+    var full = fitOnce(sizes, costs, noise) orelse return null;
+    if (stepOf(sizes, costs, full)) |step| {
+        full.step_from = step[0];
+        full.step_to = step[1];
+        return full;
+    }
     // The smallest size is where a cost that is linear past a start-up
     // effect looks most like a faster shape. When the fit without it names
     // other shapes, the sizes do not settle the shape: give both.
@@ -315,6 +330,46 @@ pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64)
     merged.r2 = full.r2;
     merged.points = full.points;
     return merged;
+}
+
+/// Misfit above which a series is not taken to follow any shape.
+pub const poor_fit = 25.0;
+
+/// The neighbouring sizes across which a poorly fitted cost does most of its
+/// growing: at least 70% of its rise (in log terms) in one interval.
+fn stepOf(sizes: []const f64, costs: []const f64, g: Growth) ?[2]f64 {
+    if (g.misfit < poor_fit) return null;
+    var ns: [max_points]f64 = undefined;
+    var ys: [max_points]f64 = undefined;
+    var k: usize = 0;
+    for (sizes, costs) |sz, c| {
+        if (sz <= 1 or c <= 0 or k == max_points) continue;
+        ns[k] = sz;
+        ys[k] = c;
+        k += 1;
+    }
+    if (k < 3) return null;
+    // Sizes arrive sorted from the bench; sort anyway (insertion sort).
+    for (1..k) |i| {
+        var j = i;
+        while (j > 0 and ns[j - 1] > ns[j]) : (j -= 1) {
+            std.mem.swap(f64, &ns[j - 1], &ns[j]);
+            std.mem.swap(f64, &ys[j - 1], &ys[j]);
+        }
+    }
+    var total: f64 = 0;
+    var best: f64 = 0;
+    var at: usize = 0;
+    for (0..k - 1) |i| {
+        const rise = @abs(@log(ys[i + 1] / ys[i]));
+        total += rise;
+        if (rise > best) {
+            best = rise;
+            at = i;
+        }
+    }
+    if (total < @log(2.0) or best < 0.7 * total) return null;
+    return .{ ns[at], ns[at + 1] };
 }
 
 fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
@@ -415,6 +470,7 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             .class = lo,
             .max_size = max_size,
             .fixed_share = if (max_cost > 0) @min(f.fixed / max_cost, 1) else 0,
+            .misfit = best.chi2 / dof,
         };
     }
     // No named shape fits: report the free power.
@@ -434,6 +490,7 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         .class = class,
         .max_size = max_size,
         .fixed_share = if (max_cost > 0) @min(best.fixed / max_cost, 1) else 0,
+        .misfit = best.chi2 / dof,
     };
 }
 
@@ -626,6 +683,22 @@ test "growth: a start-up effect at the smallest size leaves the shape open" {
     const sizes = [_]f64{ 512, 1024, 2048, 4096, 8192 };
     const costs = [_]f64{ 37.29e6, 69.24e6, 144.27e6, 296.29e6, 602.35e6 };
     _ = try expectShape(&sizes, &costs, .linear, .n_log_n);
+}
+
+test "growth: a step across a limit is a step, not quadratic" {
+    // roc-parser's nested parentheses: past depth 128 the parser stops with
+    // a diagnostic, so requested bytes jump once and stay flat.
+    const sizes = [_]f64{ 64, 128, 256, 512, 1024 };
+    const kib: f64 = 1024;
+    const costs = [_]f64{ 8.3 * kib, 8.4 * kib, 1.9 * 1024 * kib, 1.95 * 1024 * kib, 2.0 * 1024 * kib };
+    const g = fit(&sizes, &costs).?;
+    try std.testing.expectEqual(@as(f64, 128), g.step_from);
+    try std.testing.expectEqual(@as(f64, 256), g.step_to);
+    try std.testing.expect(!g.superLinear());
+    // A smooth quadratic is not a step.
+    var quad: [5]f64 = undefined;
+    for (sizes, 0..) |n, i| quad[i] = n * n;
+    try std.testing.expectEqual(@as(f64, 0), fit(&sizes, &quad).?.step_to);
 }
 
 test "growth: measured series keep their verdicts" {

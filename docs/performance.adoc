@@ -168,7 +168,17 @@ The shape is the simplest that fits the measurements about as well as the
 best `fixed + c * n^k`, allowing for each case's noise. When the sizes cannot
 tell two shapes apart, `growth` says "between linear and n log n" instead of
 choosing; add sizes or widen their range to settle it. A cost that fits none
-of the shapes is given as `n^k`, as in "n^1.38 (super-linear)". The JSON report
+of the shapes is given as `n^k`, as in "n^1.38 (super-linear)". A cost that
+does most of its changing between two neighbouring sizes, and fits no shape,
+is reported as "a step between n=128 and n=256": look for a limit or a change
+of method there, not for a growth class.
+
+No shape is given for a metric whose runs vary by more than 10% (the median
+over the cases), and none for time when the machine looked busy: when times of
+the same case vary that much, or the sampler's signals arrived coalesced
+because the measured thread waited for a CPU, `bench` prints a warning, and
+instructions and allocations are still exact. When time and instructions
+disagree about the growth, a note says so; findings use instructions. The JSON report
 also keeps `exponent`, the slope of cost against size on log-log axes over the
 measured sizes: with a large fixed part it is well below the growing part's
 exponent.
