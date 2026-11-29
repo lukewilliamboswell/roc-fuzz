@@ -542,6 +542,13 @@ const FunctionRow = struct {
     /// `decl_line` is the lowest line seen in the function's code, not its
     /// declaration from the debug info.
     decl_inferred: bool = false,
+    /// The module whose file the debug info declares `name` in, when the
+    /// code's lines are in `module`: the compiler merged identical
+    /// procedures, or inlined or specialized code without an inline record
+    /// (roc-parser: `XmlCore.fold_source` over OFX's call line). The code is
+    /// shown at its lines in `module` under that name, never as `name`
+    /// declared in `module`.
+    declared_in: []const u8 = "",
     per_case: []f64,
     share_largest: f64,
     fit: ?stats.Growth,
@@ -549,6 +556,14 @@ const FunctionRow = struct {
 
 var host: Host = undefined;
 var session: *profile_command.Session = undefined;
+/// The names of every bench target in the suite, measured in this run or
+/// not: a workload of an earlier run missing from it was removed or renamed.
+var suite_names: []const []const u8 = &.{};
+
+fn inSuite(name: []const u8) bool {
+    for (suite_names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
 
 /// One call into the target for one run of a case.
 fn runOnce(index: u64, bytes: []const u8) void {
@@ -1030,10 +1045,9 @@ fn isAnalysed(kind: symbols.Kind) bool {
 
 /// Harness frames: the platform glue every sample passes through.
 fn isHarness(name: []const u8, module: []const u8) bool {
-    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target", "main" };
+    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target" };
     for (glue) |m| if (std.mem.eql(u8, module, m)) return true;
-    _ = name;
-    return false;
+    return std.mem.eql(u8, module, "main") and symbols.isPlatformMain(name);
 }
 
 fn mergeWeights(arena: std.mem.Allocator, table: *model.Table, raw: *const capture.RawStacks, keys: []const u32, weights: []const u64) ![]const [2]u64 {
@@ -1246,7 +1260,9 @@ fn functionShares(arena: std.mem.Allocator, table: *model.Table, w: *Workload, p
                     const per_case = try arena.alloc(f64, cases.len);
                     @memset(per_case, 0);
                     try rows.append(arena, .{ .frame = fid, .name = f.name, .module = f.module, .kind = f.kind, .decl_line = table.declLine(f.name, f.module), .per_case = per_case, .share_largest = 0, .fit = null });
-                    rows.items[rows.items.len - 1].decl_inferred = rows.items[rows.items.len - 1].decl_line == 0;
+                    const added = &rows.items[rows.items.len - 1];
+                    added.decl_inferred = added.decl_line == 0;
+                    if (added.decl_line == 0 and !isLambda(f.name)) added.declared_in = table.declaredElsewhere(f.name, f.module);
                 }
                 const ri = e.value_ptr.*;
                 // Without an out-of-line body there is no declaration line:
@@ -1271,6 +1287,9 @@ fn functionShares(arena: std.mem.Allocator, table: *model.Table, w: *Workload, p
         if (agent.definitionLine(text, short, r.decl_line)) |line| {
             r.decl_line = line;
             r.decl_inferred = false;
+            // The module's own source defines the name: the debug info's
+            // other file is wrong, not the name.
+            r.declared_in = "";
         }
     }
     const costs = try arena.alloc(f64, cases.len);
@@ -1356,6 +1375,10 @@ fn functionLabel(arena: std.mem.Allocator, r: FunctionRow) ![]const u8 {
         return std.fmt.allocPrint(arena, "the closure at {s}", .{where});
     }
     if (r.module.len == 0) return r.name;
+    if (r.declared_in.len != 0) return if (r.decl_line != 0)
+        std.fmt.allocPrint(arena, "code at {s}:{d} named {s} (declared in {s}; merged or inlined here)", .{ r.module, r.decl_line, r.name, r.declared_in })
+    else
+        std.fmt.allocPrint(arena, "code in {s} named {s} (declared in {s}; merged or inlined here)", .{ r.module, r.name, r.declared_in });
     // Names of platform functions already carry their module.
     const qualified = std.mem.indexOfScalar(u8, r.name, '.') != null;
     if (r.decl_line != 0) return std.fmt.allocPrint(arena, "{s} ({s}:{s}{d})", .{ r.name, r.module, if (r.decl_inferred) "near " else "", r.decl_line });
@@ -2155,6 +2178,10 @@ fn writeFunctions(j: *std.json.Stringify, rows: []const FunctionRow) !void {
             try j.objectField("decl_line_inferred");
             try j.write(true);
         }
+        if (r.declared_in.len != 0) {
+            try j.objectField("declared_in");
+            try j.write(r.declared_in);
+        }
         try j.objectField("share_largest");
         try j.write(r.share_largest);
         if (r.fit) |f| try writeGrowth(j, f);
@@ -2398,6 +2425,7 @@ fn location(arena: std.mem.Allocator, module: []const u8, line: u32) []const u8 
 
 /// A blamed function's name for the agent: a closure by where it is.
 fn agentName(arena: std.mem.Allocator, r: FunctionRow) []const u8 {
+    if (r.declared_in.len != 0) return std.fmt.allocPrint(arena, "code named {s} (declared in {s}; merged or inlined here)", .{ r.name, r.declared_in }) catch r.name;
     if (isLambda(r.name)) {
         if (closureWords(arena, r.module, lambdaLine(r.name))) |words| return words;
         return "a closure";
@@ -2482,7 +2510,7 @@ fn loadPrevious(arena: std.mem.Allocator, dir: []const u8) Previous {
 }
 
 /// This run's workloads, then the earlier summary's workloads this run did
-/// not measure.
+/// not measure and the suite still has.
 fn buildSummary(arena: std.mem.Allocator, workloads: []const Workload, previous: ?std.json.Value) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
@@ -2532,7 +2560,7 @@ fn buildSummary(arena: std.mem.Allocator, workloads: []const Workload, previous:
         const measured = for (workloads) |*w| {
             if (std.mem.eql(u8, w.name, name.string)) break true;
         } else false;
-        if (!measured) try j.write(old);
+        if (!measured and inSuite(name.string)) try j.write(old);
     };
     try j.endArray();
     try j.endObject();
@@ -2703,17 +2731,22 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
         }
         if (grew) doc.raw("\n");
     }
-    // Workloads the earlier state has and this run did not measure.
+    // Workloads the earlier state has and this run did not measure: left
+    // out by a name filter, or gone from the suite.
     var absent: std.ArrayList(u8) = .empty;
+    var gone: std.ArrayList(u8) = .empty;
     if (jsonField(previous, "workloads")) |list| if (list == .array) for (list.array.items) |old| {
         const name = jsonField(old, "name") orelse continue;
         if (name != .string) continue;
         const here = for (workloads) |*w| {
             if (std.mem.eql(u8, w.name, name.string)) break true;
         } else false;
-        if (!here) absent.print(arena, "{s}{s}", .{ if (absent.items.len == 0) "" else ", ", name.string }) catch {};
+        if (here) continue;
+        const list_ = if (inSuite(name.string)) &absent else &gone;
+        list_.print(arena, "{s}{s}", .{ if (list_.items.len == 0) "" else ", ", name.string }) catch {};
     };
     if (absent.items.len > 0) doc.p("- not measured in this run (kept for later comparisons): {s}\n", .{absent.items});
+    if (gone.items.len > 0) doc.p("- no longer in the suite (removed or renamed; dropped from the saved summary): {s}\n", .{gone.items});
 }
 
 const AgentContext = struct {
@@ -3110,11 +3143,14 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     var skipped_names: std.ArrayList([]const u8) = .empty;
     const count = host.target_count();
     var any_bench = false;
+    var all_names: std.ArrayList([]const u8) = .empty;
     for (0..@intCast(count)) |i| {
         const index: u64 = @intCast(i);
         const kind = kindOf(host.goals(arena, index)) orelse continue;
         any_bench = true;
         const name = host.name(arena, index);
+        all_names.append(arena, name) catch fail("out of memory", .{});
+        suite_names = all_names.items;
         if (o.names.items.len > 0) {
             var wanted = false;
             for (o.names.items) |n| if (std.mem.eql(u8, n, name)) {
@@ -3211,6 +3247,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             }
             runCase(arena, gpa, &raw, w, c, &o);
             if (@atomicLoad(bool, &interrupted, .acquire) and c.failed != null) c.failed = "interrupted while it ran";
+            if (c.failed) |why| bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
         }
     }
     armed = false;

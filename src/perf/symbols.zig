@@ -178,6 +178,25 @@ pub const Symbolizer = struct {
         return 0;
     }
 
+    /// The module whose file declares the function named `name`, when that
+    /// is not `module`: the debug entry names code of `module` after a
+    /// function of another file (merged identical procedures, or code
+    /// inlined without an inline record). "" when there is none.
+    /// Seen in roc-parser: `skip_ws_and_comments`, declared in JsonValue,
+    /// over lines of Parser.
+    pub fn declaredElsewhere(self: *const Symbolizer, name: []const u8, module: []const u8) []const u8 {
+        var other: []const u8 = "";
+        for (self.dwarf.funcs) |f| {
+            if (f.anonymous or f.module.len == 0 or !std.mem.eql(u8, f.display, name)) continue;
+            if (std.mem.eql(u8, f.module, module)) return "";
+            other = f.module;
+        }
+        // Builtin code is inlined into every module without a record, and
+        // a module's code into a builtin it calls: neither is shared code.
+        if (std.mem.eql(u8, other, "Builtin") or std.mem.eql(u8, module, "Builtin")) return "";
+        return other;
+    }
+
     /// Line-table rows for Roc code, sorted by address (for line coverage).
     /// A row covers [pc, next row's pc); rows with line 0 mark compiler
     /// generated code with no source line.
@@ -910,6 +929,65 @@ pub fn classifySymbol(name: []const u8) Kind {
     return .host;
 }
 
+/// The platform's `main.roc` and an app file named `main.roc` are both
+/// module `main` in debug info, so a `main` frame is the platform's only when
+/// it is one of these functions, an exported `roc_star_` wrapper, or a
+/// closure on one of their lines. The test below keeps the lists in step
+/// with platform/main.roc.
+pub const platform_main_functions = [_][]const u8{
+    "build_for_host",         "target_count_for_host", "selected",       "name_for_host",
+    "example_count_for_host", "example_for_host",      "goals_for_host", "run_for_host!",
+    "show_for_host",
+};
+pub const platform_main_lines = [_]u32{ 60, 63, 66, 69, 72, 75, 78, 81, 84 };
+
+/// The kind of a frame of `module` named `name`; see `platform_main_functions`.
+pub fn kindForFrame(module: []const u8, name: []const u8) Kind {
+    if (!std.mem.eql(u8, module, "main")) return kindForModule(module);
+    return if (isPlatformMain(name)) .platform else .roc;
+}
+
+pub fn isPlatformMain(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "roc_star_")) return true;
+    const bare = if (std.mem.startsWith(u8, name, "main.")) name[5..] else name;
+    for (platform_main_functions) |f| if (std.mem.eql(u8, bare, f)) return true;
+    // A closure: `main:LINE#N`.
+    if (std.mem.startsWith(u8, name, "main:")) {
+        const end = std.mem.indexOfScalar(u8, name, '#') orelse name.len;
+        const line = std.fmt.parseInt(u32, name[5..end], 10) catch return false;
+        for (platform_main_lines) |l| if (l == line) return true;
+    }
+    return false;
+}
+
+test "platform main functions match platform/main.roc" {
+    const a = std.testing.allocator;
+    const text = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "platform/main.roc", a, .limited(1 << 20)) catch return error.SkipZigTest;
+    defer a.free(text);
+    var found: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var number: u32 = 0;
+    while (lines.next()) |line| {
+        number += 1;
+        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
+        const eq = std.mem.indexOf(u8, line, " = ") orelse continue;
+        const name = line[0..eq];
+        if (std.mem.indexOfAny(u8, name, " :") != null) continue;
+        try std.testing.expect(isPlatformMain(name));
+        var on_line = false;
+        for (platform_main_lines) |l| on_line = on_line or l == number;
+        try std.testing.expect(on_line);
+        found += 1;
+    }
+    try std.testing.expectEqual(platform_main_functions.len, found);
+    try std.testing.expectEqual(platform_main_lines.len, found);
+    try std.testing.expect(isPlatformMain("main:81#2"));
+    try std.testing.expect(!isPlatformMain("main:18#1"));
+    try std.testing.expect(!isPlatformMain("push"));
+    try std.testing.expectEqual(Kind.roc, kindForFrame("main", "push"));
+    try std.testing.expectEqual(Kind.platform, kindForFrame("Fuzz", "push"));
+}
+
 pub fn kindForModule(module: []const u8) Kind {
     if (std.mem.eql(u8, module, "Builtin")) return .builtin;
     if (std.mem.eql(u8, module, "<roc-generated>")) return .runtime;
@@ -1076,14 +1154,14 @@ const DwarfIndex = struct {
         var i: usize = 0;
         if (n == none) {
             // Roc CU code outside any subprogram DIE.
-            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = kindForModule(loc_module), .inlined = false };
+            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = kindForFrame(loc_module, ""), .inlined = false };
             return 1;
         }
         while (n != none and i < max_frames_per_pc) : (i += 1) {
             const node = d.nodes[n];
             const f = d.funcs[node.func];
             const module = if (loc_module.len != 0) loc_module else f.module;
-            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = kindForModule(module), .inlined = node.inlined };
+            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = kindForFrame(module, f.display), .inlined = node.inlined };
             loc_module = node.call_module;
             loc_line = node.call_line;
             n = node.parent;
@@ -1747,32 +1825,42 @@ const Builder = struct {
         // module and first line of their own code: "Fuzz:~443#b3bd50" ("~":
         // the line is inferred). Evidence: the line row at each segment where
         // the function is innermost, and the call sites of functions inlined
-        // into it (call_file/call_line lie in the caller's body). The module
-        // with the most evidence wins; "<roc-generated>" and line 0 only
-        // count when nothing else exists.
+        // into it (call_file/call_line lie in the caller's body). The row at
+        // the function's entry is its own code, so its module wins; else the
+        // module with the most evidence. Code inlined without an inline
+        // record carries its own module's rows, and a closure of
+        // BenchSolver that inlines Solver code would otherwise be named after
+        // Solver. "<roc-generated>" and line 0 only count when nothing else
+        // exists.
         const Evidence = struct { count: u32 = 0, min_line: u32 = 0 };
         const EvKey = struct { func: u32, module: usize, len: usize };
         var evidence: std.AutoHashMapUnmanaged(EvKey, Evidence) = .empty;
         const addEvidence = struct {
-            fn add(gpa: Allocator, ev: *std.AutoHashMapUnmanaged(EvKey, Evidence), fs: []const ResolvedFunc, fi: u32, module: []const u8, line: u32) !void {
+            fn add(gpa: Allocator, ev: *std.AutoHashMapUnmanaged(EvKey, Evidence), fs: []const ResolvedFunc, fi: u32, module: []const u8, line: u32, entry: bool) !void {
                 if (!fs[fi].anonymous or module.len == 0) return;
                 const gop = try ev.getOrPut(gpa, .{ .func = fi, .module = @intFromPtr(module.ptr), .len = module.len });
                 if (!gop.found_existing) gop.value_ptr.* = .{};
-                const weight: u32 = if (std.mem.eql(u8, module, "<roc-generated>")) 1 else if (line == 0) 2 else 1000;
+                const weight: u32 = if (std.mem.eql(u8, module, "<roc-generated>")) 1 else if (line == 0) 2 else if (entry) 1 << 30 else 1000;
                 gop.value_ptr.count += weight;
                 if (line != 0 and (gop.value_ptr.min_line == 0 or line < gop.value_ptr.min_line)) gop.value_ptr.min_line = line;
             }
         }.add;
         {
             var tmp: DwarfIndex = .{ .rows = b.rows.items };
+            const entered = try a.alloc(bool, funcs.items.len);
+            @memset(entered, false);
             for (bnd, paint) |x, pn| {
                 if (pn == none) continue;
                 const row = tmp.rowAt(x) orelse continue;
-                try addEvidence(a, &evidence, funcs.items, nodes[pn].func, row.module, row.line);
+                const fi = nodes[pn].func;
+                // The lowest address of a function not inlined: its entry.
+                const entry = !nodes[pn].inlined and !entered[fi];
+                if (!nodes[pn].inlined) entered[fi] = true;
+                try addEvidence(a, &evidence, funcs.items, fi, row.module, row.line, entry);
             }
             for (nodes) |n| {
                 if (n.parent == none or !n.inlined) continue;
-                try addEvidence(a, &evidence, funcs.items, nodes[n.parent].func, n.call_module, n.call_line);
+                try addEvidence(a, &evidence, funcs.items, nodes[n.parent].func, n.call_module, n.call_line, false);
             }
             tmp = .{};
         }

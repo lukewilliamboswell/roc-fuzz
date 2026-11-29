@@ -112,7 +112,9 @@ BenchView := [].{
 	## "24.8x less", "1.3x more", or "same" within the metric's noise.
 	ratio_words : Str, F64, F64 -> Str
 	ratio_words = |k, before, after|
-		if before <= 0 or after <= 0 {
+		if before == after {
+			"same"
+		} else if before <= 0 or after <= 0 {
 			"–"
 		} else if (after - before).abs() <= BenchView.noise(k) * before {
 			"same"
@@ -267,8 +269,9 @@ BenchView := [].{
 	growth_words : Bench.Growth -> Str
 	growth_words = |g|
 		if g.model {
-			fixed = if (g.fixed_share >= 0.2) "; fixed cost ${Fmt.share(g.fixed_share)} of the largest case" else ""
-			"grows ${g.class}${fixed}"
+			fixed = if (g.fixed_share >= 0.2 and BenchView.has_curve(g)) "; fixed cost ${Fmt.share(g.fixed_share)} of the largest case" else ""
+			what = if (g.class.starts_with("a step")) g.class else if (g.class == "irregular") "irregular: no shape fits" else "grows ${g.class}"
+			"${what}${fixed}"
 		} else {
 			"grows as ${BenchView.power(g.exponent)}: ${g.class}"
 		}
@@ -279,9 +282,9 @@ BenchView := [].{
 	growth_severity = |g|
 		if g.model and !g.class_low.is_empty() {
 			lo = g.class_low
-			if lo == "quadratic" or lo == "cubic" or lo == "worse than cubic" {
+			if lo == "quadratic" or lo == "cubic" or lo == "worse than cubic" or lo == "faster than cubic" or lo == "exponential" {
 				"bad"
-			} else if lo == "super-linear" or lo == "n log n" {
+			} else if lo == "super-linear" or lo == "n log n" or lo == "irregular" {
 				"warn"
 			} else {
 				"ok"
@@ -308,6 +311,11 @@ BenchView := [].{
 		} else {
 			"n^${Fmt.fixed(g.power, 2)}"
 		}
+
+	## Whether the host's model is a curve worth drawing (not "irregular"
+	## or a step between two sizes).
+	has_curve : Bench.Growth -> Bool
+	has_curve = |g| g.model and g.shape != "irregular" and !g.class.starts_with("a step")
 
 	## The fitted cost as a formula: `500 ns + 2.5 ns·n`.
 	formula : Bench.Growth, Str -> Str
@@ -675,7 +683,8 @@ BenchView := [].{
 		)
 		growth = BenchView.growth_of(w, metric)
 		exponent = match growth {
-			Ok(g) if g.model => Model({ fixed: g.fixed, scale: g.scale, shape: g.shape, power: g.power })
+			Ok(g) if BenchView.has_curve(g) => Model({ fixed: g.fixed, scale: g.scale, shape: g.shape, power: g.power })
+			Ok(g) if g.model => NoFit
 			Ok(g) => Fitted(g.exponent)
 			Err(_) => NoFit
 		}
@@ -688,6 +697,7 @@ BenchView := [].{
 		)
 		svg = BenchDraw.cost({ points, exponent, lines, metric, width: 640, height: 320 })
 		sentence = match growth {
+			Ok(g) if g.model and !BenchView.has_curve(g) => "${Bench.metric_label(metric)}: ${g.class} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) if g.model => "${Bench.metric_label(metric)} ≈ ${BenchView.formula(g, metric)} per run: ${g.class}${if (g.fixed_share >= 0.05) ", the fixed part ${Fmt.share(g.fixed_share)} of the largest case" else ""} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) => "${Bench.metric_label(metric)} grows as ${BenchView.power(g.exponent)}: ${g.class} (R² ${Fmt.fixed(g.r2, 2)})."
 			Err(_) => "Too few sizes with ${Bench.metric_label(metric)} to fit its growth."

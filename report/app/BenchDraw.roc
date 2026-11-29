@@ -289,3 +289,11 @@ expect {
 }
 
 expect BenchDraw.shares([0.5, 1], ["a", "b"], 20, 10).contains("share last")
+
+## The host's model is a curve with its fixed part marked.
+expect {
+	c = BenchDraw.cost({ points: [{ x: 64, y: 164, lo: 160, hi: 170, label: "a" }, { x: 256, y: 356, lo: 350, hi: 360, label: "b" }], exponent: Model({ fixed: 100, scale: 1, shape: "linear", power: 1 }), lines: [], metric: "instructions", width: 600, height: 300 })
+	c.contains("<polyline class=\"fit\"") and c.contains("class=\"fixed\"") and c.contains(">fixed</text>")
+}
+
+expect BenchDraw.shape_at("quadratic", 0, 3) == 9 and BenchDraw.shape_at("linear", 0, 3) == 3
