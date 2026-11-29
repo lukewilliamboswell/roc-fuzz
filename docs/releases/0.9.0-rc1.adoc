@@ -33,8 +33,10 @@ Also change:
 * release assets you download, now `roc-star-examples-VERSION.zip`,
   `roc-star-docs-VERSION.zip` and `roc-star-VERSION.pdf`.
 
-Saved allocation baselines record `roc-fuzz-baseline/1` and are rejected.
-Review the allocations and rerun `accept` to record new baselines.
+Saved allocation baselines record `roc-fuzz-baseline/1` and
+`roc-fuzz-allocations/1` and are rejected. Change those two ids to
+`roc-star-baseline/1` and `roc-star-allocations/1` to keep the accepted
+values, or review the allocations and rerun `accept`.
 
 The repository moved to `lukewilliamboswell/roc-star`. Links to the old name
 redirect, and earlier releases keep their published assets and URLs.
@@ -135,13 +137,20 @@ roc build --debug queue.roc --output=queue-bench
 
 `TARGET bench` repeats each case until its statistics settle and reports
 retired instructions, time, cycles and allocations per case, how each cost
-grows with the size, and which functions carry that growth. It exits with
-status 1 when a cost grows faster than its declared `max_growth`, so a
-workload doubles as a CI check. `TARGET profile`
-shows where the CPU time and allocations of declared examples, a corpus or a
-single saved input go, and, on a `--fuzz` build, what they covered. Both write
-a report that opens from disk, a JSON file (`roc-star-bench/0`,
-`roc-star-profile/0`) and folded stacks.
+grows with the size, which functions carry that growth, and where allocation
+is wasted. Each case runs in its own process under `--timeout` and
+`--memory-limit`, so a case that crashes or hangs fails alone, and `--sizes`
+tries other sizes without a rebuild. `bench` exits with status 1 when a cost
+grows faster than its declared `max_growth`, so a workload doubles as a CI
+check. `Bench.in_place` is for a workload whose point is updating its input
+in place.
+
+`TARGET profile` shows where the CPU time and allocations of declared
+examples, a corpus or a single saved input go, and, on a `--fuzz` build, what
+they covered. Both commands write a report that opens from disk, a JSON file
+(`roc-star-bench/0`, `roc-star-profile/0`) and folded stacks. With `--serve`
+the executable serves the report on localhost instead: from a workload's page
+you can run it again or at other sizes and see what changed.
 
 On a `--fuzz` build, performance becomes a property:
 
@@ -185,9 +194,15 @@ all at version 0) and the budget and workload declarations may change before
 * A run of a few dozen instructions is near the measurement floor. `bench`
   subtracts the cost of an empty run from instructions and cycles and marks a
   run it cannot tell from an empty one; time is not corrected.
-* The embedded report adds about 750 KB to every executable.
+* The embedded report adds about 815 KB to every executable.
+* Allocation counts depend on the compiler. On current nightlies a
+  `for x in list` loop allocates once each time it is entered in a build
+  without `--opt=speed` (roc-lang/roc#13505), which raises counts and can
+  exceed an accepted baseline or an allocation ceiling in a target.
+* Roc nightly-2026-11-27-f79ae91 crashes in `roc check` when an app's
+  top-level constant re-exports a generator defined in an imported module
+  (roc-lang/roc#13572). Pass the generator to the target directly.
 
-Fixes for these limits are under way and will arrive in a later candidate.
 Please report what you find.
 
 == Upgrade and rebuild
