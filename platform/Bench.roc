@@ -22,9 +22,9 @@ import Target
 ##
 ## `TARGET bench` runs every workload of the executable (or the ones named on
 ## the command line). For each case it calls `setup` and then `run` many
-## times, measuring only `run`: time, retired instructions, cycles and
-## allocations of every run, then a CPU profile and an exact allocation
-## profile of the same case. A sized workload also reports how each cost and
+## times, measuring only `run`: time, allocations, and retired instructions
+## and cycles when hardware counters are available. It then records CPU and
+## allocation profiles for the same case. A sized workload reports how each cost and
 ## each function grows with the size. Build without `--fuzz` (`roc build
 ## --debug`) for undistorted numbers. `check`, `explore` and the other
 ## correctness commands skip workloads.

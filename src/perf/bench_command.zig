@@ -28,6 +28,7 @@
 //! ("roc-star-bench/0"), folded stacks per case, and `bench.app.html`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import("../roc_platform_abi.zig");
 const quality = @import("../quality_runner.zig");
 const capture = @import("capture.zig");
@@ -1644,6 +1645,10 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         doc.raw("- no debug info: functions are addresses; rebuild with --debug\n");
         limits += 1;
     }
+    if (!counters.available) {
+        doc.raw("- hardware counters are unavailable\n");
+        limits += 1;
+    }
     for (workloads) |*w| {
         for (w.growth.items) |g| {
             if (std.mem.eql(u8, g.metric, "cycles") or std.mem.eql(u8, g.metric, "realloc_moved_bytes")) continue;
@@ -1662,7 +1667,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
                 limits += 1;
             }
             if (c.summary[0].median < 5000) {
-                doc.p("- {s} / {s}: a run takes {s}, near the clock's 41.7 ns resolution; trust instructions over time\n", .{ w.name, sizeLabel(arena, c), agent.fmtDuration(arena, c.summary[0].median) });
+                doc.p("- {s} / {s}: a run takes {s}; measurement overhead can affect runs this short\n", .{ w.name, sizeLabel(arena, c), agent.fmtDuration(arena, c.summary[0].median) });
                 limits += 1;
                 break;
             }
@@ -1670,8 +1675,9 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
     }
     for (ctx.notes) |n| {
         const few_samples = std.mem.startsWith(u8, n, "cpu: ") and std.mem.indexOf(u8, n, " has only ") != null;
+        const incomplete = std.mem.startsWith(u8, n, "cpu: ") and std.mem.indexOf(u8, n, " stack walks stopped short ") != null;
         const mismatch = std.mem.startsWith(u8, n, "allocations: ") and std.mem.indexOf(u8, n, " saw ") != null;
-        if (few_samples or mismatch) {
+        if (few_samples or incomplete or mismatch) {
             doc.p("- {s}\n", .{n});
             limits += 1;
         }
@@ -1804,7 +1810,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         note(&notes, arena, "build: instrumented (--fuzz): every number here is distorted by sanitizer-coverage counters and comparison tracing (often several-fold); rebuild with roc build --debug (no --fuzz) to benchmark", .{});
     } else note(&notes, arena, "build: plain (no --fuzz): undistorted", .{});
     note(&notes, arena, "method: per case, warm-up runs (at least 1, up to 50 ms or 1000 runs), then timed runs until {d} runs and {d:.2} s, capped at {d:.2} s or {d} runs; every run is measured on its own, between the start of the Bench region and the hand-over of its result; setup is not measured", .{ o.min_runs, o.min_time_s, o.max_time_s, o.max_runs });
-    if (counters.available) {
+    if (counters.available and builtin.os.tag == .linux) {
+        note(&notes, arena, "method: user-space instructions and cycles come from Linux perf events on the benchmark thread (read overhead {d} instructions / {d} cycles subtracted). Time comes from the monotonic clock", .{ counters.overhead.instructions, counters.overhead.cycles });
+    } else if (counters.available) {
         note(&notes, arena, "method: instructions and cycles come from proc_pid_rusage (read overhead {d} instructions / {d} cycles subtracted); ns from the 24 MHz uptime clock (41.7 ns ticks), so runs shorter than a few microseconds are quantised", .{ counters.overhead.instructions, counters.overhead.cycles });
     } else note(&notes, arena, "method: time comes from the monotonic clock. Hardware counters are unavailable", .{});
     note(&notes, arena, "method: outliers are runs outside Tukey's fences (1.5 IQR beyond the quartiles); mad is the unscaled median absolute deviation", .{});
@@ -1815,6 +1823,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     for (workloads.items) |w| for (w.cases) |c| {
         if (o.allocs and (c.alloc_profile_allocs != @as(u64, @intFromFloat(c.summary[3].median)))) note(&notes, arena, "allocations: {s} / {s}: the allocation pass saw {d} allocations, the timed runs a median of {d:.0}", .{ w.name, c.label, c.alloc_profile_allocs, c.summary[3].median });
         if (o.cpu and c.cpu_total < 200) note(&notes, arena, "cpu: {s} / {s} has only {d} samples; its shares are rough", .{ w.name, c.label, c.cpu_total });
+        if (o.cpu and c.cpu_incomplete > 0) note(&notes, arena, "cpu: {s} / {s}: {d} stack walks stopped short of the host boundary", .{ w.name, c.label, c.cpu_incomplete });
     };
 
     const json = buildJson(arena, table, workloads.items, &o, notes.items) catch |err| fail("cannot build bench.json: {s}", .{@errorName(err)});

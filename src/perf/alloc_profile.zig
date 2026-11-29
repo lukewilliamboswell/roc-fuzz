@@ -148,14 +148,26 @@ noinline fn stackId() ?u32 {
         return intern(buffer[0..1]);
     }
     const fp = @frameAddress();
-    const result: capture.Walk = if (builtin.cpu.arch == .aarch64 and unwinder != null) tables: {
-        const sp = asm volatile ("mov %[r], sp"
-            : [r] "=r" (-> usize),
-        );
-        const pc = asm volatile ("adr %[r], ."
-            : [r] "=r" (-> usize),
-        );
-        const r = unwinder.?.unwind(.{ .pc = pc, .sp = sp, .fp = fp, .lr = 0 }, .live(sp, capture.boundary_fp), .exact, buffer[1..]);
+    const result: capture.Walk = if (unwinder) |walker| tables: {
+        const sp = switch (builtin.cpu.arch) {
+            .aarch64 => asm volatile ("mov %[r], sp"
+                : [r] "=r" (-> usize),
+            ),
+            .x86_64 => asm volatile ("movq %%rsp, %[r]"
+                : [r] "=r" (-> usize),
+            ),
+            else => unreachable,
+        };
+        const pc = switch (builtin.cpu.arch) {
+            .aarch64 => asm volatile ("adr %[r], ."
+                : [r] "=r" (-> usize),
+            ),
+            .x86_64 => asm volatile ("leaq (%%rip), %[r]"
+                : [r] "=r" (-> usize),
+            ),
+            else => unreachable,
+        };
+        const r = walker.unwind(.{ .pc = pc, .sp = sp, .fp = fp, .lr = 0 }, .live(sp, capture.boundary_fp), .exact, buffer[1..]);
         break :tables .{ .len = r.len, .complete = r.complete };
     } else capture.walk(fp, fp, capture.boundary_fp, buffer[1..]);
     if (!result.complete) totals.incomplete_stacks += 1;

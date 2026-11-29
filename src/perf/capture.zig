@@ -72,6 +72,8 @@ pub const Image = struct {
     slide: usize = 0,
     text_start: usize = 0,
     text_end: usize = 0,
+    /// Runtime bytes of the ELF executable's mapped unwind section.
+    eh_frame: []const u8 = &.{},
     /// Runtime addresses of every function the static linker recorded,
     /// sorted, with `text_end` appended as the final bound. Roc functions
     /// have no symbols but do appear here.
@@ -149,9 +151,10 @@ fn nameIs(field: [16]u8, name: []const u8) bool {
     return std.mem.eql(u8, field[0..len], name);
 }
 
-/// Describe the running executable. Needs only the dyld image list and the
-/// mapped `__LINKEDIT` segment; no file is read.
+/// Describe the running executable. ELF section names come from the file;
+/// the unwind table itself is already mapped.
 pub fn loadImage(gpa: std.mem.Allocator) !Image {
+    if (native_os == .linux) return loadElfImage();
     if (native_os != .macos) return .{};
     const header_ptr = _dyld_get_image_header(0) orelse return error.NoMainImage;
     const slide: usize = @bitCast(_dyld_get_image_vmaddr_slide(0));
@@ -205,6 +208,63 @@ pub fn loadImage(gpa: std.mem.Allocator) !Image {
     }
     try starts.append(gpa, text_end);
     return .{ .header = header_addr, .slide = slide, .text_start = text_start, .text_end = text_end, .function_starts = try starts.toOwnedSlice(gpa) };
+}
+
+fn loadElfImage() !Image {
+    const Section = struct {
+        addr: usize = 0,
+        size: usize = 0,
+        image: Image = .{},
+
+        fn inspect(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(data.?));
+            self.image.slide = info.addr;
+            for (info.phdr[0..info.phnum]) |ph| {
+                if (ph.type != .LOAD) continue;
+                if (ph.flags.X) {
+                    const start = info.addr + ph.vaddr;
+                    self.image.text_start = if (self.image.text_end == 0) start else @min(self.image.text_start, start);
+                    self.image.text_end = @max(self.image.text_end, start + ph.memsz);
+                }
+                if (self.size != 0 and ph.flags.R and self.addr >= ph.vaddr and
+                    self.addr - ph.vaddr <= ph.filesz and self.size <= ph.filesz - (self.addr - ph.vaddr))
+                {
+                    const ptr: [*]const u8 = @ptrFromInt(info.addr + self.addr);
+                    self.image.eh_frame = ptr[0..self.size];
+                }
+            }
+            return 1; // The executable is the first entry, including for static PIE.
+        }
+    };
+
+    const fd = std.c.open("/proc/self/exe", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.CannotOpenExecutable;
+    defer _ = std.c.close(fd);
+    const end = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (end <= 0) return error.CannotReadExecutable;
+    const len: usize = @intCast(end);
+    const mapping = std.c.mmap(null, len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    if (mapping == std.c.MAP_FAILED) return error.CannotMapExecutable;
+    defer _ = std.c.munmap(@ptrCast(@alignCast(mapping)), len);
+    const bytes = @as([*]const u8, @ptrCast(mapping))[0..len];
+    var reader: std.Io.Reader = .fixed(bytes);
+    const elf = try std.elf.Header.read(&reader);
+    var sections = elf.iterateSectionHeadersBuffer(bytes);
+    if (elf.shstrndx >= elf.shnum) return error.InvalidSectionNames;
+    sections.index = elf.shstrndx;
+    const names_header = (try sections.next()).?;
+    if (names_header.sh_offset > len or names_header.sh_size > len - names_header.sh_offset) return error.InvalidSectionNames;
+    const names = bytes[names_header.sh_offset..][0..names_header.sh_size];
+    sections.index = 0;
+    var section: Section = .{};
+    while (try sections.next()) |sh| {
+        if (sh.sh_name >= names.len or !std.mem.eql(u8, std.mem.sliceTo(names[sh.sh_name..], 0), ".eh_frame")) continue;
+        section.addr = sh.sh_addr;
+        section.size = sh.sh_size;
+        break;
+    }
+    _ = std.c.dl_iterate_phdr(Section.inspect, &section);
+    return section.image;
 }
 
 // ---------------------------------------------------------------------------

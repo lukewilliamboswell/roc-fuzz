@@ -150,7 +150,10 @@ pub noinline fn measuredRun(list: abi.RocListWith(u8, false)) Measured {
     const status = h.run_roc(list);
     const t1 = nowNs();
     var hw: counters.Reading = .{};
-    if (want_instructions) hw = counters.delta(hw0, counters.read());
+    if (want_instructions) {
+        hw = counters.delta(hw0, counters.read());
+        if (!counters.available) fatal("hardware instruction counters became unavailable", .{});
+    }
     tracking = false;
     const lowest = __sancov_lowest_stack;
     var costs: Costs = .{};
@@ -412,7 +415,12 @@ pub fn refresh() void {
     for (specs[0..spec_count]) |s| if (s.metric == .instructions) {
         want_instructions = true;
     };
-    if (want_instructions and counters.overhead.instructions == 0) calibrate();
+    if (want_instructions) requireInstructionCounters();
+}
+
+fn requireInstructionCounters() void {
+    if (counters.overhead.instructions == 0) calibrate();
+    if (!counters.available) fatal("hardware instruction counters are unavailable", .{});
 }
 
 pub fn maximizing() bool {
@@ -471,7 +479,7 @@ pub fn prepareKeepCost(argc: c_int, argv: [*][*:0]u8) void {
     const path = std.mem.span(argv[2]);
     const bytes = readFile(std.heap.c_allocator, path) catch |err| fatal("cannot read {s}: {s}", .{ path, @errorName(err) });
     want_instructions = want_instructions or kc.spec.metric == .instructions;
-    if (want_instructions and counters.overhead.instructions == 0) calibrate();
+    if (want_instructions) requireInstructionCounters();
     const first = rerun(bytes);
     if (first.status != 0) fatal("{s} is rejected by the target; a rejected input has no cost to keep", .{path});
     const costs = confirm(bytes, first.costs, 7);
@@ -1014,8 +1022,8 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
         } else paths.append(gpa, arg) catch fatal("out of memory", .{});
     }
     if (paths.items.len == 0) paths.append(gpa, ".roc-star/worst") catch {};
-    want_instructions = counters.available;
     calibrate();
+    want_instructions = counters.available;
     enabled = true;
     const Row = CostRow;
     var rows: std.ArrayList(Row) = .empty;
@@ -1058,21 +1066,34 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
             verdict = std.fmt.bufPrint(&verdict_buffer, "OVER {s}{s}", .{ metricFlag(v.budget.metric), if (v.budget.per_byte) "/byte" else "" }) catch "OVER";
         };
         const c = r.costs;
-        progress("{d:>12} {d:>8.1} {d:>14} {d:>10} {d:>8} {d:>12} {d:>12} {d:>12} {d:>8} {s:>12}  {s}\n", .{
-            c.get(.instructions),    @as(f64, @floatFromInt(c.get(.instructions))) / @as(f64, @floatFromInt(@max(r.len, budget.per_byte_floor))),
-            c.get(.allocs),          c.get(.alloc_bytes),
-            c.get(.peak_live_bytes), c.get(.realloc_moved_bytes),
-            c.get(.stack_bytes),     c.get(.ns),
-            r.len,                   verdict,
+        var instruction_buffer: [64]u8 = undefined;
+        const instructions = if (want_instructions)
+            std.fmt.bufPrint(&instruction_buffer, "{d:>12} {d:>8.1}", .{ c.get(.instructions), @as(f64, @floatFromInt(c.get(.instructions))) / @as(f64, @floatFromInt(@max(r.len, budget.per_byte_floor))) }) catch ""
+        else
+            "         n/a      n/a";
+        progress("{s} {d:>14} {d:>10} {d:>8} {d:>12} {d:>12} {d:>12} {d:>8} {s:>12}  {s}\n", .{
+            instructions,
+            c.get(.allocs),
+            c.get(.alloc_bytes),
+            c.get(.peak_live_bytes),
+            c.get(.realloc_moved_bytes),
+            c.get(.stack_bytes),
+            c.get(.ns),
+            r.len,
+            verdict,
             r.name,
         });
-        if (r.accepted) {
+        if (r.accepted and want_instructions) {
             sizes.append(gpa, @floatFromInt(r.len)) catch {};
             instr.append(gpa, @floatFromInt(c.get(.instructions))) catch {};
         }
     }
     if (fit(sizes.items, instr.items)) |f| progress("instructions grow as size^{d:.2} over these inputs (r2 {d:.2}, {d} inputs)\n", .{ f.exponent, f.r2, f.points });
-    progress("instructions and ns: minimum of {d} runs; other metrics exact; per byte uses a floor of {d} bytes\n", .{ runs, budget.per_byte_floor });
+    progress("{s}: minimum of {d} runs; other metrics exact; per byte uses a floor of {d} bytes\n", .{
+        if (want_instructions) "instructions and ns" else "ns",
+        runs,
+        budget.per_byte_floor,
+    });
     std.c._exit(if (over != 0) 1 else 0);
 }
 

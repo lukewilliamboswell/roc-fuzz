@@ -946,6 +946,9 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
             if (rank < 3 and f.kind == .roc) agentExcerpt(arena, out, sources, f.module, line);
         }
     };
+    const inputs = array(field(v, "inputs"));
+    const has_instructions = inputs.len > 0 and number(field(inputs[0], "instructions")) != null;
+    const cost_metric = if (has_instructions) "instructions" else "ns";
     const scaling = array(field(v, "scaling"));
     var concerning: usize = 0;
     for (scaling) |s| {
@@ -959,7 +962,7 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
         concerning += 1;
         out.print("- {s} grows as size^{d:.2} (r2 {d:.2}, {s})\n", .{ string(field(s, "metric")) orelse "?", k, r2, shapeOf(k) });
     }
-    if (concerning > 0) out.print("- find the worst input of each size: `{s} explore --maximize=instructions --agent`\n", .{agent.shellWord(arena, info.executable)});
+    if (concerning > 0) out.print("- find the worst input of each size: `{s} explore --maximize={s} --agent`\n", .{ agent.shellWord(arena, info.executable), cost_metric });
     if (field(v, "coverage")) |cov| {
         var never: std.ArrayList([]const u8) = .empty;
         for (array(field(cov, "functions"))) |f| {
@@ -976,23 +979,22 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
             out.raw("\n");
         }
     }
-    const inputs = array(field(v, "inputs"));
     if (inputs.len > 1) {
-        const metric: []const u8 = if (number(field(inputs[0], "instructions")) != null) "instructions" else "ns";
         const vals = try arena.alloc(f64, inputs.len);
-        for (inputs, 0..) |r, i| vals[i] = number(field(r, metric)) orelse -1;
+        for (inputs, 0..) |r, i| vals[i] = number(field(r, cost_metric)) orelse -1;
         const top = try topIndices(arena, vals, null, 3);
         number_ += 1;
-        out.print("### {d}. Costliest inputs by {s} (of {d})\n", .{ number_, metric, inputs.len });
+        out.print("### {d}. Costliest inputs by {s} (of {d})\n", .{ number_, cost_metric, inputs.len });
         for (top) |i| {
             const r = inputs[i];
-            out.print("- {s}: {s} {s}, {s}, {s} allocations\n", .{ string(field(r, "name")) orelse "?", fmtField(try arena.alloc(u8, 32), metric, vals[i]), metric, fmtBytes(try arena.alloc(u8, 32), number(field(r, "size")) orelse 0), fmtCount(try arena.alloc(u8, 32), number(field(r, "allocs")) orelse 0) });
+            out.print("- {s}: {s} {s}, {s}, {s} allocations\n", .{ string(field(r, "name")) orelse "?", fmtField(try arena.alloc(u8, 32), cost_metric, vals[i]), cost_metric, fmtBytes(try arena.alloc(u8, 32), number(field(r, "size")) orelse 0), fmtCount(try arena.alloc(u8, 32), number(field(r, "allocs")) orelse 0) });
         }
     }
     if (number_ == 0) out.raw("none\n");
 
     if (instrumented) try limits.append(arena, "build: instrumented (--fuzz): coverage hooks inflate CPU time several-fold and shift shares; rebuild with `roc build --debug` for CPU numbers, keep --fuzz for coverage");
     if (!debug_info) try limits.append(arena, "no debug info: functions show as addresses; rebuild with --debug");
+    if (inputs.len > 0 and !has_instructions) try limits.append(arena, "hardware counters are unavailable");
     if (cpu) |p| if (p.total < 200) try limits.append(arena, try std.fmt.allocPrint(arena, "only {d:.0} CPU samples: shares are rough; raise --time", .{p.total}));
     if (n_inputs < 5) try limits.append(arena, "fewer than 5 inputs: no scaling fit; pass a corpus directory");
     for (array(field(v, "notes"))) |n| if (string(n)) |s| {
