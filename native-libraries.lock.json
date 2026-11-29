@@ -1,29 +1,29 @@
 {
   "schema_version": 1,
   "kind": "link-inputs",
-  "repository": "lukewilliamboswell/roc-fuzz",
-  "release": "linker-inputs-sha256-87607c935001a854a31d2f954583e0f331dfcd16920ef7fde8824adf795ce502",
+  "repository": "lukewilliamboswell/roc-star",
+  "release": "linker-inputs-sha256-85f4fdf7e1a6f8f28b01e2083b63cf31d95792f48db4099596aee9b65a97601f",
   "manifest": {
     "asset": "build-input-release.json",
-    "sha256": "87607c935001a854a31d2f954583e0f331dfcd16920ef7fde8824adf795ce502"
+    "sha256": "85f4fdf7e1a6f8f28b01e2083b63cf31d95792f48db4099596aee9b65a97601f"
   },
   "source": {
-    "input_fingerprint": "eae4d9bcb8c748c1bd290b5a3502d6dbe0dd55a16dc63b0b3418133e1e6e3d5d",
-    "ref": "refs/heads/fix/nightly-2026-11-11-pie",
-    "repository": "lukewilliamboswell/roc-fuzz",
-    "sha": "f4e6e5b95f1978bad0d878b5c212b17cc1e3337e",
-    "workflow": "lukewilliamboswell/roc-fuzz/.github/workflows/link-inputs.yml"
+    "input_fingerprint": "ea1c4125af1175548e76fe711c8f1c4b5e99c52ea9883606703261c6cca91ec0",
+    "ref": "refs/heads/spike/profile-toolbox",
+    "repository": "lukewilliamboswell/roc-star",
+    "sha": "4e01ae252c1213d3f565f8afcd0daf4bca40ff66",
+    "workflow": "lukewilliamboswell/roc-star/.github/workflows/link-inputs.yml"
   },
   "targets": {
     "arm64mac": {
       "asset": "link-inputs-arm64mac.tar",
-      "sha256": "194d6547b7424272bd3cdabd7b2906dc4f88c3698036f87fa720aeeb44db50ba",
-      "size": 3010560
+      "sha256": "09077b51d86d516107c2e1e1f449c70412112c75880ab049165a682ccd2c18f3",
+      "size": 3044864
     },
     "x64musl": {
       "asset": "link-inputs-x64musl.tar",
-      "sha256": "1e6ccfa2a16797526dcb5159b49963ad78bb77346231ff91782c12a37159b914",
-      "size": 6615040
+      "sha256": "327b3a085b50500381577b7a95075bc25e56f81560f743decbecb445d4534a29",
+      "size": 6953984
     }
   }
 }
