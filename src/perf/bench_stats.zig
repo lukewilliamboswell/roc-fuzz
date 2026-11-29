@@ -99,6 +99,19 @@ pub const Class = enum {
         };
     }
 
+    /// The class of a free power `k` that no named shape fitted: never a
+    /// named class, which the fit has just rejected.
+    pub fn ofFreePower(k: f64) Class {
+        // Close to a whole power, the class says which; the label still
+        // gives the power, and the parts use it.
+        for ([_]Class{ .linear, .quadratic, .cubic }, 1..) |c, p| {
+            if (@abs(k - @as(f64, @floatFromInt(p))) <= 0.1) return c;
+        }
+        if (k < 1) return .sub_linear;
+        if (k < 3.4) return .super_linear;
+        return .exponential_or_worse;
+    }
+
     /// The class a power of n on its own falls in.
     pub fn ofPower(k: f64) Class {
         if (k < 0.15) return .constant;
@@ -147,6 +160,10 @@ pub const Growth = struct {
     /// costs follow a shape within their noise, far above it when they do
     /// not.
     misfit: f64 = 0,
+    /// The measured cost at `max_size`.
+    max_cost: f64 = 0,
+    /// No named shape fitted: the growing part is `scale * n^power`.
+    free: bool = false,
     /// When most of the growth happens between two neighbouring sizes and no
     /// shape fits (a limit, a change of algorithm): those sizes. 0: none.
     step_from: f64 = 0,
@@ -157,6 +174,7 @@ pub const Growth = struct {
     pub fn label(g: Growth, buf: []u8) []const u8 {
         if (g.step_to > 0) return std.fmt.bufPrint(buf, "a step between n={d} and n={d}", .{ g.step_from, g.step_to }) catch "a step";
         if (g.low == g.high) {
+            if (g.free) return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
             if (named(g.low)) return g.low.words();
             return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
         }
@@ -169,9 +187,23 @@ pub const Growth = struct {
         return @backingInt(g.low) > @backingInt(Class.linear) and g.power_low > 1.05;
     }
 
-    /// The growing part at size `n`.
+    /// The fitted growing part at size `n`.
     pub fn growingAt(g: Growth, n: f64) f64 {
+        if (g.free) return g.scale * std.math.pow(f64, n, g.power);
         return g.scale * shapeValue(g.shape, g.power, n);
+    }
+
+    /// The growing part of the measurement at the largest size: what is
+    /// left of it after the fixed cost, never more than was measured.
+    pub fn measuredGrowing(g: Growth) f64 {
+        return @max(g.max_cost - @min(g.fixed, g.max_cost), 0);
+    }
+
+    /// How far the fit is from the measurement at the largest size, as a
+    /// share of it.
+    pub fn errorAtMax(g: Growth) f64 {
+        if (g.max_cost <= 0) return 0;
+        return @abs(g.fixed + g.growingAt(g.max_size) - g.max_cost) / g.max_cost;
     }
 };
 
@@ -471,10 +503,11 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
             .max_size = max_size,
             .fixed_share = if (max_cost > 0) @min(f.fixed / max_cost, 1) else 0,
             .misfit = best.chi2 / dof,
+            .max_cost = max_cost,
         };
     }
-    // No named shape fits: report the free power.
-    const class = Class.ofPower(best_k);
+    // No named shape fits: report the free power with its own coefficient.
+    const class = Class.ofFreePower(best_k);
     return .{
         .exponent = loglog.slope,
         .r2 = loglog.r2,
@@ -491,6 +524,8 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         .max_size = max_size,
         .fixed_share = if (max_cost > 0) @min(best.fixed / max_cost, 1) else 0,
         .misfit = best.chi2 / dof,
+        .max_cost = max_cost,
+        .free = true,
     };
 }
 
@@ -683,6 +718,24 @@ test "growth: a start-up effect at the smallest size leaves the shape open" {
     const sizes = [_]f64{ 512, 1024, 2048, 4096, 8192 };
     const costs = [_]f64{ 37.29e6, 69.24e6, 144.27e6, 296.29e6, 602.35e6 };
     _ = try expectShape(&sizes, &costs, .linear, .n_log_n);
+}
+
+test "growth: the parts given add up to the measurement" {
+    // A power no named shape fits keeps its own coefficient (n^1.87 was
+    // printed as quadratic with n^2 evaluated on the n^1.87 coefficient).
+    const sizes = [_]f64{ 32, 64, 128, 256, 512 };
+    var costs: [5]f64 = undefined;
+    for (sizes, 0..) |n, i| costs[i] = 9000 * std.math.pow(f64, n, 1.87);
+    const g = fit(&sizes, &costs).?;
+    try std.testing.expect(g.free and !named(g.low));
+    try std.testing.expectApproxEqRel(costs[4], g.fixed + g.growingAt(g.max_size), 0.02);
+    // queueBench's requested bytes: the quadratic fit overshoots the
+    // largest case; the growing part reported is the measured one.
+    const qs = [_]f64{ 250, 500, 1000, 2000, 4000, 8000 };
+    const qb = [_]f64{ 71475, 267469, 1035980, 4036609, 16146534, 64280000 };
+    const q = fit(&qs, &qb).?;
+    try std.testing.expect(q.fixed + q.measuredGrowing() <= qb[5] * 1.0001);
+    try std.testing.expectApproxEqRel(qb[5], q.fixed + q.measuredGrowing(), 1e-6);
 }
 
 test "growth: a step across a limit is a step, not quadratic" {

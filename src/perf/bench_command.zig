@@ -186,6 +186,10 @@ pub const Options = struct {
     source_dirs: std.ArrayList([]const u8) = .empty,
     /// Run every case in this process (a crash then ends the bench).
     in_process: bool = false,
+    /// Seconds a case may take before it is killed and reported.
+    timeout_s: ?f64 = null,
+    /// Megabytes a case's process may hold.
+    memory_limit_mb: ?u64 = null,
     /// Sizes that replace a sized workload's declared ones.
     sizes: ?[]const u64 = null,
     /// Leave out declared sizes above this.
@@ -271,6 +275,11 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             o.scale = parseSeconds(arg, "--scale=");
         } else if (std.mem.eql(u8, arg, "--in-process")) {
             o.in_process = true;
+        } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
+            o.timeout_s = parseSeconds(arg, "--timeout=");
+        } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
+            o.memory_limit_mb = std.fmt.parseInt(u64, arg[15..], 10) catch fail("invalid --memory-limit: {s} (megabytes)", .{arg[15..]});
+            if (o.memory_limit_mb.? == 0) fail("--memory-limit must be positive", .{});
         } else if (std.mem.eql(u8, arg, "--serve")) {
             o.serve = true;
         } else if (std.mem.eql(u8, arg, "--no-open")) {
@@ -308,6 +317,8 @@ fn printHelp() void {
         \\  --max-size=N          leave out declared sizes above N
         \\  --scale=F             multiply the declared sizes by F (rounded)
         \\  --in-process          run every case in this process (for a debugger; a crash ends the bench)
+        \\  --timeout=SECONDS     kill and report a case that runs longer (default 10x the passes' limits, at least 300)
+        \\  --memory-limit=MB     kill and report a case whose process holds more (default half the machine's memory)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
         \\  --output=DIR          where bench.json, bench.app.html and folded/ go (default .roc-star/bench)
         \\  --serve               then serve the interactive report on 127.0.0.1 and open it: re-run a workload,
@@ -799,6 +810,10 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     current_case = std.fmt.allocPrint(arena, "{s} / {s}", .{ w.name, c.label }) catch "";
     defer current_case = null;
     if (o.in_process) {
+        // A crash ends this process: name the case first, so the last line
+        // before the crash says which one it was.
+        var b: [512]u8 = undefined;
+        writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} in this process\n", .{current_case.?}) catch "");
         runPasses(gpa, raw, w, c, o);
         return;
     }
@@ -826,8 +841,22 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
     var fds = [2]std.c.pollfd{ .{ .fd = data[0], .events = std.c.POLL.IN, .revents = 0 }, .{ .fd = err[0], .events = std.c.POLL.IN, .revents = 0 } };
     var open: usize = 2;
     var chunk: [65536]u8 = undefined;
+    // The child is watched while it runs: a case that runs past the
+    // timeout, or whose memory passes the limit, is killed and reported.
+    const started = nowNs();
+    const timeout_ns = secondsNs(caseTimeout(o));
+    const limit_bytes = memoryLimit(o);
+    var stopped: ?[]const u8 = null;
     while (open > 0) {
-        if (std.c.poll(&fds, fds.len, -1) < 0) continue;
+        if (stopped == null) {
+            if (nowNs() - started >= timeout_ns) {
+                stopped = std.fmt.allocPrint(arena, "timed out after {d:.0} s (--timeout)", .{caseTimeout(o)}) catch "timed out";
+            } else if (residentBytes(pid)) |rss| if (rss > limit_bytes) {
+                stopped = std.fmt.allocPrint(arena, "exceeded the memory limit: {s} resident against {s} (--memory-limit)", .{ agent.fmtBytes(arena, @floatFromInt(rss)), agent.fmtBytes(arena, @floatFromInt(limit_bytes)) }) catch "exceeded the memory limit";
+            };
+            if (stopped != null) _ = std.c.kill(pid, .KILL);
+        }
+        if (std.c.poll(&fds, fds.len, 100) <= 0) continue;
         for (&fds, 0..) |*f, i| {
             if (f.fd < 0 or f.revents == 0) continue;
             const n = std.c.read(f.fd, &chunk, chunk.len);
@@ -862,13 +891,83 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
             return;
         }
     }
-    c.failed = failureWords(arena, messages.items, st);
+    c.failed = stopped orelse failureWords(arena, messages.items, st);
+}
+
+/// Seconds one case may take: `--timeout`, else ten times the time the
+/// passes ask for, at least five minutes.
+fn caseTimeout(o: *const Options) f64 {
+    if (o.timeout_s) |t| return t;
+    return @max(300, 10 * (o.max_time_s * 3 + o.cpu_time_s * 3 + 1));
+}
+
+/// Bytes a case's process may hold: `--memory-limit` (MB), else half the
+/// machine's memory.
+fn memoryLimit(o: *const Options) u64 {
+    if (o.memory_limit_mb) |mb| return mb * 1024 * 1024;
+    return physicalMemory() / 2;
+}
+
+fn physicalMemory() u64 {
+    if (@import("builtin").os.tag.isDarwin()) {
+        var size: u64 = 0;
+        var len: usize = @sizeOf(u64);
+        if (std.c.sysctlbyname("hw.memsize", &size, &len, null, 0) == 0) return size;
+        return 8 << 30;
+    }
+    // glibc and musl: _SC_PHYS_PAGES 85, _SC_PAGESIZE 30.
+    const pages = sysconf_raw(85);
+    const page = sysconf_raw(30);
+    if (pages <= 0 or page <= 0) return 8 << 30;
+    return @as(u64, @intCast(pages)) * @as(u64, @intCast(page));
+}
+
+extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *anyopaque) c_int;
+extern "c" fn sysconf(name: c_int) c_long;
+fn sysconf_raw(name: c_int) c_long {
+    return sysconf(name);
+}
+
+/// The memory a child holds now: its physical footprint on macOS, its
+/// resident set on Linux; null when it cannot be read.
+fn residentBytes(pid: c_int) ?u64 {
+    if (@import("builtin").os.tag.isDarwin()) {
+        // rusage_info_v2: ri_phys_footprint is the 8th 64-bit field after
+        // the 16-byte uuid.
+        var info: [64]u64 = undefined;
+        if (proc_pid_rusage(pid, 2, &info) != 0) return null;
+        return info[2 + 7];
+    }
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/statm", .{pid}, 0) catch return null;
+    const file = std.c.fopen(path.ptr, "rb") orelse return null;
+    defer _ = std.c.fclose(file);
+    var buf: [128]u8 = undefined;
+    const n = std.c.fread(&buf, 1, buf.len, file);
+    var it = std.mem.tokenizeScalar(u8, buf[0..n], ' ');
+    _ = it.next() orelse return null;
+    const pages = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+    return pages * 4096;
+}
+
+/// What a signal that ended a case most likely means.
+fn signalWords(sig: u32) []const u8 {
+    return switch (sig) {
+        4 => "SIGILL: an illegal instruction",
+        5 => "SIGTRAP: a trap, such as a failed safety check",
+        6 => "SIGABRT: aborted",
+        8 => "SIGFPE: an arithmetic error",
+        9 => "SIGKILL: killed, by the system (out of memory?) or by hand",
+        10 => "SIGBUS: a bus error, often a stack overflow past the guard page",
+        11 => "SIGSEGV: a segmentation fault, often a stack overflow past the guard page",
+        else => "a signal",
+    };
 }
 
 /// The line of a child's stderr that says why it stopped, and how it stopped.
 fn failureWords(arena: std.mem.Allocator, stderr_text: []const u8, status: u32) []const u8 {
     const how: []const u8 = if (std.c.W.IFSIGNALED(status))
-        std.fmt.allocPrint(arena, "killed by signal {d}", .{@backingInt(std.c.W.TERMSIG(status))}) catch "killed by a signal"
+        std.fmt.allocPrint(arena, "killed by signal {d}, {s}", .{ @backingInt(std.c.W.TERMSIG(status)), signalWords(@intCast(@backingInt(std.c.W.TERMSIG(status)))) }) catch "killed by a signal"
     else
         std.fmt.allocPrint(arena, "exit code {d}", .{std.c.W.EXITSTATUS(status)}) catch "failed";
     var reason: ?[]const u8 = null;
@@ -1223,8 +1322,12 @@ fn growthWords(arena: std.mem.Allocator, g: stats.Growth, m: usize) ![]const u8 
     if (g.step_to > 0) return std.fmt.allocPrint(arena, "{s} (no shape fits: most of the change happens there; look for a limit or a change of method at that size)", .{shape});
     if (g.low == .constant) return shape;
     const fixed = if (g.fixed_share >= 0.01) try std.fmt.allocPrint(arena, "{s} fixed + ", .{metricValue(arena, m, g.fixed)}) else "";
-    if (g.shape == .linear) return std.fmt.allocPrint(arena, "{s}: {s}{s} per unit of size", .{ shape, fixed, metricValue(arena, m, g.scale) });
-    return std.fmt.allocPrint(arena, "{s}: {s}{s} growing at n={d}", .{ shape, fixed, metricValue(arena, m, g.growingAt(g.max_size)), g.max_size });
+    // The parts given add up to the largest measurement; a fit that misses
+    // it by more than 5% says so.
+    const off = g.errorAtMax();
+    const miss = if (off > 0.05) try std.fmt.allocPrint(arena, " (the fitted shape is {d:.0}% off the measurement there)", .{off * 100}) else "";
+    if (g.shape == .linear and !g.free and off <= 0.05) return std.fmt.allocPrint(arena, "{s}: {s}{s} per unit of size", .{ shape, fixed, metricValue(arena, m, g.scale) });
+    return std.fmt.allocPrint(arena, "{s}: {s}{s} growing at n={d}{s}", .{ shape, fixed, metricValue(arena, m, g.measuredGrowing()), g.max_size, miss });
 }
 
 /// What follows "grows": "as linear", "between linear and n log n", with

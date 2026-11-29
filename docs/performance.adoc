@@ -127,8 +127,13 @@ so name the workload when it should apply to one:
 Each case runs in a process of its own. A case that crashes, fails an
 `expect` or runs out of memory is reported as `FAILED` with its message, the
 other cases and workloads still run, the report is written, and `bench` exits
-with status 1. `--in-process` runs every case in the `bench` process instead,
-for a debugger; a crash then ends the bench.
+with status 1. A case that runs longer than `--timeout=SECONDS` (by default
+ten times what the passes ask for, at least five minutes) or whose process
+holds more than `--memory-limit=MB` (by default half the machine's memory) is
+killed and reported the same way, and a crash by a signal is named, such as a
+stack overflow. `--in-process` runs every case in the `bench` process instead,
+for a debugger; a crash then ends the bench, after a line that names the
+case.
 
 [source,text]
 ----
@@ -138,12 +143,12 @@ steady state  (workload, 6 cases)
   1000            1590         1.85 M ±0.0%      152.46 us ±1.4%      4000  1011.7 KiB     2.0 KiB
   8000             115        30.56 M ±0.0%        2.83 ms ±6.7%    32.0 k    61.3 MiB    15.7 KiB
   growth (fixed cost + the part that grows with size):
-    time             n^1.43 (super-linear): 2.05 ms growing at n=8000
-    instructions     n^1.38 (super-linear): 28.87 M growing at n=8000
+    time             n^1.32 (super-linear): 2.85 ms growing at n=8000
+    instructions     n^1.38 (super-linear): 30.38 M growing at n=8000
     allocations      linear: 4.00 per unit of size
-    requested bytes  quadratic: 67.2 MiB growing at n=8000
-    peak live bytes  linear: 2.00 B per unit of size
-  finding: requested bytes grow as quadratic: 67.2 MiB growing at n=8000, faster than instructions (n^1.38 (super-linear)); they are requested by the closure in turned (queueBench:27) 50.0% (grows as quadratic) and push (queueBench:18) 50.0% (grows as quadratic) of the largest case
+    requested bytes  n^1.99 (quadratic): 61.3 MiB growing at n=8000
+    peak live bytes  linear: 3.00 B per unit of size
+  finding: requested bytes grow as n^1.99 (quadratic): 61.3 MiB growing at n=8000, faster than instructions (n^1.38 (super-linear)); they are requested by the closure in turned (queueBench:27) 50.0% (grows as n^1.98 (quadratic)) and push (queueBench:18) 50.0% (grows as n^1.99 (quadratic)) of the largest case
   stacks: 100.0% of 12006 CPU samples reach the entry point; 0 dropped, 0 deeper than 1024 frames (middle left out); 10.0 kHz delivered of 10.0 kHz requested (10.0 kHz sent), 0.2 us per sample in the handler
   self time (size 8000, 2021 samples): memmove 68.1%, ...
 ----
@@ -182,7 +187,10 @@ The shape is the simplest that fits the measurements about as well as the
 best `fixed + c * n^k`, allowing for each case's noise. When the sizes cannot
 tell two shapes apart, `growth` says "between linear and n log n" instead of
 choosing; add sizes or widen their range to settle it. A cost that fits none
-of the shapes is given as `n^k`, as in "n^1.38 (super-linear)". A cost that
+of the shapes is given as `n^k` with the class it is closest to, as in
+"n^1.38 (super-linear)" or "n^1.99 (quadratic)". The fixed and growing parts
+printed add up to the largest measurement; when the fitted shape misses that
+measurement by more than 5%, the line says by how much. A cost that
 does most of its changing between two neighbouring sizes, and fits no shape,
 is reported as "a step between n=128 and n=256": look for a limit or a change
 of method there, not for a growth class.
