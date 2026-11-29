@@ -47,7 +47,8 @@ is the hands-on start.
 |xref:observations.adoc#check-what-passing-does-not-show[Goals, trace rules and allocation measurements]
 |Named events, rules about them, and measured regions
 |The goals reached, each with its first witness; trace and allocation failures;
-an exact per-example allocation baseline
+a per-example allocation baseline of ceilings that only tighten unless you
+raise them
 
 |Does a stateful component survive every sequence of calls?
 |A xref:modelling.adoc#describe-the-machine[`Model`]

@@ -39,6 +39,30 @@ Review the allocations and rerun `accept` to record new baselines.
 The repository moved to `lukewilliamboswell/roc-star`. Links to the old name
 redirect, and earlier releases keep their published assets and URLs.
 
+== Allocation baselines are ceilings
+
+An accepted allocation baseline is now a ratchet rather than an exact match.
+`check` and `run` pass when every compared statistic is at or below its
+accepted value, so a compiler release that allocates less no longer fails CI:
+
+* a value below its ceiling passes with `baseline_status` `improved`, and the
+  console, `--agent` and `report.json` name the `accept` that tightens the
+  baseline;
+* a value above its ceiling is a `finding` with `baseline_status` `exceeded`,
+  naming the example, region, statistic and both values;
+* an example that is new, removed, or has another revision, input or region
+  inventory is `baseline_changed` until `accept` records it, as before.
+
+`accept` lowers ceilings and records changed examples. It refuses to raise a
+ceiling, writes nothing and lists the values that would rise; pass
+`--allow-increase` to raise them. `deallocs` is recorded but not compared.
+The new `baseline_comparison` report field lists every value above or below
+its ceiling.
+
+Baselines saved as `roc-star-baseline/1` keep working unchanged: their values
+are read as ceilings. A report consumer that expects `baseline_status`
+`matched` after a passing `check` should also accept `improved`.
+
 == Move shared utilities to `Star`
 
 `Fuzz` now holds only fuzzing: target constructors, examples, generators,

@@ -185,7 +185,9 @@ A typed example is encoded into real corpus seed bytes; it does not need an
 inverse generator. Saved declarations keep original artifacts. Every example
 runs independently of corpus retention, exactly once in a fresh process during
 checking or acceptance. Increment revisions when an example's meaning changes.
-The baseline also checks the actual input digest, even if the revision is unchanged.
+The baseline also checks the actual input digest, even if the revision is unchanged:
+an example with a new revision or digest needs `accept` to record its allocation
+ceilings again.
 
 == Handle invalid input deliberately
 

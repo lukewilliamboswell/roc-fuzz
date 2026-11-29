@@ -4,7 +4,8 @@
 //! one new process. Baselines contain complete observations, never sampled costs.
 const std = @import("std");
 const builtin = @import("builtin");
-const agent = @import("perf/agent.zig");
+/// Public so the native fixture can switch on agent output as a target does.
+pub const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
 
 pub const worker_format = "roc-star-worker/1";
@@ -209,6 +210,7 @@ fn failError(err: anyerror) noreturn {
         const renamed: []const u8 = if (std.mem.startsWith(u8, arg, "--artifact-dir")) " (run, check and accept write their evidence to --report-dir=DIR)" else "";
         fail(std.fmt.bufPrint(&buffer, "unknown option {s}{s}; TARGET --help lists the options", .{ arg, renamed }) catch "unknown option");
     };
+    if (err == error.AllowIncreaseAppliesOnlyToAccept) fail("--allow-increase applies only to accept: check and run never change the baseline");
     fail(@errorName(err));
 }
 
@@ -327,69 +329,136 @@ pub fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
     };
 }
 
-pub fn entryEqual(a: BaselineEntry, b: BaselineEntry) bool {
-    if (!std.mem.eql(u8, a.host_target, b.host_target) or !std.mem.eql(u8, a.profile, b.profile) or !std.mem.eql(u8, a.metric_version, b.metric_version) or a.examples.len != b.examples.len) return false;
-    for (a.examples, b.examples) |left, right| {
-        if (!std.mem.eql(u8, left.name, right.name) or !std.mem.eql(u8, left.revision, right.revision) or !std.mem.eql(u8, left.input_sha256, right.input_sha256) or !jsonEqual(left.observations, right.observations)) return false;
+/// The statistics an accepted baseline holds as ceilings: for each, a lower
+/// value for the same input and regions means less allocator work or less
+/// memory held. `deallocs` is recorded but not compared. It follows from
+/// three that are (entry_live_allocs + allocs = exit_live_allocs + deallocs),
+/// and on its own a higher count can be an improvement: a region that frees
+/// memory it was given.
+pub const ceiling_statistics = [_][]const u8{ "allocs", "reallocs", "requested_bytes", "peak_live_bytes", "entry_live_allocs", "entry_live_bytes", "exit_live_allocs", "exit_live_bytes" };
+
+/// One statistic of one region whose observed value differs from its
+/// accepted ceiling.
+pub const StatisticChange = struct {
+    example: []const u8,
+    region: []const u8,
+    region_id: u64,
+    statistic: []const u8,
+    accepted: u64,
+    observed: u64,
+};
+
+/// An example whose accepted ceilings no longer apply, or that has none.
+pub const ExampleChange = struct {
+    example: []const u8,
+    /// `new`, `removed`, `revision`, `input`, `regions` or `metric_version`.
+    reason: []const u8,
+    detail: []const u8,
+};
+
+/// How the observations of `check`, `run` or `accept` compare with the
+/// accepted entry for this host and profile.
+pub const Comparison = struct {
+    /// Values above their ceiling: a finding for `check` and `run`, and
+    /// what `accept` refuses to raise without `--allow-increase`.
+    exceeded: []const StatisticChange = &.{},
+    /// Values below their ceiling: `accept` lowers the ceiling to them.
+    improved: []const StatisticChange = &.{},
+    /// Examples whose inventory, revision, input or regions changed, so
+    /// `accept` records them afresh.
+    changed_examples: []const ExampleChange = &.{},
+    /// The command that acts on this comparison, when one is needed.
+    next_command: ?[]const u8 = null,
+
+    pub fn status(self: Comparison) []const u8 {
+        if (self.exceeded.len != 0) return "exceeded";
+        if (self.changed_examples.len != 0) return "changed";
+        if (self.improved.len != 0) return "improved";
+        return "matched";
     }
-    return true;
+};
+
+fn regionName(region: std.json.Value) []const u8 {
+    if (region != .object) return "?";
+    const name = region.object.get("name") orelse return "?";
+    return if (name == .string) name.string else "?";
 }
 
-/// The names of the examples that differ between two entries: added,
-/// removed, or with another revision, input or observations.
-fn changedExamples(allocator: Allocator, prior: BaselineEntry, current: BaselineEntry) ![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
-    for (current.examples) |example| {
-        const same = for (prior.examples) |old| {
-            if (std.mem.eql(u8, old.name, example.name)) break std.mem.eql(u8, old.revision, example.revision) and std.mem.eql(u8, old.input_sha256, example.input_sha256) and jsonEqual(old.observations, example.observations) and std.mem.eql(u8, prior.metric_version, current.metric_version);
-        } else false;
-        if (same) continue;
-        const found: ?BaselineExample = for (prior.examples) |old| {
-            if (std.mem.eql(u8, old.name, example.name)) break old;
-        } else null;
-        if (found) |old| {
-            try names.append(allocator, try std.fmt.allocPrint(allocator, "{s} ({s})", .{ example.name, try observationChanges(allocator, old, example) }));
-        } else try names.append(allocator, try std.fmt.allocPrint(allocator, "{s} (new)", .{example.name}));
-    }
-    for (prior.examples) |old| {
-        const kept = for (current.examples) |example| {
-            if (std.mem.eql(u8, old.name, example.name)) break true;
-        } else false;
-        if (!kept) try names.append(allocator, try std.fmt.allocPrint(allocator, "{s} (no longer declared)", .{old.name}));
-    }
-    return names.items;
-}
-
-/// How an example's observations moved from the baseline: "region stat
-/// old -> new", at most four.
-fn observationChanges(allocator: Allocator, old: BaselineExample, new: BaselineExample) ![]const u8 {
-    if (!std.mem.eql(u8, old.revision, new.revision)) return std.fmt.allocPrint(allocator, "revision {s} -> {s}", .{ old.revision, new.revision });
-    if (!std.mem.eql(u8, old.input_sha256, new.input_sha256)) return "its input changed";
-    if (old.observations != .array or new.observations != .array) return "observations differ";
-    const a = old.observations.array.items;
-    const b = new.observations.array.items;
-    if (a.len != b.len) return std.fmt.allocPrint(allocator, "{d} regions -> {d}", .{ a.len, b.len });
-    var text: std.ArrayList(u8) = .empty;
-    var listed: usize = 0;
-    for (a, b) |ra, rb| {
-        const name = if (ra == .object) (if (ra.object.get("name")) |n| (if (n == .string) n.string else "?") else "?") else "?";
-        const sa = if (ra == .object) ra.object.get("stats") else null;
-        const sb = if (rb == .object) rb.object.get("stats") else null;
-        if (sa == null or sb == null or sa.? != .object) continue;
-        var it = sa.?.object.iterator();
-        while (it.next()) |entry| {
-            const before = unsigned(entry.value_ptr.*) orelse continue;
-            const after = unsignedField(sb.?, entry.key_ptr.*) orelse continue;
-            if (before == after) continue;
-            if (listed == 4) {
-                try text.appendSlice(allocator, ", ...");
-                return text.items;
-            }
-            try text.print(allocator, "{s}{s} {s} {d} -> {d}", .{ if (listed == 0) "" else ", ", name, entry.key_ptr.*, before, after });
-            listed += 1;
+/// Why two region inventories are not the same, or null when every region
+/// has the same identity and both hold every compared statistic.
+fn regionDifference(allocator: Allocator, accepted: std.json.Value, observed: std.json.Value) !?[]const u8 {
+    if (accepted != .array or observed != .array) return "the observations are not a region list";
+    const a = accepted.array.items;
+    const b = observed.array.items;
+    if (a.len != b.len) return try std.fmt.allocPrint(allocator, "{d} regions, accepted {d}", .{ b.len, a.len });
+    for (a, b, 1..) |old, new, index| {
+        if (old != .object or new != .object) return "the observations are not a region list";
+        inline for (.{ "id", "parent_id", "name", "occurrence" }) |key| {
+            const left = old.object.get(key) orelse return try std.fmt.allocPrint(allocator, "accepted region {d} has no {s}", .{ index, key });
+            const right = new.object.get(key) orelse return try std.fmt.allocPrint(allocator, "region {d} has no {s}", .{ index, key });
+            if (!jsonEqual(left, right)) return try std.fmt.allocPrint(allocator, "region {d} is {s}, accepted {s}", .{ index, regionName(new), regionName(old) });
+        }
+        const old_stats = old.object.get("stats") orelse return try std.fmt.allocPrint(allocator, "accepted region {d} has no statistics", .{index});
+        const new_stats = new.object.get("stats") orelse return try std.fmt.allocPrint(allocator, "region {d} has no statistics", .{index});
+        for (ceiling_statistics) |key| {
+            if (unsignedField(old_stats, key) == null) return try std.fmt.allocPrint(allocator, "accepted region {d} has no {s}", .{ index, key });
+            if (unsignedField(new_stats, key) == null) return try std.fmt.allocPrint(allocator, "region {d} has no {s}", .{ index, key });
         }
     }
-    return if (listed == 0) "observations differ" else text.items;
+    return null;
+}
+
+fn findExample(examples: []const BaselineExample, name: []const u8) ?BaselineExample {
+    for (examples) |example| if (std.mem.eql(u8, example.name, name)) return example;
+    return null;
+}
+
+/// Compare observations with an accepted entry, example by example. An
+/// example compares statistic by statistic only when its name, revision,
+/// input digest, region inventory and metric version are the accepted ones;
+/// otherwise its ceilings describe another measurement and it is listed in
+/// `changed_examples`.
+pub fn compareEntries(allocator: Allocator, accepted: BaselineEntry, observed: BaselineEntry) !Comparison {
+    var exceeded: std.ArrayList(StatisticChange) = .empty;
+    var improved: std.ArrayList(StatisticChange) = .empty;
+    var changed: std.ArrayList(ExampleChange) = .empty;
+    const same_metric = std.mem.eql(u8, accepted.metric_version, observed.metric_version);
+    for (observed.examples) |example| {
+        const old = findExample(accepted.examples, example.name) orelse {
+            try changed.append(allocator, .{ .example = example.name, .reason = "new", .detail = "not in the baseline" });
+            continue;
+        };
+        if (!same_metric) {
+            try changed.append(allocator, .{ .example = example.name, .reason = "metric_version", .detail = try std.fmt.allocPrint(allocator, "metric version {s}, accepted {s}", .{ observed.metric_version, accepted.metric_version }) });
+        } else if (!std.mem.eql(u8, old.revision, example.revision)) {
+            try changed.append(allocator, .{ .example = example.name, .reason = "revision", .detail = try std.fmt.allocPrint(allocator, "revision {s}, accepted {s}", .{ example.revision, old.revision }) });
+        } else if (!std.mem.eql(u8, old.input_sha256, example.input_sha256)) {
+            try changed.append(allocator, .{ .example = example.name, .reason = "input", .detail = "its input changed" });
+        } else if (try regionDifference(allocator, old.observations, example.observations)) |detail| {
+            try changed.append(allocator, .{ .example = example.name, .reason = "regions", .detail = detail });
+        } else for (old.observations.array.items, example.observations.array.items) |old_region, new_region| {
+            const old_stats = old_region.object.get("stats").?;
+            const new_stats = new_region.object.get("stats").?;
+            for (ceiling_statistics) |key| {
+                const ceiling = unsignedField(old_stats, key).?;
+                const value = unsignedField(new_stats, key).?;
+                if (value == ceiling) continue;
+                const change = StatisticChange{ .example = example.name, .region = regionName(new_region), .region_id = unsignedField(new_region, "id") orelse 0, .statistic = key, .accepted = ceiling, .observed = value };
+                try (if (value > ceiling) &exceeded else &improved).append(allocator, change);
+            }
+        }
+    }
+    for (accepted.examples) |old| {
+        if (findExample(observed.examples, old.name) == null) try changed.append(allocator, .{ .example = old.name, .reason = "removed", .detail = "no longer declared" });
+    }
+    return .{ .exceeded = exceeded.items, .improved = improved.items, .changed_examples = changed.items };
+}
+
+/// Every example of a first acceptance is new.
+fn newExamples(allocator: Allocator, entry: BaselineEntry) ![]const ExampleChange {
+    const changes = try allocator.alloc(ExampleChange, entry.examples.len);
+    for (changes, entry.examples) |*change, example| change.* = .{ .example = example.name, .reason = "new", .detail = "not in the baseline" };
+    return changes;
 }
 
 fn validateExamples(examples: []const Example) !void {
@@ -767,6 +836,7 @@ const Report = struct {
     outcome: []const u8 = "passed",
     baseline_status: []const u8 = "not_checked",
     baseline_path: []const u8,
+    baseline_comparison: Comparison = .{},
     examples: []const ExampleReport = &.{},
     exploration: ExplorationReport = .{},
     error_message: ?[]const u8 = null,
@@ -834,6 +904,7 @@ const Options = struct {
     detailed: bool = false,
     no_detect_leaks: bool = false,
     allow_unreached_goals: bool = false,
+    allow_increase: bool = false,
     corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
@@ -882,6 +953,8 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             try exploration_args.append(allocator, arg);
         } else if (std.mem.eql(u8, arg, "--allow-unreached-goals")) {
             options.allow_unreached_goals = true;
+        } else if (std.mem.eql(u8, arg, "--allow-increase")) {
+            options.allow_increase = true;
         } else if (valueAfter(arg, "--max-input-size=")) |value| {
             const length = try std.fmt.parseUnsigned(usize, value, 10);
             if (length == 0 or length > max_input_len) return error.InvalidMaximumInputSize;
@@ -908,6 +981,7 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             return error.UnknownQualityOption;
         } else try positional.append(allocator, arg);
     }
+    if (options.allow_increase and !std.mem.eql(u8, options.command, "accept")) return error.AllowIncreaseAppliesOnlyToAccept;
     if (time) |seconds| {
         options.campaign_deadline_ms = if (seconds == 0) null else try std.math.add(u64, try std.math.mul(u64, seconds, 1000), try std.math.add(u64, options.timeout_ms, 5000));
     } else if (has_runs) options.campaign_deadline_ms = null else options.campaign_deadline_ms = try std.math.add(u64, 65_000, options.timeout_ms);
@@ -1269,6 +1343,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8) !vo
         }
         try message.print(allocator, "  {s}\n", .{goal});
     }
+    try baselineConsole(allocator, report, &message);
     // One replayed input is no campaign, so it is told what it reached.
     if (commandIs(report.goals.status, "not_graded") and report.examples.len == 1) {
         const reached = report.examples[0].goals_reached orelse &.{};
@@ -1319,7 +1394,10 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     const path = try std.fs.path.join(allocator, &.{ report_dir, "report.json" });
     try atomicWrite(allocator, path, try json(allocator, report));
     const summary_path = try std.fs.path.join(allocator, &.{ report_dir, "summary.md" });
-    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, try goalSummary(allocator, report.goals) });
+    var baseline: std.ArrayList(u8) = .empty;
+    try baselineConsole(allocator, report, &baseline);
+    const baseline_section = if (baseline.items.len == 0) "" else try std.fmt.allocPrint(allocator, "\n## Allocation baseline\n\n```\n{s}```\n", .{baseline.items});
+    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, baseline_section, try goalSummary(allocator, report.goals) });
     try atomicWrite(allocator, summary_path, summary);
 }
 
@@ -1341,9 +1419,99 @@ fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8) !v
 var supervisor_executable: []const u8 = "";
 var invocation: []const []const u8 = &.{};
 var current_target: []const u8 = "";
-/// The examples whose observations differ from the baseline, when its status
-/// is `changed`.
-var baseline_changed_examples: []const []const u8 = &.{};
+/// The baseline options of this invocation, which an `accept` it suggests
+/// must repeat.
+var baseline_option: ?[]const u8 = null;
+var profile_option: []const u8 = "default";
+
+/// The `accept` that acts on this invocation's baseline comparison.
+fn acceptCommand(allocator: Allocator, target: []const u8, raise: bool, for_agent: bool) []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.append(allocator, "accept") catch {};
+    if (baseline_option) |path| parts.append(allocator, std.fmt.allocPrint(allocator, "--baseline={s}", .{path}) catch "") catch {};
+    if (!commandIs(profile_option, "default")) parts.append(allocator, std.fmt.allocPrint(allocator, "--profile={s}", .{profile_option}) catch "") catch {};
+    if (raise) parts.append(allocator, "--allow-increase") catch {};
+    if (for_agent) parts.append(allocator, agent.flag) catch {};
+    return agentCommand(allocator, target, parts.items);
+}
+
+/// `EXAMPLE: REGION STATISTIC OBSERVED, accepted CEILING`, or, for a ceiling
+/// `accept` moved, `EXAMPLE: REGION STATISTIC OLD -> NEW`.
+fn statisticChangeText(allocator: Allocator, change: StatisticChange, moved: bool) []const u8 {
+    if (moved) return std.fmt.allocPrint(allocator, "{s}: {s} {s} {d} -> {d}", .{ change.example, change.region, change.statistic, change.accepted, change.observed }) catch "";
+    return std.fmt.allocPrint(allocator, "{s}: {s} {s} {d}, accepted {d}", .{ change.example, change.region, change.statistic, change.observed, change.accepted }) catch "";
+}
+
+/// How many baseline values or examples the console lists; the report lists them all.
+const printed_change_limit = 8;
+
+fn printStatisticChanges(allocator: Allocator, message: *std.ArrayList(u8), changes: []const StatisticChange, moved: bool) !void {
+    for (changes, 0..) |change, index| {
+        if (index == printed_change_limit) {
+            try message.print(allocator, "  and {d} more, listed in report.json\n", .{changes.len - index});
+            break;
+        }
+        try message.print(allocator, "  {s}\n", .{statisticChangeText(allocator, change, moved)});
+    }
+}
+
+fn printExampleChanges(allocator: Allocator, message: *std.ArrayList(u8), changes: []const ExampleChange) !void {
+    for (changes, 0..) |change, index| {
+        if (index == printed_change_limit) {
+            try message.print(allocator, "  and {d} more, listed in report.json\n", .{changes.len - index});
+            break;
+        }
+        try message.print(allocator, "  {s}: {s}\n", .{ change.example, change.detail });
+    }
+}
+
+fn plural(count: usize, one: []const u8, many: []const u8) []const u8 {
+    return if (count == 1) one else many;
+}
+
+/// The console lines for the allocation baseline: what moved, and what to run.
+fn baselineConsole(allocator: Allocator, report: Report, message: *std.ArrayList(u8)) !void {
+    const comparison = report.baseline_comparison;
+    const exceeded = comparison.exceeded;
+    const improved = comparison.improved;
+    const changed = comparison.changed_examples;
+    if (commandIs(report.command, "accept")) {
+        if (commandIs(report.baseline_status, "exceeded")) {
+            try message.print(allocator, "accept refused: {d} {s} would rise above the baseline; nothing was written:\n", .{ exceeded.len, plural(exceeded.len, "value", "values") });
+            try printStatisticChanges(allocator, message, exceeded, false);
+            try message.print(allocator, "To raise them, if the increase is intended: {s}\n", .{comparison.next_command orelse ""});
+            return;
+        }
+        if (!commandIs(report.baseline_status, "accepted")) return;
+        if (improved.len != 0) try message.print(allocator, "Tightened {d} {s}:\n", .{ improved.len, plural(improved.len, "value", "values") });
+        try printStatisticChanges(allocator, message, improved, true);
+        if (exceeded.len != 0) try message.print(allocator, "Raised {d} {s} (--allow-increase):\n", .{ exceeded.len, plural(exceeded.len, "value", "values") });
+        try printStatisticChanges(allocator, message, exceeded, true);
+        if (changed.len != 0) try message.print(allocator, "Recorded ceilings for {d} {s}:\n", .{ changed.len, plural(changed.len, "example", "examples") });
+        try printExampleChanges(allocator, message, changed);
+        return;
+    }
+    if (exceeded.len != 0) {
+        try message.print(allocator, "Above the baseline ({d} {s}):\n", .{ exceeded.len, plural(exceeded.len, "value", "values") });
+        try printStatisticChanges(allocator, message, exceeded, false);
+    }
+    if (changed.len != 0) {
+        try message.print(allocator, "Needs acceptance ({d} {s}; the accepted ceilings describe another input or other regions):\n", .{ changed.len, plural(changed.len, "example", "examples") });
+        try printExampleChanges(allocator, message, changed);
+    }
+    if (improved.len != 0) {
+        try message.print(allocator, "Below the baseline ({d} {s}; this does not fail the run):\n", .{ improved.len, plural(improved.len, "value", "values") });
+        try printStatisticChanges(allocator, message, improved, false);
+    }
+    const next = comparison.next_command orelse return;
+    if (exceeded.len != 0) {
+        try message.print(allocator, "If the increase is intended, raise the baseline: {s}\n", .{next});
+    } else if (changed.len != 0) {
+        try message.print(allocator, "Record ceilings for them: {s}\n", .{next});
+    } else if (improved.len != 0) {
+        try message.print(allocator, "Tighten the baseline: {s}\n", .{next});
+    }
+}
 
 /// `EXE [--target=NAME] PART...`, every part one shell word.
 fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
@@ -1535,6 +1703,63 @@ fn joinNames(allocator: Allocator, names: []const []const u8, limit: usize) []co
     return text.items;
 }
 
+fn agentStatisticChanges(doc: *agent.Doc, indent: []const u8, changes: []const StatisticChange, moved: bool) void {
+    for (changes, 0..) |change, index| {
+        if (index == 20) {
+            doc.p("{s}- and {d} more: `baseline_comparison` in the report\n", .{ indent, changes.len - index });
+            break;
+        }
+        if (moved) {
+            doc.p("{s}- `{s}`, region `{s}`: {s} {d} -> {d}\n", .{ indent, change.example, change.region, change.statistic, change.accepted, change.observed });
+        } else doc.p("{s}- `{s}`, region `{s}`: {s} {d}, accepted {d}\n", .{ indent, change.example, change.region, change.statistic, change.observed, change.accepted });
+    }
+}
+
+/// The allocation baseline's findings: values above their ceilings, values
+/// an `accept --allow-increase` raised, and examples recorded afresh or
+/// needing it. Returns the last finding number used.
+fn agentBaseline(doc: *agent.Doc, allocator: Allocator, report: Report, first: usize) usize {
+    var number = first;
+    const comparison = report.baseline_comparison;
+    const target = report.target;
+    const accepting = commandIs(report.command, "accept");
+    const accepted = commandIs(report.baseline_status, "accepted");
+    if (comparison.exceeded.len != 0 and (accepted or commandIs(report.baseline_status, "exceeded"))) {
+        number += 1;
+        if (accepted) {
+            doc.p("### {d}. raised {d} accepted allocation {s} (--allow-increase)\n", .{ number, comparison.exceeded.len, plural(comparison.exceeded.len, "value", "values") });
+        } else doc.p("### {d}. allocations above the baseline ({d} {s})\n", .{ number, comparison.exceeded.len, plural(comparison.exceeded.len, "value", "values") });
+        agentStatisticChanges(doc, "", comparison.exceeded, accepted);
+        if (!accepted) {
+            doc.p("- baseline: `{s}`; observations: `examples[].observations` in the report\n", .{report.baseline_path});
+            for (report.examples) |example| if (commandIs(example.name, comparison.exceeded[0].example)) {
+                doc.p("- see where `{s}` allocates: `{s}`\n", .{ example.name, agentCommand(allocator, target, &.{ "profile", example.input_path, agent.flag }) });
+                break;
+            };
+            doc.p("- {s}if the increase is intended, raise the ceilings: `{s}`\n", .{ if (accepting) "nothing was written; " else "", acceptCommand(allocator, target, true, true) });
+        }
+    }
+    if (comparison.changed_examples.len != 0 and (accepted or commandIs(report.baseline_status, "changed") or commandIs(report.baseline_status, "exceeded"))) {
+        number += 1;
+        const count = comparison.changed_examples.len;
+        if (accepted) {
+            doc.p("### {d}. recorded ceilings for {d} {s}\n", .{ number, count, plural(count, "example", "examples") });
+        } else doc.p("### {d}. allocation baseline needs acceptance ({d} {s})\n", .{ number, count, plural(count, "example", "examples") });
+        for (comparison.changed_examples, 0..) |change, index| {
+            if (index == 20) {
+                doc.p("- and {d} more: `baseline_comparison` in the report\n", .{count - index});
+                break;
+            }
+            doc.p("- `{s}`: {s}\n", .{ change.example, change.detail });
+        }
+        if (!accepted) {
+            doc.raw("- the accepted ceilings describe another input or other regions, so they are not compared\n");
+            if (comparison.exceeded.len == 0) doc.p("- record ceilings for them: `{s}`\n", .{acceptCommand(allocator, target, false, true)});
+        }
+    }
+    return number;
+}
+
 fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
     var doc = agent.Doc.init(allocator);
     const target = report.target;
@@ -1554,9 +1779,12 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         if (single_input) {
             doc.raw(": the input passed");
         } else if (commandIs(report.command, "accept")) {
-            doc.p(": recorded the observations of {d} examples in the baseline", .{report.examples.len});
+            const comparison = report.baseline_comparison;
+            doc.p(": accepted the observations of {d} examples as the baseline: tightened {d} {s}, raised {d}, recorded ceilings for {d} {s}", .{ report.examples.len, comparison.improved.len, plural(comparison.improved.len, "value", "values"), comparison.exceeded.len, comparison.changed_examples.len, plural(comparison.changed_examples.len, "example", "examples") });
         } else {
             if (report.examples.len != 0) doc.p(": {d} example{s} passed", .{ report.examples.len, if (report.examples.len == 1) "" else "s" });
+            if (commandIs(report.baseline_status, "matched")) doc.raw(", at the allocation baseline");
+            if (commandIs(report.baseline_status, "improved")) doc.p(", {d} allocation {s} below the baseline", .{ report.baseline_comparison.improved.len, plural(report.baseline_comparison.improved.len, "value", "values") });
             if (exploring) doc.p("{s}exploration ran {d} inputs ({d} kept) without a finding", .{ if (report.examples.len != 0) "; " else ": ", report.exploration.attempted, report.exploration.accepted });
         }
     } else if (failed_examples.items.len > 0) {
@@ -1566,8 +1794,13 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         } else doc.p(": {d} of {d} examples failed, first {s} ({s})", .{ failed_examples.items.len, report.examples.len, first.name, first.finding_kind orelse first.outcome });
     } else if (exploration_finding) {
         doc.p(": exploration found a failing input ({s})", .{report.exploration.finding_kind orelse "unknown"});
+    } else if (commandIs(report.baseline_status, "exceeded")) {
+        const exceeded = report.baseline_comparison.exceeded;
+        const refused = commandIs(report.command, "accept");
+        doc.p(": {s}{d} allocation {s} {s} the baseline, such as {s}", .{ if (refused) "accept refused and wrote nothing; " else "", exceeded.len, plural(exceeded.len, "value", "values"), if (refused) "would rise above" else "above", statisticChangeText(allocator, exceeded[0], false) });
     } else if (commandIs(report.outcome, "baseline_changed")) {
-        doc.p(": the allocation observations of {d} example{s} differ from the baseline", .{ baseline_changed_examples.len, if (baseline_changed_examples.len == 1) "" else "s" });
+        const changed = report.baseline_comparison.changed_examples;
+        doc.p(": {d} example{s} need{s} acceptance: the accepted ceilings describe another input or other regions", .{ changed.len, if (changed.len == 1) "" else "s", if (changed.len == 1) "s" else "" });
     } else if (commandIs(report.outcome, "inconclusive")) {
         if (exploring and report.exploration.accepted == 0) {
             doc.raw(": exploration kept no input, so nothing was tested");
@@ -1626,13 +1859,7 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         } else doc.raw("- witness: not saved\n");
     }
     if (report.exploration.worst_case_summary) |summary| number = agentWorstCases(&doc, allocator, target, summary, number);
-    if (commandIs(report.outcome, "baseline_changed")) {
-        number += 1;
-        doc.p("### {d}. allocation baseline changed\n", .{number});
-        doc.p("- examples whose observations differ: {s}\n", .{joinNames(allocator, baseline_changed_examples, 20)});
-        doc.p("- baseline: `{s}`; current observations: `examples[].observations` in the report below\n", .{report.baseline_path});
-        doc.p("- if the change is intended: `{s}`\n", .{agentCommand(allocator, target, &.{ "accept", agent.flag })});
-    }
+    number = agentBaseline(&doc, allocator, report, number);
     if (report.goals.unreached.len != 0 and !single_input) {
         number += 1;
         doc.p("### {d}. goals never reached ({d} of {d})\n", .{ number, report.goals.unreached.len, report.goals.declared });
@@ -1663,7 +1890,7 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         limits += 1;
     }
     if (commandIs(report.baseline_status, "unbaselined")) {
-        doc.p("- no allocation baseline for this host and profile, so allocation changes are not compared; `{s}` records one\n", .{agentCommand(allocator, target, &.{ "accept", agent.flag })});
+        doc.p("- no allocation baseline for this host and profile, so allocation changes are not compared; `{s}` records one\n", .{acceptCommand(allocator, target, false, true)});
         limits += 1;
     }
     if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error")) {
@@ -1680,6 +1907,11 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
     doc.raw("- rebuild after a change: `roc build --fuzz APP.roc --output=");
     doc.raw(agent.shellWord(allocator, display_executable));
     doc.raw("`\n");
+    if (commandIs(report.baseline_status, "improved")) {
+        const improved = report.baseline_comparison.improved;
+        doc.p("- tighten the allocation baseline to {d} lower {s}: `{s}`\n", .{ improved.len, plural(improved.len, "value", "values"), acceptCommand(allocator, target, false, true) });
+        agentStatisticChanges(&doc, "  ", improved, false);
+    }
     doc.p("- re-run: `{s}`\n", .{rerunCommand(allocator, target)});
     doc.p("- full report: `{s}/report.json` (format {s}); campaign log: `{s}`\n", .{ report_dir, report_format, log_path });
     doc.emit();
@@ -1761,6 +1993,26 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             try saveReport(allocator, report, report_dir);
             return 2;
         };
+        var accepted_entry: ?BaselineEntry = null;
+        if (prior) |baseline| for (baseline.entries) |entry| {
+            if (commandIs(entry.host_target, current.host_target) and commandIs(entry.profile, current.profile)) {
+                accepted_entry = entry;
+                break;
+            }
+        };
+        baseline_option = options.baseline;
+        profile_option = options.profile;
+        if (accepted_entry) |entry| {
+            report.baseline_comparison = try compareEntries(allocator, entry, current);
+        } else if (commandIs(options.command, "accept")) report.baseline_comparison.changed_examples = try newExamples(allocator, current);
+        if (commandIs(options.command, "accept") and report.baseline_comparison.exceeded.len != 0 and !options.allow_increase) {
+            // A ceiling rises only by an explicit choice. Nothing is written.
+            report.outcome = "finding";
+            report.baseline_status = "exceeded";
+            report.baseline_comparison.next_command = acceptCommand(allocator, target, true, false);
+            try saveReport(allocator, report, report_dir);
+            return 1;
+        }
         if (commandIs(options.command, "accept")) {
             const updated = try replaceEntry(allocator, prior, target, current);
             const updated_bytes = try json(allocator, updated);
@@ -1787,18 +2039,19 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             // into a failed transaction. All durable outputs already exist.
             printConsole(allocator, report, report_dir) catch {};
             return 0;
-        } else {
+        } else if (accepted_entry == null) {
             report.baseline_status = "unbaselined";
-            if (prior) |baseline| for (baseline.entries) |entry| {
-                if (commandIs(entry.host_target, current.host_target) and commandIs(entry.profile, current.profile)) {
-                    report.baseline_status = if (entryEqual(entry, current)) "matched" else "changed";
-                    if (agent.enabled and !entryEqual(entry, current)) baseline_changed_examples = try changedExamples(allocator, entry, current);
-                    break;
-                }
-            };
-            if (commandIs(report.baseline_status, "changed")) {
-                report.outcome = "baseline_changed";
-                report.exploration = .{ .status = "skipped", .skipped_reason = "baseline_changed" };
+            if (examples.len != 0) report.baseline_comparison.next_command = acceptCommand(allocator, target, false, false);
+        } else {
+            // Values at or below their ceilings pass. One above is a finding;
+            // an example whose input or regions changed has no ceiling yet.
+            const comparison = &report.baseline_comparison;
+            report.baseline_status = comparison.status();
+            if (!commandIs(report.baseline_status, "matched")) comparison.next_command = acceptCommand(allocator, target, comparison.exceeded.len != 0, false);
+            if (comparison.exceeded.len != 0 or comparison.changed_examples.len != 0) {
+                const exceeded = comparison.exceeded.len != 0;
+                report.outcome = if (exceeded) "finding" else "baseline_changed";
+                report.exploration = .{ .status = "skipped", .skipped_reason = if (exceeded) "baseline_exceeded" else "baseline_changed" };
                 try saveReport(allocator, report, report_dir);
                 return 1;
             }
@@ -2224,38 +2477,86 @@ test "baseline filenames use declared target and explicit override" {
     try std.testing.expectError(error.InvalidTargetNameForBaseline, baselinePath(allocator, "../target", null));
 }
 
-test "exact ratchets reject both cost directions and complete inventory drift" {
+fn testRegions(allocator: Allocator, stats: []const u8) !std.json.Value {
+    const text = try std.fmt.allocPrint(allocator, "[{{\"id\":1,\"parent_id\":0,\"name\":\"$property\",\"occurrence\":1,\"complete\":true,\"stats\":{s}}}]", .{stats});
+    return (try std.json.parseFromSlice(std.json.Value, allocator, text, .{})).value;
+}
+
+test "baselines are ceilings: lower values improve, higher ones exceed, deallocs follow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const original = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"complete\":true,\"stats\":{\"allocs\":2,\"peak_live_bytes\":32}}]", .{});
-    const increase = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"complete\":true,\"stats\":{\"allocs\":3,\"peak_live_bytes\":32}}]", .{});
-    const reduction = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"complete\":true,\"stats\":{\"allocs\":1,\"peak_live_bytes\":32}}]", .{});
-    const reordered = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"stats\":{\"peak_live_bytes\":32,\"allocs\":2},\"complete\":true}]", .{});
-    const example = BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = original.value };
+    const base = "{\"allocs\":2,\"reallocs\":1,\"deallocs\":2,\"requested_bytes\":16,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":1,\"exit_live_bytes\":8,\"peak_live_bytes\":24}";
+    const example = BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = try testRegions(allocator, base) };
     const entry = BaselineEntry{ .host_target = "arm64mac", .profile = "default", .metric_version = metric_version, .examples = &.{example} };
-    try std.testing.expect(entryEqual(entry, entry));
-    var changed_examples = [_]BaselineExample{example};
-    const changed_example = &changed_examples[0];
-    changed_example.observations = increase.value;
-    var changed = entry;
-    changed.examples = &changed_examples;
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed_example.observations = reduction.value;
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed_example.observations = reordered.value;
-    try std.testing.expect(entryEqual(entry, changed));
-    changed_example.revision = "2";
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed_example.* = example;
-    changed_example.input_sha256 = "different";
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed = entry;
-    changed.metric_version = "other";
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed = entry;
-    changed.examples = &.{};
-    try std.testing.expect(!entryEqual(entry, changed));
+    const same = try compareEntries(allocator, entry, entry);
+    try std.testing.expectEqualStrings("matched", same.status());
+
+    var observed_examples = [_]BaselineExample{example};
+    var observed = entry;
+    observed.examples = &observed_examples;
+    // Key order is not evidence.
+    observed_examples[0].observations = try testRegions(allocator, "{\"peak_live_bytes\":24,\"exit_live_bytes\":8,\"exit_live_allocs\":1,\"entry_live_bytes\":8,\"entry_live_allocs\":1,\"requested_bytes\":16,\"deallocs\":2,\"reallocs\":1,\"allocs\":2}");
+    try std.testing.expectEqualStrings("matched", (try compareEntries(allocator, entry, observed)).status());
+
+    observed_examples[0].observations = try testRegions(allocator, "{\"allocs\":1,\"reallocs\":1,\"deallocs\":1,\"requested_bytes\":8,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":1,\"exit_live_bytes\":8,\"peak_live_bytes\":24}");
+    const lower = try compareEntries(allocator, entry, observed);
+    try std.testing.expectEqualStrings("improved", lower.status());
+    // deallocs fell too, but it is not compared.
+    try std.testing.expectEqual(@as(usize, 2), lower.improved.len);
+    try std.testing.expectEqualStrings("allocs", lower.improved[0].statistic);
+    try std.testing.expectEqual(@as(u64, 2), lower.improved[0].accepted);
+    try std.testing.expectEqual(@as(u64, 1), lower.improved[0].observed);
+    try std.testing.expectEqualStrings("requested_bytes", lower.improved[1].statistic);
+
+    // Freeing memory the region was given raises deallocs and lowers what is
+    // live at exit: an improvement, not a regression.
+    observed_examples[0].observations = try testRegions(allocator, "{\"allocs\":2,\"reallocs\":1,\"deallocs\":3,\"requested_bytes\":16,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":0,\"exit_live_bytes\":0,\"peak_live_bytes\":24}");
+    const freed = try compareEntries(allocator, entry, observed);
+    try std.testing.expectEqualStrings("improved", freed.status());
+    try std.testing.expectEqual(@as(usize, 0), freed.exceeded.len);
+
+    observed_examples[0].observations = try testRegions(allocator, "{\"allocs\":1,\"reallocs\":1,\"deallocs\":1,\"requested_bytes\":16,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":1,\"exit_live_bytes\":8,\"peak_live_bytes\":32}");
+    const mixed = try compareEntries(allocator, entry, observed);
+    try std.testing.expectEqualStrings("exceeded", mixed.status());
+    try std.testing.expectEqual(@as(usize, 1), mixed.exceeded.len);
+    try std.testing.expectEqualStrings("peak_live_bytes", mixed.exceeded[0].statistic);
+    try std.testing.expectEqualStrings("$property", mixed.exceeded[0].region);
+    try std.testing.expectEqual(@as(usize, 1), mixed.improved.len);
+}
+
+test "a changed input, revision, region inventory or metric version needs acceptance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base = "{\"allocs\":2,\"reallocs\":0,\"deallocs\":2,\"requested_bytes\":16,\"entry_live_allocs\":0,\"entry_live_bytes\":0,\"exit_live_allocs\":0,\"exit_live_bytes\":0,\"peak_live_bytes\":16}";
+    const example = BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = try testRegions(allocator, base) };
+    const entry = BaselineEntry{ .host_target = "arm64mac", .profile = "default", .metric_version = metric_version, .examples = &.{example} };
+    var observed_examples = [_]BaselineExample{example};
+    var observed = entry;
+    observed.examples = &observed_examples;
+    const cases = .{
+        .{ "revision", BaselineExample{ .name = "empty", .revision = "2", .input_sha256 = "abc", .observations = example.observations } },
+        .{ "input", BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "def", .observations = example.observations } },
+        .{ "regions", BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = (try std.json.parseFromSlice(std.json.Value, allocator, "[]", .{})).value } },
+    };
+    inline for (cases) |case| {
+        observed_examples[0] = case[1];
+        const comparison = try compareEntries(allocator, entry, observed);
+        try std.testing.expectEqualStrings("changed", comparison.status());
+        try std.testing.expectEqualStrings(case[0], comparison.changed_examples[0].reason);
+    }
+    // A higher value in a changed example is no regression: its ceiling describes another input.
+    observed_examples[0] = .{ .name = "empty", .revision = "2", .input_sha256 = "abc", .observations = try testRegions(allocator, "{\"allocs\":9,\"reallocs\":0,\"deallocs\":9,\"requested_bytes\":16,\"entry_live_allocs\":0,\"entry_live_bytes\":0,\"exit_live_allocs\":0,\"exit_live_bytes\":0,\"peak_live_bytes\":16}") };
+    try std.testing.expectEqual(@as(usize, 0), (try compareEntries(allocator, entry, observed)).exceeded.len);
+    observed_examples[0] = example;
+    observed.metric_version = "other";
+    try std.testing.expectEqualStrings("metric_version", (try compareEntries(allocator, entry, observed)).changed_examples[0].reason);
+    observed = entry;
+    observed.examples = &.{};
+    try std.testing.expectEqualStrings("removed", (try compareEntries(allocator, entry, observed)).changed_examples[0].reason);
+    const added = try compareEntries(allocator, observed, entry);
+    try std.testing.expectEqualStrings("new", added.changed_examples[0].reason);
 }
 
 test "accept replaces only the relevant host and profile" {
@@ -2270,8 +2571,8 @@ test "accept replaces only the relevant host and profile" {
     const result = try replaceEntry(allocator, prior, "test", replacement);
     try std.testing.expectEqual(@as(usize, 3), result.entries.len);
     try std.testing.expectEqualStrings("new", result.entries[0].metric_version);
-    try std.testing.expect(entryEqual(b, result.entries[1]));
-    try std.testing.expect(entryEqual(c, result.entries[2]));
+    try std.testing.expectEqualStrings("x64musl", result.entries[1].host_target);
+    try std.testing.expectEqualStrings("optimised", result.entries[2].profile);
 }
 
 test "duplicate declared examples fail before execution" {

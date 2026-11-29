@@ -195,11 +195,13 @@ Every report has the same shape:
   exit code;
 * `## Findings`, most important first: a failing example or exploration input
   with its failure message, saved witness, decoded value and the command that
-  reproduces it; a changed allocation baseline with the regions and counts
-  that moved; or the goals a campaign never reached;
+  reproduces it; allocation values above the baseline, or examples it no
+  longer describes, with the example, region and values; or the goals a
+  campaign never reached;
 * `## Limits`, one line for each thing the result cannot show;
 * `## Next commands`, with the command that re-runs this one and the path of
-  `report.json` and its format.
+  `report.json` and its format, and, when allocations fell below the baseline,
+  the `accept` that tightens it.
 
 `accept`, `run`, `minimize`, `reduce-corpus` and the performance commands
 `profile`, `bench` and `cost` take the flag too;
@@ -213,8 +215,8 @@ data, such as `show`, `measure` and `examples`, ignore it.
 |===
 |Command |Behavior
 |`TARGET` or `TARGET run [CORPUS] [OPTIONS]` |Check examples and baseline, then explore, with one report.
-|`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare the baseline.
-|`TARGET accept [OPTIONS]` |Explicitly accept the complete valid allocation observations.
+|`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare its allocations with the baseline's ceilings.
+|`TARGET accept [OPTIONS]` |Record the complete valid allocation observations as ceilings, lowering accepted values; refuse to raise one without `--allow-increase`.
 |`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently.
 |`TARGET examples` |List names, revisions and input digests.
 |`TARGET show INPUT` |Display the decoded representative.
@@ -246,6 +248,7 @@ Friendly execution options include:
 |`--detailed` |Capture a detailed logical trace for replay.
 |`--no-detect-leaks` |Disable the broader invocation leak check.
 |`--allow-unreached-goals` |Report unreached goals without making the campaign inconclusive.
+|`--allow-increase` |`accept` only: also raise allocation ceilings that the observations exceed, and list them.
 |`--agent` |Print one Markdown report for a coding agent; see <<hand-the-results-to-a-coding-agent>>.
 |===
 
@@ -253,8 +256,8 @@ Provenance options are `--source-revision`, `--roc-version`,
 `--platform-release` and `--platform-sha256`, each supplied as `--name=value`.
 See xref:quality.adoc#read-the-evidence[Read the evidence] for the report these
 options are recorded in, and
-xref:observations.adoc#allocation-ratchets[Accept an exact allocation baseline]
-for `--baseline` and `--profile`.
+xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
+for `--baseline`, `--profile` and `--allow-increase`.
 
 Minimization and corpus reduction accept `--time`, `--runs`, `--timeout` and
 `--report-dir`. They default to a 60-second campaign budget and require a positive
