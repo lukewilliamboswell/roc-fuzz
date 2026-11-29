@@ -39,8 +39,9 @@ checks that file against `Blueprint.roc` and `Blueprint.lock`: every input of
 the environment is either a component or excluded with a reason. It lists
 every member of the archive by digest and binds the documents to the bundle's
 final bytes. The components are the platform itself and the libFuzzer, Zig
-runtime, musl and LLVM runtime code in the native inputs; Zig is a build
-dependency. What the documents do not establish is stated as incomplete
+runtime, musl and LLVM runtime code in the native inputs; Zig, and the
+`llvm-objcopy` that removes the host's debug information, are build
+dependencies. What the documents do not establish is stated as incomplete
 coverage, not left out.
 
 The build pins the Zig release and the SHA-256 of the `libfuzzer-sys` source

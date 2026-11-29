@@ -86,6 +86,20 @@
       "origin": "reviewed"
     },
     {
+      "id": "llvm-objcopy",
+      "name": "llvm-objcopy from LLVM, as the pinned nixpkgs revision provides it",
+      "version": "21.1.8",
+      "producer": "Organization: LLVM Project",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "license_url": "",
+      "identity": "pkg:generic/llvm@21.1.8?download_url=https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8",
+      "download": "https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8",
+      "sha256": "",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
       "id": "rocsat",
       "name": "rocsat SAT solver Roc package",
       "version": "0.0.2",
@@ -149,6 +163,13 @@
       "relation": "dependsOn",
       "scope": "build",
       "basis": "Compiles the host and every library; it does not ship"
+    },
+    {
+      "from": "Subject",
+      "to": "llvm-objcopy",
+      "relation": "dependsOn",
+      "scope": "build",
+      "basis": "Removes the debug sections from each member of libhost.a, keeping its symbol table; it adds nothing and does not ship"
     }
   ],
   "coverage": [
@@ -220,6 +241,11 @@
       "input": "tool:nix#jq",
       "component": "",
       "reason": "jq is a development and release tool; nothing it provides ships"
+    },
+    {
+      "input": "tool:nix#llvm",
+      "component": "llvm-objcopy",
+      "reason": "llvm-objcopy strips the host's debug information when it is built; nothing it provides ships"
     },
     {
       "input": "program:roc-docs:x86_64-linux",
