@@ -44,7 +44,12 @@ target = Star.suite([
 keeps that input alive until the measurement of `run` ends and releases it
 afterwards, so a `run` that only reads a large input is not charged for
 freeing it. `run` therefore shares its input: if it updates the input in
-place, the update copies it first, so build what `run` updates inside `run`.
+place, the update copies it first. When updating the input is the operation,
+such as inserting into a prefilled structure, use `Bench.in_place`: its
+`update` owns the input and returns the updated value, which is released
+after the measurement. In `examples/bench/teardown.roc`, setting every element
+of a 16000-element list costs 966.7 k instructions and one 125 KiB copy as a
+`workload`, and 16.2 k instructions with no allocation as `in_place`.
 The result of `run` is handed to the runner and released after the
 measurement, so the work that produces it is not optimised away.
 
