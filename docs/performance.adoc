@@ -291,7 +291,12 @@ compared with the bench-summary.json the previous run left here (plain build the
 * Time is the figure that matters to a user and the least repeatable. Compare
   instructions to judge a change, and use time to confirm it.
 
-Retired instructions and cycles are reported on Apple Silicon macOS. On Linux
-the time and allocation figures are reported without them, and stacks are
-walked by frame pointer, which can skip callers in code compiled without frame
-pointers.
+Retired instructions and cycles are available on Apple Silicon macOS and on
+Linux x86-64 when the kernel permits access to hardware perf events. Linux
+counts user-space execution on the measuring thread. If the PMU or its events
+are unavailable, bench and profile still report time and allocations.
+
+Linux x86-64 uses the executable's ELF unwind tables for CPU and allocation
+stacks, including in code compiled without frame pointers. Missing unwind
+information can still cut a stack short. Use `--unwind=frame-pointers` to
+compare against a frame-pointer walk.

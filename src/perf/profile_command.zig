@@ -325,8 +325,8 @@ fn timeBatches(item: Item, single_ns: u64) Batch {
     return .{ .ns = (best + k / 2) / k, .runs = k };
 }
 
-fn functionStart(image: *const capture.Image, address: usize) ?usize {
-    const bounds = image.functionOf(address) orelse return null;
+fn functionStart(unwinder: *unwind.Unwinder, address: usize) ?usize {
+    const bounds = unwinder.functionOf(address) orelse return null;
     return bounds[0];
 }
 
@@ -387,21 +387,27 @@ pub fn openSession(arena: std.mem.Allocator, options: *const Options) *Session {
     // its return address builds a frame record (the walk is then exact at
     // call sites), else the unwind tables. `roc_star_run` is Roc-generated,
     // so its prologue tells whether Roc's code keeps a chain at all.
-    s.entry_start = functionStart(image, @intFromPtr(&abi.roc_star_run));
-    s.boundary_bounds = image.functionOf(@intFromPtr(&invoke)) orelse .{ 0, 0 };
-    s.boundary_start = functionStart(image, @intFromPtr(&invoke));
-    s.unwinder = unwind.Unwinder.init(gpa, image, s.boundary_bounds);
-    s.roc_keeps_frame_pointers = if (s.entry_start) |start| unwind.setsFramePointer(start, start + 128) else true;
+    s.unwinder = unwind.Unwinder.init(gpa, image, .{ 0, 0 });
+    s.entry_start = functionStart(&s.unwinder, @intFromPtr(&abi.roc_star_run));
+    const boundary = s.unwinder.functionOf(@intFromPtr(&invoke));
+    s.boundary_bounds = boundary orelse .{ 0, 0 };
+    s.boundary_start = if (boundary) |bounds| bounds[0] else null;
+    s.unwinder.boundary_fn = s.boundary_bounds;
+    s.roc_keeps_frame_pointers = if (builtin.os.tag == .macos and s.entry_start != null)
+        unwind.setsFramePointer(s.entry_start.?, s.entry_start.? + 128)
+    else
+        true;
     const scan_start = nowNs();
     s.without_records = s.unwinder.functionsWithoutFrameRecords();
     s.scan_ns = nowNs() - scan_start;
     s.unwind_choice = options.unwind;
+    const can_use_tables = s.unwinder.hasTables() and (builtin.os.tag != .linux or boundary != null);
     s.use_tables = switch (options.unwind) {
-        .auto => (s.without_records > 0 or !s.roc_keeps_frame_pointers) and s.unwinder.hasTables(),
+        .auto => can_use_tables and (builtin.os.tag == .linux or s.without_records > 0 or !s.roc_keeps_frame_pointers),
         .tables => true,
         .@"frame-pointers" => false,
     };
-    if (s.use_tables and !s.unwinder.hasTables()) fail("--unwind=tables: no supported unwind tables loaded for this executable", .{});
+    if (s.use_tables and !can_use_tables) fail("--unwind=tables: no supported unwind tables loaded for the profiling boundary", .{});
     s.executable = std.process.executablePathAlloc(io(), arena) catch "";
     s.source_dirs = options.source_dirs.items;
     return s;
@@ -503,6 +509,10 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             .edges = if (instrumented) edges else null,
         };
     }
+    if (!counters.available) for (rows) |*row| {
+        row.instructions = null;
+        row.cycles = null;
+    };
 
     // Pass 2: CPU samples.
     const interval_us = settings.interval_us;
@@ -624,12 +634,16 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             }
         }.at;
         const us = cpu_unwind_stats;
-        note(&notes, arena, "unwind: {s}; {d} functions save x30 without a frame record (found in {d:.1} ms), so stacks come from the executable's unwind tables{s}", .{
-            if (roc_keeps_frame_pointers) "Roc's generated code keeps frame-pointer records (--fuzz build)" else "Roc's generated code keeps no frame-pointer chain (build without --fuzz)",
-            without_records,
-            @as(f64, @floatFromInt(scan_ns)) / 1e6,
-            if (s.unwind_choice == .tables) " (--unwind=tables)" else "",
-        });
+        if (builtin.os.tag == .linux) {
+            note(&notes, arena, "unwind: stacks come from the executable's ELF .eh_frame tables, including frames without frame pointers", .{});
+        } else {
+            note(&notes, arena, "unwind: {s}; {d} functions save x30 without a frame record (found in {d:.1} ms), so stacks come from the executable's unwind tables{s}", .{
+                if (roc_keeps_frame_pointers) "Roc's generated code keeps frame-pointer records (--fuzz build)" else "Roc's generated code keeps no frame-pointer chain (build without --fuzz)",
+                without_records,
+                @as(f64, @floatFromInt(scan_ns)) / 1e6,
+                if (s.unwind_choice == .tables) " (--unwind=tables)" else "",
+            });
+        }
         note(&notes, arena, "cpu: the signal handler unwound the live stack between the interrupted sp and the host boundary (median {d} bytes, 99th percentile {d}, max {d}; deepest {d} frames, {d} samples deeper than {d} frames kept their innermost and outermost {d}; {d} dropped with the sample buffer full) in {d:.2} us per sample", .{
             pick(sizes, 0.5),                                                                                       pick(sizes, 0.99),
             if (sizes.len > 0) sizes[sizes.len - 1] else 0,                                                         stats.max_depth,
@@ -693,7 +707,8 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         note(&notes, arena, "hardware counters: one pass over the workload retires {d} instructions in {d} cycles (minimum of {d} repeats per input, read overhead {d} instructions / {d} cycles subtracted); instruction count identical across the {d} warm repeats for {d} of {d} inputs (worst spread {d}); the first, cold run differed for {d} inputs (worst excess {d})", .{
             instructions, cycles, metrics_repeats, counters.overhead.instructions, counters.overhead.cycles, metrics_repeats - 1, hw_exact_inputs, rows.len, hw_spread_max, hw_cold_differs, hw_cold_excess_max,
         });
-    }
+        if (builtin.os.tag == .linux) note(&notes, arena, "hardware counters: Linux perf events count user-space execution on the profiling thread", .{});
+    } else if (builtin.os.tag == .linux) note(&notes, arena, "hardware counters: Linux perf events are unavailable", .{});
     if (instrumented) {
         note(&notes, arena, "coverage: edge hits count inputs of the metrics pass that executed the edge; stack_bytes is the host boundary minus the lowest Roc frame pointer, so it excludes the deepest frame's locals", .{});
     }
@@ -783,7 +798,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
                 if (std.mem.startsWith(u8, leaf_name, "__sanitizer_cov_trace")) in_trace_hooks += 1;
             }
             const root = if (key.items.len == 1) key.items[0] else key.items[key.items.len - 1] - 1;
-            if (entry_start != null and functionStart(image, root) == entry_start) {
+            if (entry_start != null and functionStart(unwinder, root) == entry_start) {
                 rooted += 1;
             } else if (debug_samples) print("unrooted pc=0x{x} chain={any} complete={}\n", .{ smp.pc - image.slide, smp.frames, smp.complete });
             const id = raw.intern(key.items) catch break;
@@ -803,7 +818,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
             key.clearRetainingCapacity();
             key.append(gpa, sample.pc) catch break;
             const chain0: ?usize = if (sample.chain.len > 0) sample.chain[0] else null;
-            const lr_fn = functionStart(image, sample.lr);
+            const lr_fn = functionStart(unwinder, sample.lr);
             if (capture.linkRegisterIsCaller(image, sample.pc, sample.lr, chain0) and
                 !(lr_fn != null and lr_fn == boundary_start))
             {
@@ -816,7 +831,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
                     const skip_words: usize = @intCast(@divExact(-leaf.sp_off, 8));
                     if (skip_words <= sample.stack.len) {
                         if (capture.savedReturnAddress(image, sample.lr, sample.sp, sample.stack[skip_words..])) |saved| {
-                            const saved_fn = functionStart(image, saved -| 1);
+                            const saved_fn = functionStart(unwinder, saved -| 1);
                             if (saved != chain0 and !(saved_fn != null and saved_fn == boundary_start)) {
                                 key.append(gpa, saved) catch break;
                                 slot_used += 1;
@@ -825,7 +840,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
                     }
                 }
             } else if (capture.savedReturnAddress(image, sample.pc, sample.sp, sample.stack)) |saved| {
-                const saved_fn = functionStart(image, saved -| 1);
+                const saved_fn = functionStart(unwinder, saved -| 1);
                 if (saved != chain0 and !(saved_fn != null and saved_fn == boundary_start)) {
                     key.append(gpa, saved) catch break;
                     slot_used += 1;
@@ -838,7 +853,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
             }
             const items_ = key.items;
             const root = if (items_.len == 1) items_[0] else items_[items_.len - 1] - 1;
-            if (entry_start != null and functionStart(image, root) == entry_start) {
+            if (entry_start != null and functionStart(unwinder, root) == entry_start) {
                 rooted += 1;
             } else if (debug_samples) print("unrooted pc=0x{x} lr=0x{x} chain={any} complete={}\n", .{ sample.pc - image.slide, sample.lr -% image.slide, sample.chain, sample.complete });
             const id = raw.intern(items_) catch break;

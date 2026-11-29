@@ -20,10 +20,8 @@
 //! - outside the main image (libsystem), the prologue emulation from the
 //!   symbol start for a leaf, else a frame-record step.
 //!
-//! Only `Rule`, `Regs` and the emulators are arm64-specific. An ELF port
-//! needs the `.eh_frame` section from `dl_iterate_phdr` (no compact unwind:
-//! `ruleAt` already falls back to `Dwarf.Unwind.lookupPc`) and an x86_64
-//! `Regs`/emulator; `Memory` and the loop carry over unchanged.
+//! Linux x86-64 uses ELF `.eh_frame` CFI directly, including the rules for
+//! rsp-relative frames that omit rbp.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -33,9 +31,10 @@ const Dwarf = std.debug.Dwarf;
 const native_arch = builtin.cpu.arch;
 const native_os = builtin.os.tag;
 
-/// The registers an arm64 unwind needs: everything else is either not used
-/// by any CFA rule in these binaries or not needed to find return addresses.
+/// Registers needed for the supported CFA rules. Only arm64 uses lr.
 pub const Regs = struct { pc: usize, sp: usize, fp: usize, lr: usize };
+const dwarf_fp = if (native_arch == .x86_64) 6 else 29;
+const dwarf_sp = if (native_arch == .x86_64) 7 else 31;
 
 /// Stack memory the unwinder may read: `words` holds the bytes at `base`.
 /// A read outside the window fails the unwind instead of faulting.
@@ -59,7 +58,7 @@ pub const Memory = struct {
 };
 
 /// Where a register of the caller is found, relative to the CFA.
-pub const Loc = union(enum) { same, at: i32 };
+pub const Loc = union(enum) { same, at: i32, unavailable };
 
 /// How to find the caller's frame at one pc. On arm64 the CFA is the
 /// caller's sp.
@@ -147,14 +146,21 @@ pub const Unwinder = struct {
 
     pub fn init(gpa: std.mem.Allocator, image: *const capture.Image, boundary_fn: [2]usize) Unwinder {
         var self: Unwinder = .{ .gpa = gpa, .image = image, .boundary_fn = boundary_fn };
-        if (native_os != .macos or image.header == 0) return self;
-        const header: *const anyopaque = @ptrFromInt(image.header);
-        var size: c_ulong = 0;
-        if (getsectiondata(header, "__TEXT", "__unwind_info", &size)) |ptr| self.unwind_info = ptr[0..size];
-        if (getsectiondata(header, "__TEXT", "__eh_frame", &size)) |ptr| {
-            const bytes = ptr[0..size];
+        const bytes: []const u8 = switch (native_os) {
+            .macos => blk: {
+                if (image.header == 0) return self;
+                const header: *const anyopaque = @ptrFromInt(image.header);
+                var size: c_ulong = 0;
+                if (getsectiondata(header, "__TEXT", "__unwind_info", &size)) |ptr| self.unwind_info = ptr[0..size];
+                const ptr = getsectiondata(header, "__TEXT", "__eh_frame", &size) orelse return self;
+                break :blk ptr[0..size];
+            },
+            .linux => image.eh_frame,
+            else => return self,
+        };
+        if (bytes.len != 0) {
             var eh: Dwarf.Unwind = .initSection(.eh_frame, @intFromPtr(bytes.ptr) - image.slide, bytes);
-            if (eh.prepare(gpa, @sizeOf(usize), .little, true, true)) |_| {
+            if (eh.prepare(gpa, @sizeOf(usize), .little, true, native_os == .macos)) |_| {
                 self.eh = eh;
             } else |_| eh.deinit(gpa);
         }
@@ -231,7 +237,7 @@ pub const Unwinder = struct {
     }
 
     fn step(self: *Unwinder, regs: Regs, mem: Memory, kind: FrameKind) ?Regs {
-        if (kind == .interrupted) {
+        if (native_arch == .aarch64 and kind == .interrupted) {
             const bounds = self.functionOf(regs.pc);
             if (emulateEpilogue(regs, mem, bounds)) |next| {
                 self.count(.epilogue);
@@ -248,6 +254,12 @@ pub const Unwinder = struct {
         if (self.ruleAt(lookup)) |cached| {
             self.count(cached.source);
             return apply(cached.rule, regs, mem, &self.stats);
+        }
+        // arm64 only below: the emulators and the frame-record guess. On
+        // x86-64 every frame needs CFI (ELF .eh_frame).
+        if (native_arch != .aarch64) {
+            self.stats.rule_misses += 1;
+            return null;
         }
         // A leaf without a rule (shared-library code, or a function of the
         // executable built without unwind tables) is described by its
@@ -282,6 +294,8 @@ pub const Unwinder = struct {
     /// The bounds of the function containing `pc`; outside the executable,
     /// from `dladdr` once per pc (see the note on signal safety above).
     pub fn functionOf(self: *Unwinder, pc: usize) ?[2]usize {
+        // ELF frame descriptions give the bounds of unnamed functions too.
+        if (native_os == .linux) return if (self.image.contains(pc)) self.fdeBounds(pc) else null;
         if (self.image.contains(pc) or self.foreign.len == 0) return self.image.functionOf(pc);
         if (pc == 0) return null;
         const mask = self.foreign.len - 1;
@@ -307,6 +321,7 @@ pub const Unwinder = struct {
     /// (CFA on sp at the middle of the function). A frame-pointer walk skips
     /// a caller at each such frame; zero means it is exact at call sites.
     pub fn functionsWithoutFrameRecords(self: *Unwinder) usize {
+        if (native_arch != .aarch64) return 0;
         const eh = &(self.eh orelse return 0);
         const lookup = eh.lookup orelse return 0;
         const fdes = switch (lookup) {
@@ -359,7 +374,7 @@ pub const Unwinder = struct {
 
     fn computeRule(self: *const Unwinder, pc: usize) ?CachedRule {
         if (!self.image.contains(pc)) return null;
-        if (compactEncoding(self.unwind_info, pc - self.image.header)) |encoding| {
+        if (native_os == .macos) if (compactEncoding(self.unwind_info, pc - self.image.header)) |encoding| {
             switch (encoding & mode_mask) {
                 mode_frame => return .{ .rule = Rule.frame_record, .source = .compact_frame },
                 mode_frameless => {
@@ -368,7 +383,7 @@ pub const Unwinder = struct {
                 },
                 else => {},
             }
-        }
+        };
         const index = self.rowIndex(pc) orelse return null;
         const row = self.rows[index];
         return if (row.kind == .rule) .{ .rule = row.rule, .source = .dwarf } else null;
@@ -475,12 +490,18 @@ pub const Unwinder = struct {
         if (vaddr < fde.pc_begin or vaddr >= fde.pc_begin + fde.pc_range) return null;
         self.vm.reset();
         const row = self.vm.runTo(self.gpa, vaddr, cie, &fde, @sizeOf(usize), .little) catch return null;
-        var rule: Rule = .{ .cfa_fp = false, .cfa_off = 0, .ra = .same, .fp = .same };
+        const ra_register = cie.return_address_register;
+        var rule: Rule = .{
+            .cfa_fp = false,
+            .cfa_off = 0,
+            .ra = if (native_arch == .x86_64) .unavailable else .same,
+            .fp = .same,
+        };
         switch (row.cfa) {
             .reg_off => |ro| {
                 rule.cfa_fp = switch (ro.register) {
-                    29 => true,
-                    31 => false,
+                    dwarf_fp => true,
+                    dwarf_sp => false,
                     else => return null,
                 };
                 rule.cfa_off = std.math.cast(i32, ro.offset) orelse return null;
@@ -488,24 +509,27 @@ pub const Unwinder = struct {
             else => return null,
         }
         for (self.vm.rowColumns(&row)) |col| {
+            if (col.register != ra_register and col.register != dwarf_fp) continue;
             const loc: Loc = switch (col.rule) {
-                .default, .same_value => .same,
+                .default, .same_value => if (native_arch == .x86_64 and col.register == ra_register) .unavailable else .same,
                 .offset => |off| .{ .at = std.math.cast(i32, off) orelse return null },
-                .undefined => if (col.register == cie.return_address_register) return null else continue,
-                else => if (col.register == 29 or col.register == 30) return null else continue,
+                .undefined => .unavailable,
+                else => return null,
             };
-            if (col.register == 30) rule.ra = loc;
-            if (col.register == 29) rule.fp = loc;
+            if (col.register == ra_register) rule.ra = loc;
+            if (col.register == dwarf_fp) rule.fp = loc;
         }
-        return rule;
+        return if (rule.ra == .unavailable) null else rule;
     }
 };
 
 fn apply(rule: Rule, regs: Regs, mem: Memory, stats: *Stats) ?Regs {
+    if (rule.cfa_fp and regs.fp == 0) return null;
     const base = if (rule.cfa_fp) regs.fp else regs.sp;
     const cfa = offsetBy(base, rule.cfa_off);
     const ra = switch (rule.ra) {
         .same => regs.lr,
+        .unavailable => return null,
         .at => |off| mem.read(offsetBy(cfa, off)) orelse {
             stats.read_failures += 1;
             return null;
@@ -513,6 +537,7 @@ fn apply(rule: Rule, regs: Regs, mem: Memory, stats: *Stats) ?Regs {
     };
     const fp = switch (rule.fp) {
         .same => regs.fp,
+        .unavailable => 0,
         .at => |off| mem.read(offsetBy(cfa, off)) orelse {
             stats.read_failures += 1;
             return null;
@@ -527,7 +552,7 @@ inline fn offsetBy(base: usize, off: i64) usize {
 }
 
 inline fn stripPointerAuth(address: usize) usize {
-    return address & 0x0000_FFFF_FFFF_FFFF;
+    return if (native_arch == .aarch64) address & 0x0000_FFFF_FFFF_FFFF else address;
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +946,7 @@ noinline fn testRecurse(depth: usize) Result {
 }
 
 noinline fn testLeaf() Result {
+    if (native_arch != .aarch64) return .{ .len = 0, .complete = false };
     const sp = asm volatile ("mov %[r], sp"
         : [r] "=r" (-> usize),
     );
@@ -955,4 +981,33 @@ test "the unwinder walks the live stack to the boundary" {
     try std.testing.expectEqual(@as(usize, 41 - 16), deep.elided);
     // The outermost kept frame returns into the outermost recursion.
     try std.testing.expectEqual(image.functionOf(@intFromPtr(&testRecurse)).?[0], image.functionOf(out[15] - 1).?[0]);
+}
+
+test "Linux ELF CFI recovers callers from the stack without a frame pointer" {
+    if (native_os != .linux or native_arch != .x86_64) return error.SkipZigTest;
+    const image = try capture.loadImage(std.testing.allocator);
+    var unwinder = Unwinder.init(std.testing.allocator, &image, .{ 0, 0 });
+    defer unwinder.deinit();
+
+    const leaf = @intFromPtr(&elfTestLeaf);
+    const caller = @intFromPtr(&elfTestCaller);
+    unwinder.boundary_fn = unwinder.functionOf(@intFromPtr(&elfTestBoundary)) orelse return error.MissingBoundaryCfi;
+    const stack = [_]usize{ caller + 1, unwinder.boundary_fn[0] + 1 };
+    const sp = @intFromPtr(&stack);
+    var returns: [4]usize = undefined;
+    const result = unwinder.unwind(.{ .pc = leaf, .sp = sp, .fp = 0, .lr = 0 }, .{ .base = sp, .words = &stack }, .interrupted, &returns);
+    try std.testing.expect(result.complete);
+    try std.testing.expectEqualSlices(usize, stack[0..1], returns[0..result.len]);
+}
+
+noinline fn elfTestLeaf() void {
+    std.mem.doNotOptimizeAway(@as(u8, 1));
+}
+
+noinline fn elfTestCaller() void {
+    std.mem.doNotOptimizeAway(@as(u8, 2));
+}
+
+noinline fn elfTestBoundary() void {
+    std.mem.doNotOptimizeAway(@as(u8, 3));
 }
