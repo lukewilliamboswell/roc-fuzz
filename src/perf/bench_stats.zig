@@ -305,9 +305,9 @@ pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64)
     }
     const trimmed = fitOnce(ts[0..m], tc[0..m], tn[0..m]) orelse return full;
     if (trimmed.low == full.low and trimmed.high == full.high) return full;
-    var merged = if (@intFromEnum(trimmed.low) < @intFromEnum(full.low)) trimmed else full;
-    merged.low = @enumFromInt(@min(@intFromEnum(trimmed.low), @intFromEnum(full.low)));
-    merged.high = @enumFromInt(@max(@intFromEnum(trimmed.high), @intFromEnum(full.high)));
+    var merged = if (@backingInt(trimmed.low) < @backingInt(full.low)) trimmed else full;
+    merged.low = @fromBackingInt(@intCast(@min(@backingInt(trimmed.low), @backingInt(full.low))));
+    merged.high = @fromBackingInt(@intCast(@max(@backingInt(trimmed.high), @backingInt(full.high))));
     merged.class = merged.low;
     merged.power_low = @min(trimmed.power_low, full.power_low);
     merged.power_high = @max(trimmed.power_high, full.power_high);

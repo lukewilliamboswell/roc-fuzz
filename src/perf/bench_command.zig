@@ -1919,15 +1919,111 @@ fn sameBlame(x: []const Blamed, y: []const Blamed) bool {
 
 const Ranked = struct { w: *const Workload, f: *const Finding };
 
-/// The bench.json an earlier run left at the same output path, if any: the
-/// agent report compares against it.
-fn loadPrevious(arena: std.mem.Allocator, path: []const u8) ?std.json.Value {
-    const bytes = profile_command.readFile(arena, path) catch return null;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return null;
-    if (value != .object) return null;
-    const s = value.object.get("schema") orelse return null;
-    if (s != .string or !std.mem.eql(u8, s.string, schema)) return null;
+/// The comparison state a later run reads: per workload, each case's medians
+/// and the growth, in the same shape as bench.json's workloads. It is small,
+/// and a run that measures some workloads keeps the others' entries, so a
+/// filtered re-run still compares every workload with its last measurement.
+pub const summary_schema = "roc-star-bench-summary/0";
+pub const summary_name = "bench-summary.json";
+
+/// What the comparison was made against, or why none was made.
+const Previous = struct {
+    value: ?std.json.Value = null,
+    /// "bench-summary.json" or "bench.json" when found.
+    source: []const u8 = "",
+    /// Why there is nothing to compare with.
+    reason: []const u8 = "",
+};
+
+fn readAll(arena: std.mem.Allocator, path: []const u8) ![]u8 {
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
+    defer _ = std.c.fclose(file);
+    var bytes: std.ArrayList(u8) = .empty;
+    var chunk: [65536]u8 = undefined;
+    while (true) {
+        const n = std.c.fread(&chunk, 1, chunk.len, file);
+        if (n == 0) break;
+        try bytes.appendSlice(arena, chunk[0..n]);
+    }
+    return bytes.items;
+}
+
+fn parseWithSchema(arena: std.mem.Allocator, path: []const u8, want: []const u8) !std.json.Value {
+    const bytes = try readAll(arena, path);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return error.NotJson;
+    const s = jsonField(value, "schema") orelse return error.OtherSchema;
+    if (s != .string or !std.mem.eql(u8, s.string, want)) return error.OtherSchema;
     return value;
+}
+
+/// The state an earlier run left in `dir`: its summary, else its bench.json.
+fn loadPrevious(arena: std.mem.Allocator, dir: []const u8) Previous {
+    const summary_path = std.fs.path.join(arena, &.{ dir, summary_name }) catch return .{ .reason = "out of memory" };
+    if (parseWithSchema(arena, summary_path, summary_schema)) |v| return .{ .value = v, .source = summary_name } else |_| {}
+    const json_path = std.fs.path.join(arena, &.{ dir, "bench.json" }) catch return .{ .reason = "out of memory" };
+    if (parseWithSchema(arena, json_path, schema)) |v| return .{ .value = v, .source = "bench.json" } else |err| return .{ .reason = switch (err) {
+        error.FileNotFound => "no earlier bench.json or bench-summary.json in the output directory",
+        error.OtherSchema => "the earlier bench.json is in another format",
+        error.NotJson => "the earlier bench.json is not valid JSON",
+        else => "the earlier bench.json could not be read",
+    } };
+}
+
+/// This run's workloads, then the earlier summary's workloads this run did
+/// not measure.
+fn buildSummary(arena: std.mem.Allocator, workloads: []const Workload, previous: ?std.json.Value) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try j.beginObject();
+    try j.objectField("schema");
+    try j.write(summary_schema);
+    try j.objectField("instrumented");
+    try j.write(session.instrumented);
+    try j.objectField("workloads");
+    try j.beginArray();
+    for (workloads) |*w| {
+        try j.beginObject();
+        try j.objectField("name");
+        try j.write(w.name);
+        try j.objectField("cases");
+        try j.beginArray();
+        for (w.cases) |*c| {
+            if (c.failed != null) continue;
+            try j.beginObject();
+            try j.objectField("label");
+            try j.write(c.label);
+            try j.objectField("metrics");
+            try j.beginObject();
+            for ([_]usize{ 0, 1, 4 }) |m| {
+                if (m == 1 and !counters.available) continue;
+                try j.objectField(metric_names[m]);
+                try j.write(.{ .median = c.summary[m].median, .mad = c.summary[m].mad });
+            }
+            try j.endObject();
+            try j.endObject();
+        }
+        try j.endArray();
+        try j.objectField("growth");
+        try j.beginArray();
+        for (w.growth.items) |g| {
+            var buf: [96]u8 = undefined;
+            try j.write(.{ .metric = g.metric, .exponent = g.fit.exponent, .class = g.fit.label(&buf) });
+        }
+        try j.endArray();
+        try j.endObject();
+    }
+    if (previous) |p| if (jsonField(p, "workloads")) |list| if (list == .array) for (list.array.items) |old| {
+        const name = jsonField(old, "name") orelse continue;
+        if (name != .string) continue;
+        const measured = for (workloads) |*w| {
+            if (std.mem.eql(u8, w.name, name.string)) break true;
+        } else false;
+        if (!measured) try j.write(old);
+    };
+    try j.endArray();
+    try j.endObject();
+    return out.toOwnedSlice();
 }
 
 fn jsonField(v: std.json.Value, name: []const u8) ?std.json.Value {
@@ -1962,6 +2058,12 @@ fn previousMedian(w: std.json.Value, label: []const u8, metric: []const u8) ?f64
         return jsonNumber(jsonField(jsonField(jsonField(c, "metrics") orelse return null, metric) orelse return null, "median"));
     }
     return null;
+}
+
+fn shapeKey(label: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, label, "n^")) return label;
+    const space = std.mem.indexOfScalar(u8, label, ' ') orelse return label;
+    return label[space + 1 ..];
 }
 
 fn previousClass(w: std.json.Value, metric: []const u8) ?[]const u8 {
@@ -2002,9 +2104,9 @@ fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, after_case: *con
     return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.2}x {s})", .{ was, now, ratio, direction }) catch "";
 }
 
-fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Workload, previous: std.json.Value) void {
+fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Workload, previous: std.json.Value, source: []const u8) void {
     doc.section("Change since the previous run");
-    doc.p("compared with the bench.json the previous run left here ({s} build then)\n", .{if (jsonField(previous, "instrumented")) |x| (if (x == .bool and x.bool) "instrumented" else "plain") else "unknown"});
+    doc.p("compared with the {s} the previous run left here ({s} build then)\n", .{ source, if (jsonField(previous, "instrumented")) |x| (if (x == .bool and x.bool) "instrumented" else "plain") else "unknown" });
     for (workloads) |*w| {
         const old = previousWorkload(previous, w.name) orelse {
             doc.p("- {s}: new workload\n", .{w.name});
@@ -2027,7 +2129,8 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
             const now = growthOf(w, metric) orelse continue;
             const was = previousClass(old, metric);
             const shape = shapeWords(arena, now) catch "";
-            const reshaped = was != null and !std.mem.eql(u8, was.?, shape);
+            // "n^1.38 (super-linear)" and "n^1.37 (super-linear)" are one shape.
+            const reshaped = was != null and !std.mem.eql(u8, shapeKey(was.?), shapeKey(shape));
             if (@abs(before - now.exponent) < 0.1 and !reshaped) continue;
             doc.p("{s}{s} n^{d:.2} -> n^{d:.2}", .{ if (grew) "; " else "  growth over these sizes: ", metricWords(metric), before, now.exponent });
             if (reshaped) doc.p(" ({s} -> {s})", .{ was.?, shape });
@@ -2038,8 +2141,8 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
 }
 
 const AgentContext = struct {
-    /// The bench.json of the previous run at the same output path.
-    previous: ?std.json.Value = null,
+    /// The state the previous run left at the same output path.
+    previous: Previous = .{},
     executable: []const u8,
     /// The options given, to repeat in the commands printed.
     flags: []const []const u8,
@@ -2165,7 +2268,12 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, w.name)});
     }
 
-    if (ctx.previous) |previous| printChanges(&doc, arena, workloads, previous);
+    if (ctx.previous.value) |previous| {
+        printChanges(&doc, arena, workloads, previous, ctx.previous.source);
+    } else {
+        doc.section("Change since the previous run");
+        doc.p("none: {s}\n", .{ctx.previous.reason});
+    }
 
     doc.section("Workloads");
     for (workloads) |*w| {
@@ -2439,8 +2547,13 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     const json = buildJson(arena, table, workloads.items, &o, notes.items) catch |err| fail("cannot build bench.json: {s}", .{@errorName(err)});
     std.Io.Dir.createDirPath(.cwd(), io(), o.output) catch |err| fail("cannot create {s}: {s}", .{ o.output, @errorName(err) });
     const json_path = std.fs.path.join(arena, &.{ o.output, "bench.json" }) catch fail("out of memory", .{});
-    const previous = if (agent.enabled) loadPrevious(arena, json_path) else null;
+    const previous = loadPrevious(arena, o.output);
     quality.atomicWrite(arena, json_path, json) catch |err| fail("cannot write {s}: {s}", .{ json_path, @errorName(err) });
+    const summary_path = std.fs.path.join(arena, &.{ o.output, summary_name }) catch fail("out of memory", .{});
+    const keep: ?std.json.Value = if (std.mem.eql(u8, previous.source, summary_name)) previous.value else null;
+    if (buildSummary(arena, workloads.items, keep)) |summary| {
+        quality.atomicWrite(arena, summary_path, summary) catch |err| print("cannot write {s}: {s}\n", .{ summary_path, @errorName(err) });
+    } else |err| print("cannot build {s}: {s}\n", .{ summary_path, @errorName(err) });
     const folded_dir = std.fs.path.join(arena, &.{ o.output, "folded" }) catch fail("out of memory", .{});
     std.Io.Dir.createDirPath(.cwd(), io(), folded_dir) catch |err| fail("cannot create {s}: {s}", .{ folded_dir, @errorName(err) });
     var folded_files: usize = 0;
