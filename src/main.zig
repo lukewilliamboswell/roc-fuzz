@@ -142,8 +142,8 @@ fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
     const actual_alignment = @max(alignment, @alignOf(usize));
     const header_len = actual_alignment;
     const total = std.math.add(usize, length, header_len) catch return null;
-    var base: ?*anyopaque = null;
-    if (std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
+    var base: ?*anyopaque = large_blocks.take(total, actual_alignment);
+    if (base == null and std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
     const base_bytes: [*]u8 = @ptrCast(base.?);
     const size_ptr: *usize = @ptrFromInt(@intFromPtr(base_bytes) + header_len - @sizeOf(usize));
     size_ptr.* = metadata;
@@ -204,8 +204,57 @@ fn allocationMetadata(ptr: *anyopaque) usize {
 
 fn deallocImpl(ptr: *anyopaque, alignment: usize) void {
     const header_len = @max(alignment, @alignOf(usize));
-    std.c.free(@ptrFromInt(@intFromPtr(ptr) - header_len));
+    const base: *anyopaque = @ptrFromInt(@intFromPtr(ptr) - header_len);
+    const total = bookkeeping.length(allocationMetadata(ptr)) + header_len;
+    if (large_blocks.keep(base, total, @max(alignment, @alignOf(usize)))) return;
+    std.c.free(base);
 }
+
+/// During `bench`, freed large blocks are kept for the next run of the case
+/// instead of going back to the system. macOS maps a large allocation fresh
+/// on every request and the kernel zeroes its pages on first touch, work
+/// that the instruction counter includes: a 1 MiB `List.repeat` measured
+/// 710 k instructions per run with it, a few thousand without. Bench runs
+/// repeat the same allocations, so a block of the same size class serves
+/// the next run with its pages already resident. Other commands do not use
+/// it.
+const large_blocks = struct {
+    const min_bytes = 64 * 1024;
+    const slots = 16;
+    const max_kept_bytes = 512 * 1024 * 1024;
+    var bases: [slots]?*anyopaque = @splat(null);
+    var sizes: [slots]usize = @splat(0);
+    var aligns: [slots]usize = @splat(0);
+    var kept_bytes: usize = 0;
+
+    fn take(total: usize, alignment: usize) ?*anyopaque {
+        if (!bench_command.armed or total < min_bytes) return null;
+        for (&bases, &sizes, &aligns) |*b, *sz, al| {
+            const block = b.* orelse continue;
+            // Same alignment, and no more than a quarter larger.
+            if (al != alignment or sz.* < total or sz.* > total + total / 4) continue;
+            b.* = null;
+            kept_bytes -= sz.*;
+            // The header records the requested length; the block keeps its
+            // size for when it is kept again.
+            return block;
+        }
+        return null;
+    }
+
+    fn keep(base: *anyopaque, total: usize, alignment: usize) bool {
+        if (!bench_command.armed or total < min_bytes or kept_bytes + total > max_kept_bytes) return false;
+        for (&bases, &sizes, &aligns) |*b, *sz, *al| {
+            if (b.* != null) continue;
+            b.* = base;
+            sz.* = total;
+            al.* = alignment;
+            kept_bytes += total;
+            return true;
+        }
+        return false;
+    }
+};
 
 pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const ptr = allocImpl(length, alignment, false) orelse outOfMemory();

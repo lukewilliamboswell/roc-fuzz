@@ -159,10 +159,12 @@ median absolute deviation as a share of the median.
 Instructions:: Retired instructions of one `run`. They repeat almost exactly
 from run to run, so they are the figure to compare before and after a change.
 On macOS the count includes what the kernel retires for the process, such as
-zeroing fresh memory on first touch: a run that touches megabytes of new memory
-counts that work too and varies by a few percent (a 4 MiB `List.repeat`
-measures 2.80 M to 2.99 M instructions). On Linux the count is user space
-only.
+zeroing fresh memory on first touch. `bench` keeps freed blocks of 64 KiB and
+more for the next run of the same case, so runs after the first reuse pages
+that are already mapped (a 1 MiB `List.repeat` measures 197 k instructions
+±0.0%, against 708 k ±0.2% when each run mapped its memory afresh). When a
+count still varies between runs, the case says so. On Linux the count is user
+space only.
 Time:: Wall time of one `run`. It varies by a few percent with whatever else
 the machine is doing. A case shorter than a few microseconds is near the
 clock's resolution.
@@ -388,8 +390,10 @@ compared with the bench-summary.json the previous run left here (plain build the
 * Time is the figure that matters to a user and the least repeatable. Compare
   instructions to judge a change, and use time to confirm it.
 * A run includes the runner's entry into the measured region and its return,
-  about two hundred instructions: a `run` that only reads a field measures
-  205. Treat a few hundred instructions as the floor, not as the operation.
+  a few dozen instructions: a `run` that only reads a field measures 66. Treat
+  that as the floor, not as the operation. Within a few ticks of the clock a
+  time is shown as the mean of the runs (`~28 ns (mean)`), and time is not
+  fitted when every case takes under a microsecond.
 
 Retired instructions and cycles are available on Apple Silicon macOS and on
 Linux x86-64 when the kernel permits access to hardware perf events. Linux

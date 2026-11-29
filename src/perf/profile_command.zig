@@ -105,12 +105,22 @@ pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.c._exit(2);
 }
 
-extern "c" fn clock_gettime_nsec_np(clock: c_int) u64;
+const MachTimebase = extern struct { numer: u32, denom: u32 };
+extern "c" fn mach_timebase_info(info: *MachTimebase) c_int;
+extern "c" fn mach_absolute_time() u64;
+var timebase: MachTimebase = .{ .numer = 0, .denom = 0 };
 
-/// Monotonic nanoseconds. macOS `clock_gettime(CLOCK_MONOTONIC)` only has
-/// microsecond resolution; CLOCK_UPTIME_RAW is the 24 MHz tick (41.7 ns).
+/// Monotonic nanoseconds. On macOS, `mach_absolute_time` (the 24 MHz tick,
+/// 41.7 ns) with the timebase read once: `clock_gettime(CLOCK_MONOTONIC)`
+/// has only microseconds, and `clock_gettime_nsec_np` asks for the timebase
+/// on every call.
 pub fn nowNs() u64 {
-    if (builtin.os.tag == .macos) return clock_gettime_nsec_np(8);
+    if (builtin.os.tag == .macos) {
+        if (timebase.denom == 0) _ = mach_timebase_info(&timebase);
+        const t = mach_absolute_time();
+        if (timebase.numer == timebase.denom) return t;
+        return @intCast(@as(u128, t) * timebase.numer / timebase.denom);
+    }
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));

@@ -119,16 +119,18 @@ pub fn regionStart(label: []const u8, id: u64) void {
         alloc_profile.active = true;
     }
     if (pass == .metrics) hw0 = counters.read();
-    sampler.enter();
+    // The clock is read outside the sampled window, so its reads are never
+    // samples of the run.
     t0 = nowNs();
+    sampler.enter();
 }
 
 /// The innermost open region is `top_id` and its body has returned (the
 /// host is about to box the result). Reads the clocks first.
 pub fn regionStop(top_id: u64) void {
     if (!measuring or top_id != region_id) return;
-    const t1 = nowNs();
     sampler.leave();
+    const t1 = nowNs();
     var hw: counters.Reading = .{};
     if (pass == .metrics) hw = counters.delta(hw0, counters.read());
     alloc_profile.active = false;
@@ -1077,6 +1079,15 @@ fn caseNotes(arena: std.mem.Allocator, w: *Workload) !void {
         const c = &w.cases[i];
         try w.notes.append(arena, try std.fmt.allocPrint(arena, "setup takes {s} per run at {s}, against {s} measured; the time limits count measured time only", .{ agent.fmtDuration(arena, worst_per_run), sizeLabel(arena, c), caseValue(arena, c, 0) }));
     }
+    // A run's instruction count repeats exactly unless the kernel works
+    // for it (pages mapped and zeroed on first touch, counted on macOS).
+    var varying: std.ArrayList(u8) = .empty;
+    for (w.cases) |*c| {
+        if (c.failed != null or !counters.available or c.summary[1].median <= 0) continue;
+        const spread = c.summary[1].mad / c.summary[1].median;
+        if (spread > 0.01) try varying.print(arena, "{s}{s} (+-{d:.1}%)", .{ if (varying.items.len == 0) "" else ", ", sizeLabel(arena, c), spread * 100 });
+    }
+    if (varying.items.len > 0) try w.notes.append(arena, try std.fmt.allocPrint(arena, "instructions vary between runs at {s}: usually kernel work for fresh memory (mapping and zeroing pages), which {s}; treat steps there with care", .{ varying.items, if (@import("builtin").os.tag == .macos) "the macOS count includes" else "Linux does not count, so look for other causes" }));
     if (capped.items.len > 0) try w.notes.append(arena, try std.fmt.allocPrint(arena, "timing or sampling stopped at the wall-clock cap (three times the limit) before the measured-time limit at {s}", .{capped.items}));
     if (sparse.items.len > 0) try w.notes.append(arena, try std.fmt.allocPrint(arena, "too few CPU samples to show shares at {s}{s}", .{ sparse.items, if (short_runs) "; a run is a few hundred instructions, below what sampling resolves" else "; raise --cpu-samples or --cpu-time" }));
 }
@@ -1092,6 +1103,10 @@ fn medianSpread(arena: std.mem.Allocator, cases: []const Case, m: usize) f64 {
     std.mem.sort(f64, xs.items, {}, std.sort.asc(f64));
     return xs.items[xs.items.len / 2];
 }
+
+/// Instructions a run's count can move between processes with no change in
+/// code (observed 40-70 on runs of a few hundred).
+const instruction_jitter = 70.0;
 
 /// The relative standard error of a case's median: the runs' spread (MAD
 /// scaled to a standard deviation) over the square root of their count.
@@ -1109,11 +1124,22 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
     if (sized) {
         const values = try arena.alloc(f64, cases.len);
         const noise = try arena.alloc(f64, cases.len);
+        // Below a microsecond a time is a few ticks of the clock: no shape
+        // can be told from it.
+        var longest_ns: f64 = 0;
+        for (cases) |c| if (c.failed == null) {
+            longest_ns = @max(longest_ns, c.summary[0].median);
+        };
+        if (longest_ns < 1000) try w.notes.append(arena, try std.fmt.allocPrint(arena, "time is not fitted: the longest case takes {s}, a few ticks of the {d:.1} ns clock", .{ agent.fmtDuration(arena, longest_ns), clock_tick_ns }));
         for (metric_names, 0..) |m, mi| {
             if ((mi == 1 or mi == 2) and !counters.available) continue;
+            if (mi == 0 and longest_ns < 1000) continue;
             for (cases, 0..) |c, i| {
                 values[i] = if (c.failed != null) 0 else c.summary[mi].median;
                 noise[i] = medianNoise(c.summary[mi]);
+                // A run's instruction count moves by a few dozen between
+                // processes (code and stack alignment): a floor for tiny runs.
+                if (mi == 1 and values[i] > 0) noise[i] += instruction_jitter / values[i];
             }
             if (stats.fitWithNoise(sizes, values, noise)) |f| try w.growth.append(arena, .{ .metric = m, .fit = f, .spread = medianSpread(arena, cases, mi) });
         }
@@ -1219,11 +1245,15 @@ fn functionShares(arena: std.mem.Allocator, table: *model.Table, w: *Workload, p
     for (rows.items) |*r| {
         r.share_largest = if (largest) |l| r.per_case[l] else 0;
         if (sized) {
+            // A share of a handful of samples says nothing about growth: a
+            // CPU fit needs 20 samples of the function in three cases.
+            var supported: usize = 0;
             for (cases, 0..) |*c, i| {
                 costs[i] = r.per_case[i] * caseCost(c, profile);
                 noise[i] = if (profile == .cpu) shareNoise(r.per_case[i], c.cpu_total) else 0;
+                if (profile != .cpu or r.per_case[i] * @as(f64, @floatFromInt(c.cpu_total)) >= 20) supported += 1;
             }
-            r.fit = stats.fitWithNoise(sizes, costs, noise);
+            r.fit = if (supported >= 3) stats.fitWithNoise(sizes, costs, noise) else null;
         }
     }
     std.mem.sort(FunctionRow, rows.items, {}, struct {
@@ -1910,7 +1940,7 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
         const s = c.summary;
         const ins = if (counters.available) std.fmt.bufPrint(&b5, "{s} ±{d:.1}%", .{ human(&b1, s[1].median), pct(s[1]) }) catch "?" else "n/a";
         var tb: [40]u8 = undefined;
-        const tm = std.fmt.bufPrint(&tb, "{s} ±{d:.1}%", .{ humanNs(&b2, s[0].median), pct(s[0]) }) catch "?";
+        const tm = if (s[0].median < 4 * clock_tick_ns and s[0].mean > 0) (std.fmt.bufPrint(&tb, "~{d:.0} ns mean", .{s[0].mean}) catch "?") else (std.fmt.bufPrint(&tb, "{s} ±{d:.1}%", .{ humanNs(&b2, s[0].median), pct(s[0]) }) catch "?");
         const label = if (c.size) |n| (std.fmt.bufPrint(&b3, "{d}", .{n}) catch "?") else c.label;
         if (c.failed) |message| {
             out.p("  {s:<12} FAILED: {s}\n", .{ label, message });
@@ -2260,10 +2290,18 @@ fn metricIndex(metric: []const u8) usize {
 }
 
 /// A case's median of metric `m`, with its unit.
+/// A case's time: within a few ticks of the clock the median is a tick
+/// count, so the mean of the runs is given, marked as such.
+fn timeValue(arena: std.mem.Allocator, c: *const Case) []const u8 {
+    const s = c.summary[0];
+    if (s.median < 4 * clock_tick_ns and s.mean > 0) return std.fmt.allocPrint(arena, "~{d:.0} ns (mean)", .{s.mean}) catch "?";
+    return agent.fmtDuration(arena, s.median);
+}
+
 fn caseValue(arena: std.mem.Allocator, c: *const Case, m: usize) []const u8 {
     const v = c.summary[m].median;
     return switch (m) {
-        0 => if (v < clock_tick_ns) (std.fmt.allocPrint(arena, "<{d:.0} ns", .{clock_tick_ns}) catch "?") else agent.fmtDuration(arena, v),
+        0 => timeValue(arena, c),
         4, 5, 6 => agent.fmtBytes(arena, v),
         else => agent.fmtCount(arena, v),
     };
@@ -2515,7 +2553,7 @@ fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, before_mad: ?f64
     if (before <= 0 or after <= 0) return std.fmt.allocPrint(arena, "{s} -> {s}", .{ was, now }) catch "";
     const ratio = if (after < before) before / after else after / before;
     const direction = if (after < before) "less" else "more";
-    const noise = @max(3 * @max(before_mad orelse 0, after_mad), 0.01 * @max(before, after));
+    const noise = @max(3 * @max(before_mad orelse 0, after_mad), 0.01 * @max(before, after), if (m == 1) @as(f64, instruction_jitter) else 0);
     if (@abs(after - before) <= noise) return std.fmt.allocPrint(arena, "{s} -> {s} (within noise)", .{ was, now }) catch "";
     if (ratio >= 100) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.0}x {s})", .{ was, now, ratio, direction }) catch "";
     if (ratio >= 10) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.1}x {s})", .{ was, now, ratio, direction }) catch "";
