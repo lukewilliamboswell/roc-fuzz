@@ -24,15 +24,50 @@ Bench := [].{
 		wall_ns : U64,
 		metrics : List(Bench.Metric),
 		profiles : List(Profile.Series),
+		## Why the case failed (its process crashed, an `expect` failed, ..);
+		## "" when it ran.
+		failed : Str,
+		## CPU samples, and how many of their stacks stop short of the entry
+		## point (the case's `unwind`); 0 when not reported.
+		samples : U64,
+		incomplete : U64,
 	}
 
-	Growth : { metric : Str, exponent : F64, r2 : F64, class : Str }
+	## A metric's growth. `exponent` is the log-log slope over the sizes.
+	## When `model` is set the host also fitted `fixed + scale * g(n)`:
+	## `shape` names g, `power` is its exponent when no named shape fits,
+	## `class_low`..`class_high` the shapes that fit within the noise, and
+	## `fixed_share` the fixed part's share of the cost at the largest size.
+	Growth : {
+		metric : Str,
+		exponent : F64,
+		r2 : F64,
+		class : Str,
+		model : Bool,
+		fixed : F64,
+		scale : F64,
+		shape : Str,
+		class_low : Str,
+		class_high : Str,
+		power : F64,
+		power_low : F64,
+		power_high : F64,
+		fixed_share : F64,
+	}
 
 	## One function's inclusive share of each case, fitted against size.
 	## `name`, `mod_name` and `decl_line` are the report's own (where the
 	## function is declared); empty or 0 when absent, and the frame's are
 	## used.
-	Function : { frame : U64, name : Str, mod_name : Str, decl_line : U64, share_largest : F64, fitted : Bool, exponent : F64, r2 : F64, class : Str, per_case : List(F64) }
+	## `decl_inferred`: the declaration line is the host's guess from the
+	## source, not from debug information.
+	Function : { frame : U64, name : Str, mod_name : Str, decl_line : U64, decl_inferred : Bool, share_largest : F64, fitted : Bool, exponent : F64, r2 : F64, class : Str, per_case : List(F64) }
+
+	## How much of the worst case's CPU samples (allocations) have stacks
+	## that reach the entry point, 0..1, or -1 when not reported; below
+	## `caveat_below` function shares are lower bounds, below
+	## `withhold_below` the host names no function.
+	Stacks : { cpu_complete : F64, alloc_complete : F64, withhold_below : F64, caveat_below : F64 }
 
 	Workload : {
 		name : Str,
@@ -41,9 +76,14 @@ Bench := [].{
 		growth : List(Bench.Growth),
 		functions : List(Bench.Function),
 		findings : List(Str),
+		notes : List(Str),
+		stacks : Bench.Stacks,
 	}
 
 	Source : { mod_name : Str, text : Str }
+
+	## Where a module's source was found (`source_paths`).
+	SourcePath : { mod_name : Str, path : Str }
 
 	Model : {
 		schema : Str,
@@ -54,24 +94,31 @@ Bench := [].{
 		frames : List(Profile.Frame),
 		stacks : List(List(U64)),
 		sources : List(Bench.Source),
+		source_paths : List(Bench.SourcePath),
 		workloads : List(Bench.Workload),
 		notes : List(Str),
 	}
 
 	empty : Bench.Model
-	empty = { schema: "", target: "", executable: "", debug_info: True, instrumented: False, frames: [], stacks: [], sources: [], workloads: [], notes: [] }
+	empty = { schema: "", target: "", executable: "", debug_info: True, instrumented: False, frames: [], stacks: [], sources: [], source_paths: [], workloads: [], notes: [] }
+
+	empty_growth : Bench.Growth
+	empty_growth = { metric: "", exponent: 0, r2: 0, class: "", model: False, fixed: 0, scale: 0, shape: "", class_low: "", class_high: "", power: 0, power_low: 0, power_high: 0, fixed_share: 0 }
+
+	empty_stacks : Bench.Stacks
+	empty_stacks = { cpu_complete: -1, alloc_complete: -1, withhold_below: 0, caveat_below: 0 }
 
 	empty_stat : Bench.Stat
 	empty_stat = { min: 0, median: 0, mean: 0, max: 0, stddev: 0, mad: 0, outliers: 0, values: [] }
 
 	empty_case : Bench.Case
-	empty_case = { label: "", sized: False, size: 0, runs: 0, warmup_runs: 0, wall_ns: 0, metrics: [], profiles: [] }
+	empty_case = { label: "", sized: False, size: 0, runs: 0, warmup_runs: 0, wall_ns: 0, metrics: [], profiles: [], failed: "", samples: 0, incomplete: 0 }
 
 	empty_function : Bench.Function
-	empty_function = { frame: 0, name: "", mod_name: "", decl_line: 0, share_largest: 0, fitted: False, exponent: 0, r2: 0, class: "", per_case: [] }
+	empty_function = { frame: 0, name: "", mod_name: "", decl_line: 0, decl_inferred: False, share_largest: 0, fitted: False, exponent: 0, r2: 0, class: "", per_case: [] }
 
 	empty_workload : Bench.Workload
-	empty_workload = { name: "", kind: "", cases: [], growth: [], functions: [], findings: [] }
+	empty_workload = { name: "", kind: "", cases: [], growth: [], functions: [], findings: [], notes: [], stacks: Bench.empty_stacks }
 
 	# ------------------------------------------------------------ decoding
 
@@ -140,6 +187,24 @@ Bench := [].{
 			Bench.metrics(src, at).map_ok(|r| { value: { ..c, metrics: r.value }, at: r.at })
 		} else if key == "profiles" {
 			Profile.profiles(src, at).map_ok(|r| { value: { ..c, profiles: r.value }, at: r.at })
+		} else if key == "failed" {
+			Scan.str(src, at).map_ok(|r| { value: { ..c, failed: if (r.value.is_empty()) "failed" else r.value }, at: r.at })
+		} else if key == "unwind" {
+			Scan.object(
+				src,
+				at,
+				c,
+				|x, k, s, i|
+					if Scan.is_null(s, i) {
+						Bench.skip_as(x, s, i)
+					} else if k == "samples" {
+						Bench.count(s, i).map_ok(|r| { value: { ..x, samples: r.value }, at: r.at })
+					} else if k == "incomplete" {
+						Bench.count(s, i).map_ok(|r| { value: { ..x, incomplete: r.value }, at: r.at })
+					} else {
+						Bench.skip_as(x, s, i)
+					},
+			)
 		} else {
 			Bench.skip_as(c, src, at)
 		}
@@ -156,6 +221,24 @@ Bench := [].{
 			Scan.num(src, at).map_ok(|r| { value: { ..g, r2: r.value }, at: r.at })
 		} else if key == "class" {
 			Scan.str(src, at).map_ok(|r| { value: { ..g, class: r.value }, at: r.at })
+		} else if key == "fixed" {
+			Scan.num(src, at).map_ok(|r| { value: { ..g, fixed: r.value, model: True }, at: r.at })
+		} else if key == "scale" {
+			Scan.num(src, at).map_ok(|r| { value: { ..g, scale: r.value }, at: r.at })
+		} else if key == "shape" {
+			Scan.str(src, at).map_ok(|r| { value: { ..g, shape: r.value }, at: r.at })
+		} else if key == "class_low" {
+			Scan.str(src, at).map_ok(|r| { value: { ..g, class_low: r.value }, at: r.at })
+		} else if key == "class_high" {
+			Scan.str(src, at).map_ok(|r| { value: { ..g, class_high: r.value }, at: r.at })
+		} else if key == "power" {
+			Scan.num(src, at).map_ok(|r| { value: { ..g, power: r.value }, at: r.at })
+		} else if key == "power_low" {
+			Scan.num(src, at).map_ok(|r| { value: { ..g, power_low: r.value }, at: r.at })
+		} else if key == "power_high" {
+			Scan.num(src, at).map_ok(|r| { value: { ..g, power_high: r.value }, at: r.at })
+		} else if key == "fixed_share" {
+			Scan.num(src, at).map_ok(|r| { value: { ..g, fixed_share: r.value }, at: r.at })
 		} else {
 			Bench.skip_as(g, src, at)
 		}
@@ -172,6 +255,8 @@ Bench := [].{
 			Scan.str(src, at).map_ok(|r| { value: { ..f, mod_name: r.value }, at: r.at })
 		} else if key == "decl_line" {
 			Bench.count(src, at).map_ok(|r| { value: { ..f, decl_line: r.value }, at: r.at })
+		} else if key == "decl_line_inferred" {
+			Scan.bool(src, at).map_ok(|r| { value: { ..f, decl_inferred: r.value }, at: r.at })
 		} else if key == "share_largest" {
 			Scan.num(src, at).map_ok(|r| { value: { ..f, share_largest: r.value }, at: r.at })
 		} else if key == "exponent" {
@@ -205,13 +290,33 @@ Bench := [].{
 		} else if key == "cases" {
 			Bench.objects(src, at, Bench.empty_case, Bench.case_field).map_ok(|r| { value: { ..w, cases: r.value }, at: r.at })
 		} else if key == "growth" {
-			Bench.objects(src, at, { metric: "", exponent: 0, r2: 0, class: "" }, Bench.growth_field).map_ok(|r| { value: { ..w, growth: r.value }, at: r.at })
+			Bench.objects(src, at, Bench.empty_growth, Bench.growth_field).map_ok(|r| { value: { ..w, growth: r.value }, at: r.at })
 		} else if key == "functions" {
 			Bench.objects(src, at, Bench.empty_function, Bench.function_field).map_ok(|r| { value: { ..w, functions: r.value }, at: r.at })
 		} else if key == "findings" {
 			Scan.strs(src, at).map_ok(|r| { value: { ..w, findings: r.value }, at: r.at })
+		} else if key == "notes" {
+			Scan.strs(src, at).map_ok(|r| { value: { ..w, notes: r.value }, at: r.at })
+		} else if key == "stacks" {
+			Scan.object(src, at, w.stacks, Bench.stacks_field).map_ok(|r| { value: { ..w, stacks: r.value }, at: r.at })
 		} else {
 			Bench.skip_as(w, src, at)
+		}
+
+	stacks_field : Bench.Stacks, Str, List(U8), U64 -> Profile.Step(Bench.Stacks)
+	stacks_field = |x, key, src, at|
+		if Scan.is_null(src, at) {
+			Bench.skip_as(x, src, at)
+		} else if key == "cpu_complete" {
+			Scan.num(src, at).map_ok(|r| { value: { ..x, cpu_complete: r.value }, at: r.at })
+		} else if key == "alloc_complete" {
+			Scan.num(src, at).map_ok(|r| { value: { ..x, alloc_complete: r.value }, at: r.at })
+		} else if key == "withhold_below" {
+			Scan.num(src, at).map_ok(|r| { value: { ..x, withhold_below: r.value }, at: r.at })
+		} else if key == "caveat_below" {
+			Scan.num(src, at).map_ok(|r| { value: { ..x, caveat_below: r.value }, at: r.at })
+		} else {
+			Bench.skip_as(x, src, at)
 		}
 
 	top : Bench.Model, Str, List(U8), U64 -> Profile.Step(Bench.Model)
@@ -235,6 +340,9 @@ Bench := [].{
 		} else if key == "sources" {
 			Scan.object(src, at, [], |xs, k, s, i| if (Scan.is_null(s, i)) Bench.skip_as(xs, s, i) else Scan.str(s, i).map_ok(|r| { value: xs.append({ mod_name: k, text: r.value }), at: r.at }))
 			.map_ok(|r| { value: { ..m, sources: r.value }, at: r.at })
+		} else if key == "source_paths" {
+			Scan.object(src, at, [], |xs, k, s, i| if (Scan.is_null(s, i)) Bench.skip_as(xs, s, i) else Scan.str(s, i).map_ok(|r| { value: xs.append({ mod_name: k, path: r.value }), at: r.at }))
+			.map_ok(|r| { value: { ..m, source_paths: r.value }, at: r.at })
 		} else if key == "workloads" {
 			Bench.objects(src, at, Bench.empty_workload, Bench.workload_field).map_ok(|r| { value: { ..m, workloads: r.value }, at: r.at })
 		} else if key == "notes" {
@@ -292,11 +400,13 @@ Bench := [].{
 		kept = base.workloads.map(|w| moved.find_first(|x| x.name == w.name) ?? w)
 		added = moved.keep_if(|x| !base.workloads.any(|w| w.name == x.name))
 		sources = base.sources.concat(fresh.sources.keep_if(|s| !base.sources.any(|b| b.mod_name == s.mod_name)))
+		source_paths = base.source_paths.concat(fresh.source_paths.keep_if(|s| !base.source_paths.any(|b| b.mod_name == s.mod_name)))
 		model = {
 			..base,
 			frames: base.frames.concat(fresh.frames),
 			stacks: base.stacks.concat(fresh.stacks.map(|s| s.map(|f| f + nf))),
 			sources,
+			source_paths,
 			workloads: kept.concat(added),
 		}
 		{ model, replaced }
@@ -350,7 +460,7 @@ Bench := [].{
 		var $i = 0
 		var $any = False
 		for c in w.cases {
-			if c.sized and (!$any or c.size >= $size) {
+			if c.sized and c.failed.is_empty() and (!$any or c.size >= $size) {
 				$best = $i
 				$size = c.size
 				$any = True
@@ -362,6 +472,20 @@ Bench := [].{
 
 	is_sized : Bench.Workload -> Bool
 	is_sized = |w| w.kind == "workload" and w.cases.any(|c| c.sized)
+
+	is_failed : Bench.Case -> Bool
+	is_failed = |c| !c.failed.is_empty()
+
+	## The cases that ran.
+	measured : Bench.Workload -> List(Bench.Case)
+	measured = |w| w.cases.keep_if(|c| !Bench.is_failed(c))
+
+	## Where a module's source is, as the host found it, else its name.
+	source_path : Bench.Model, Str -> Str
+	source_path = |m, mod_name| match m.source_paths.find_first(|p| p.mod_name == mod_name) {
+		Ok(p) => p.path
+		Err(_) => mod_name
+	}
 }
 
 sample : Str
@@ -408,6 +532,25 @@ expect {
 }
 
 expect Bench.decode("{\"schema\":\"roc-star-bench/0\"}".to_utf8()).map_ok(|m| m.workloads.len()) == Ok(0)
+
+## The fields a later host adds: the growth model, failed cases, stack
+## completeness, inferred declarations and source paths.
+expect {
+	doc = "{\"schema\":\"roc-star-bench/0\",\"source_paths\":{\"app\":\"src/app.roc\"},\"frames\":[{\"name\":\"f\",\"module\":\"app\",\"line\":3,\"kind\":\"roc\"}],\"stacks\":[[0]],\"workloads\":[{\"name\":\"w\",\"kind\":\"workload\",\"cases\":[{\"label\":\"1\",\"size\":1,\"failed\":null,\"unwind\":{\"samples\":200,\"incomplete\":20}},{\"label\":\"2\",\"size\":2,\"failed\":\"[roc crashed] boom\"}],\"growth\":[{\"metric\":\"ns\",\"exponent\":0.8,\"r2\":0.99,\"class\":\"linear\",\"fixed\":500,\"scale\":2.5,\"shape\":\"linear\",\"class_low\":\"linear\",\"class_high\":\"linear\",\"power\":1.0,\"power_low\":0.9,\"power_high\":1.1,\"fixed_share\":0.4}],\"functions\":[{\"frame\":0,\"decl_line\":3,\"decl_line_inferred\":true}],\"notes\":[\"n\"],\"stacks\":{\"cpu_complete\":0.62,\"alloc_complete\":null,\"withhold_below\":0.3,\"caveat_below\":0.9}}]}"
+	m = Bench.decode(doc.to_utf8()) ?? Bench.empty
+	w = m.workloads.first() ?? Bench.empty_workload
+	g = w.growth.first() ?? Bench.empty_growth
+	c0 = w.cases.first() ?? Bench.empty_case
+	c1 = w.cases.get(1) ?? Bench.empty_case
+	g.model and g.fixed == 500 and g.shape == "linear" and g.fixed_share == 0.4
+	and !Bench.is_failed(c0) and c0.samples == 200 and c0.incomplete == 20
+	and c1.failed == "[roc crashed] boom"
+	and Bench.measured(w).len() == 1
+	and w.stacks.cpu_complete == 0.62 and w.stacks.alloc_complete == -1 and w.stacks.caveat_below == 0.9
+	and (w.functions.first() ?? Bench.empty_function).decl_inferred
+	and Bench.source_path(m, "app") == "src/app.roc"
+	and w.notes == ["n"]
+}
 
 expect Bench.decode("{\"schema\":".to_utf8()).is_err()
 

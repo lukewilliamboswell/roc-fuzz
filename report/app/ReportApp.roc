@@ -1627,6 +1627,11 @@ ReportApp := [Report].{
 										),
 										Html.p_s(c.map(|x| if (x.finding.is_empty()) "No finding: see the detail." else x.finding), [Engine.class("finding")]),
 										Engine.when(
+											c.map(|x| !x.failed.is_empty()),
+											|| Html.p_s(c.map(|x| "Failed: ${Str.join_with(x.failed, "; ")}"), [Engine.class("case-failed"), Engine.test_id("card-failed")]),
+											|| Engine.text(""),
+										),
+										Engine.when(
 											c.map(|x| x.run > 0),
 											|| Html.p_s(c.map(|x| "Re-run ${x.run.to_str()}: ${x.change.first() ?? "measured again"}"), [Engine.class("rerun-note"), Engine.test_id("card-change")]),
 											|| Engine.text(""),
@@ -1723,6 +1728,22 @@ ReportApp := [Report].{
 								[Engine.class("findings"), Engine.test_id("bench-findings")],
 								[Engine.each(s.map(|x| x.card.findings.map_with_index(|f, i| "${i.to_str()}\t${f}")), |f| f, |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))],
 							),
+							Engine.when(
+								s.map(|x| !x.card.failed.is_empty()),
+								|| Html.div_attrs(
+									[Engine.class("banner warn failed-cases"), Engine.test_id("failed-cases")],
+									[
+										Html.span_s(s.map(|x| "${x.card.failed.len().to_str()} case${if (x.card.failed.len() == 1) "" else "s"} failed and ${if (x.card.failed.len() == 1) "is" else "are"} left out of the growth fit and the charts:"), [Engine.class("strong")]),
+										Engine.element("ul", [], [Engine.each(s.map(|x| x.card.failed), |f| f, |row| Engine.element("li", [Engine.class("mono")], [Engine.text_s(row.key())]))]),
+									],
+								),
+								|| Engine.text(""),
+							),
+							Engine.when(
+								s.map(|x| !x.card.notes.is_empty()),
+								|| Engine.element("ul", [Engine.class("wl-notes muted")], [Engine.each(s.map(|x| x.card.notes.map_with_index(|n, i| "${i.to_str()}\t${n}")), |n| n, |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))]),
+								|| Engine.text(""),
+							),
 							Html.div(
 								"facts",
 								[
@@ -1816,7 +1837,7 @@ ReportApp := [Report].{
 									"chart-legend",
 									[
 										Html.span_s(Engine.const("● median, │ fastest to slowest run"), [Engine.class("key-case")]),
-										Html.span_s(Engine.const("╌ fitted"), [Engine.class("key-fit")]),
+										Html.span_s(Engine.const("╌ fitted cost, ┈ its fixed part"), [Engine.class("key-fit")]),
 										Html.span_s(Engine.const("⋯ n and n² from the smallest case"), [Engine.class("key-ref")]),
 										Engine.each(chart.map(|c| c.legend), |l| l.cls, |row| Html.span_s(row.field(|l| "— ${l.name}"), [Engine.class_s(row.field(|l| "key-fn ${l.cls}"))])),
 									],
@@ -1828,7 +1849,7 @@ ReportApp := [Report].{
 							[
 								Engine.element("h4", [], [Engine.text("Growth by metric")]),
 								Engine.each(
-									s.map(|x| x.card.metrics.keep_oks(|k| BenchView.growth_of(x.w, k).map_ok(|g| { key: k, text: "${BenchView.power(g.exponent)}  ${g.class}", r2: "R² ${Fmt.fixed(g.r2, 2)}", sev: BenchView.severity_of(g.exponent) }))),
+									s.map(|x| x.card.metrics.keep_oks(|k| BenchView.growth_of(x.w, k).map_ok(|g| { key: k, text: if (g.model) g.class else "${BenchView.power(g.exponent)}  ${g.class}", r2: if (g.model) "${BenchView.power(g.exponent)}" else "R² ${Fmt.fixed(g.r2, 2)}", sev: BenchView.growth_severity(g) }))),
 									|g| g.key,
 									|row| Html.button_s(
 										row.field(|g| "${Bench.metric_label(g.key)}\t${g.text}\t${g.r2}"),
@@ -1856,6 +1877,7 @@ ReportApp := [Report].{
 			[
 				Engine.element("h3", [], [Engine.text("Functions by growth")]),
 				Html.p("Each function's inclusive share of the CPU samples per case, and how its cost (share × instructions) grows with size. Functions with 5% or more of the largest case come first, fastest-growing first; a caller whose cost is mostly one listed callee's is greyed and follows it. Click a function to outline it in the flame graph below.", "muted"),
+				ReportApp.caveat_banner(s),
 				Html.div(
 					"fn-table",
 					[
@@ -1999,6 +2021,15 @@ ReportApp := [Report].{
 		)
 	}
 
+	## Incomplete stacks make every function share a lower bound.
+	caveat_banner : Signal(ctx, ReportApp.Sel) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, _)]
+	caveat_banner = |s| Engine.when(
+		s.map(|x| !x.card.caveat.is_empty()),
+		|| Html.p_s(s.map(|x| x.card.caveat), [Engine.class("banner warn"), Engine.test_id("stack-caveat")]),
+		|| Engine.text(""),
+	)
+
 	focus_name : Str -> Str
 	focus_name = |f| match f.split_first("|") {
 		Ok({ before, .. }) => before
@@ -2078,6 +2109,7 @@ ReportApp := [Report].{
 			[
 				Engine.element("h3", [], [Engine.text("Hottest functions")]),
 				Html.p("By self time (samples that end in the function) in the CPU profile, with their inclusive share. Click one to outline it in the flame graph.", "muted"),
+				ReportApp.caveat_banner(s),
 				Html.div("grid-head hotb-cols", [head("Function", ""), head("Location", "opt"), head("Self", "num"), head("Total", "num")]),
 				Engine.each(
 					s.map(|x| BenchView.hot_rows(x.p, BenchView.series_of(x.w, One(0), "cpu"))),

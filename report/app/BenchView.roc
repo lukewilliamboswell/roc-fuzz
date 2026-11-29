@@ -54,12 +54,18 @@ BenchView := [].{
 		## changed against the version before it.
 		run : U64,
 		change : List(Str),
+		## The cases that failed, as "label: why".
+		failed : List(Str),
+		## Why the function shares are uncertain ("" when they are not).
+		caveat : Str,
+		## The host's notes about this workload.
+		notes : List(Str),
 	}
 
 	Prepared : { model : Bench.Model, flame : Profile.Model, cards : List(BenchView.Card), text : Str }
 
 	empty_card : BenchView.Card
-	empty_card = { idx: 0, name: "", kind: "", sized: False, cases_text: "", largest: 0, headline: "", verdict: "", severity: "none", stability: "", finding: "", findings: [], spark: "", rows: [], metrics: [], text: "", run: 0, change: [] }
+	empty_card = { idx: 0, name: "", kind: "", sized: False, cases_text: "", largest: 0, headline: "", verdict: "", severity: "none", stability: "", finding: "", findings: [], spark: "", rows: [], metrics: [], text: "", run: 0, change: [], failed: [], caveat: "", notes: [] }
 
 	empty : BenchView.Prepared
 	empty = { model: Bench.empty, flame: Profile.empty, cards: [], text: "" }
@@ -236,9 +242,9 @@ BenchView := [].{
 	growth_of = |w, metric| match w.growth.find_first(|g| g.metric == metric) {
 		Ok(g) => Ok({ ..g, class: BenchView.class_of(g.class, g.exponent) })
 		Err(_) => {
-			pts = w.cases.keep_oks(|c| if (c.sized) Bench.stat(c, metric).map_ok(|s| { x: c.size.to_f64(), y: s.median }) else Err(Missing))
+			pts = Bench.measured(w).keep_oks(|c| if (c.sized) Bench.stat(c, metric).map_ok(|s| { x: c.size.to_f64(), y: s.median }) else Err(Missing))
 			match Stats.fit(pts) {
-				Ok(f) => Ok({ metric, exponent: f.exponent, r2: f.r2, class: BenchView.classify(f.exponent) })
+				Ok(f) => Ok({ ..Bench.empty_growth, metric, exponent: f.exponent, r2: f.r2, class: BenchView.classify(f.exponent) })
 				Err(_) => Err(NoGrowth)
 			}
 		}
@@ -249,16 +255,73 @@ BenchView := [].{
 		if !Bench.is_sized(w) {
 			{ text: "a scenario: one fixed case, no size axis", severity: "none" }
 		} else {
+			n = Bench.measured(w).len()
 			match BenchView.growth_of(w, BenchView.primary(w)) {
-				Ok(g) => { text: "grows as ${BenchView.power(g.exponent)}: ${g.class}", severity: BenchView.severity_of(g.exponent) }
-				Err(_) => { text: if (w.cases.len() < 3) "too few sizes to fit growth (${w.cases.len().to_str()})" else "no growth fit", severity: "none" }
+				Ok(g) => { text: BenchView.growth_words(g), severity: BenchView.growth_severity(g) }
+				Err(_) => { text: if (n < 3) "too few sizes to fit growth (${n.to_str()})" else "no growth fit", severity: "none" }
 			}
 		}
+
+	## A growth in words: the shape the host fitted, with the fixed cost
+	## when it is a large part of the largest case; else the log-log slope.
+	growth_words : Bench.Growth -> Str
+	growth_words = |g|
+		if g.model {
+			fixed = if (g.fixed_share >= 0.2) "; fixed cost ${Fmt.share(g.fixed_share)} of the largest case" else ""
+			"grows ${g.class}${fixed}"
+		} else {
+			"grows as ${BenchView.power(g.exponent)}: ${g.class}"
+		}
+
+	## How worrying a growth is: by the simplest shape that fits when the
+	## host fitted one (a shape that may be linear is not called quadratic).
+	growth_severity : Bench.Growth -> Str
+	growth_severity = |g|
+		if g.model and !g.class_low.is_empty() {
+			lo = g.class_low
+			if lo == "quadratic" or lo == "cubic" or lo == "worse than cubic" {
+				"bad"
+			} else if lo == "super-linear" or lo == "n log n" {
+				"warn"
+			} else {
+				"ok"
+			}
+		} else {
+			BenchView.severity_of(g.exponent)
+		}
+
+	## The growing part's term: `n`, `n log n`, `n²`, `n^1.42`.
+	term : Bench.Growth -> Str
+	term = |g|
+		if g.shape == "linear" {
+			"n"
+		} else if g.shape == "n log n" {
+			"n log n"
+		} else if g.shape == "quadratic" {
+			"n²"
+		} else if g.shape == "cubic" {
+			"n³"
+		} else if g.shape == "log n" {
+			"log n"
+		} else if g.shape == "constant" {
+			""
+		} else {
+			"n^${Fmt.fixed(g.power, 2)}"
+		}
+
+	## The fitted cost as a formula: `500 ns + 2.5 ns·n`.
+	formula : Bench.Growth, Str -> Str
+	formula = |g, metric| {
+		t = BenchView.term(g)
+		grow = if (t.is_empty()) "" else " + ${Fmt.metric_value(g.scale, metric)}·${t}"
+		"${Fmt.metric_value(g.fixed, metric)}${grow}"
+	}
 
 	# ------------------------------------------------------------ cards
 
 	headline : Bench.Workload -> Str
 	headline = |w| match w.cases.get(Bench.largest(w)) {
+		Ok(c) if Bench.is_failed(c) => "no measurements: every case failed"
 		Ok(c) => {
 			parts = [("instructions", "instructions"), ("ns", "")].keep_oks(
 				|(k, word)| Bench.stat(c, k).map_ok(|s| if (word.is_empty()) Fmt.metric_value(s.median, k) else "${Fmt.metric_value(s.median, k)} ${word}"),
@@ -340,7 +403,7 @@ BenchView := [].{
 					name: BenchView.pretty(x.shown.name),
 					mod_name: x.shown.mod_name,
 					kind: x.fr.kind,
-					location: BenchView.location(x.shown),
+					location: if (x.f.decl_inferred) "${BenchView.location(x.shown)} (from the source)" else BenchView.location(x.shown),
 					share: x.f.share_largest,
 					fitted: fit,
 					exponent: x.f.exponent,
@@ -432,13 +495,15 @@ BenchView := [].{
 		v = BenchView.verdict(w)
 		findings = if (w.findings.is_empty()) BenchView.computed_findings(m, w, rows) else w.findings
 		metric = BenchView.primary(w)
-		pts = w.cases.keep_oks(|c| if (c.sized) Bench.stat(c, metric).map_ok(|s| { x: c.size.to_f64(), y: s.median }) else Err(Missing))
+		pts = Bench.measured(w).keep_oks(|c| if (c.sized) Bench.stat(c, metric).map_ok(|s| { x: c.size.to_f64(), y: s.median }) else Err(Missing))
 		sizes = w.cases.keep_if(|c| c.sized).map(|c| c.size)
+		failed = w.cases.keep_if(Bench.is_failed).map(|c| "${BenchView.case_label(c)}: ${c.failed}")
+		failed_text = if (failed.is_empty()) "" else ", ${failed.len().to_str()} failed"
 		cases_text =
 			if Bench.is_sized(w) {
-				if (sizes.len() == 1) "1 size, ${Fmt.compact((sizes.first() ?? 0).to_f64())}" else "${w.cases.len().to_str()} sizes, ${Fmt.compact((sizes.first() ?? 0).to_f64())} to ${Fmt.compact((sizes.last() ?? 0).to_f64())}"
+				if (sizes.len() == 1) "1 size, ${Fmt.compact((sizes.first() ?? 0).to_f64())}${failed_text}" else "${w.cases.len().to_str()} sizes, ${Fmt.compact((sizes.first() ?? 0).to_f64())} to ${Fmt.compact((sizes.last() ?? 0).to_f64())}${failed_text}"
 			} else {
-				"${w.cases.len().to_str()} case${if (w.cases.len() == 1) "" else "s"}"
+				"${w.cases.len().to_str()} case${if (w.cases.len() == 1) "" else "s"}${failed_text}"
 			}
 		c0 = {
 			idx,
@@ -459,8 +524,25 @@ BenchView := [].{
 			text: "",
 			run: 0,
 			change: [],
+			failed,
+			caveat: BenchView.caveat(w),
+			notes: w.notes,
 		}
 		{ ..c0, text: BenchView.workload_text(c0, w) }
+	}
+
+	## When the largest case's stacks often stop short of the entry point,
+	## a function's share counts only the samples that reached it.
+	caveat : Bench.Workload -> Str
+	caveat = |w| {
+		st = w.stacks
+		if st.cpu_complete < 0 or st.caveat_below <= 0 or st.cpu_complete >= st.caveat_below {
+			""
+		} else if st.cpu_complete < st.withhold_below {
+			"Only ${Fmt.share(st.cpu_complete)} of the largest case's CPU samples have complete stacks: too few to say which functions carry the cost, so the report names none. The flame graph still shows where the samples landed."
+		} else {
+			"${Fmt.share(st.cpu_complete)} of the largest case's CPU samples have complete stacks: a function's share counts only those, so treat the shares as lower bounds."
+		}
 	}
 
 	flame_model : Bench.Model -> Profile.Model
@@ -495,7 +577,7 @@ BenchView := [].{
 		]
 		growth =
 			if c.sized {
-				gs = c.metrics.keep_oks(|k| BenchView.growth_of(w, k).map_ok(|g| "${Bench.metric_label(k)} ${BenchView.power(g.exponent)} ${g.class}"))
+				gs = c.metrics.keep_oks(|k| BenchView.growth_of(w, k).map_ok(|g| if (g.model) "${Bench.metric_label(k)} ${g.class} (${BenchView.formula(g, k)})" else "${Bench.metric_label(k)} ${BenchView.power(g.exponent)} ${g.class}"))
 				if (gs.is_empty()) [] else ["  growth: ${Str.join_with(gs, "; ")}"]
 			} else {
 				[]
@@ -509,7 +591,9 @@ BenchView := [].{
 		)
 		fn_block = if (fns.is_empty()) [] else ["  functions (share of the largest case${if (c.sized) ", growth" else ""}):"].concat(fns)
 		finds = if (c.findings.is_empty()) [] else ["  findings:"].concat(c.findings.map(|f| "    - ${f}"))
-		Str.join_with(lines.concat(growth).concat(fn_block).concat(finds), "\n")
+		fails = if (c.failed.is_empty()) [] else ["  failed cases:"].concat(c.failed.map(|f| "    - ${f}"))
+		cav = if (c.caveat.is_empty()) [] else ["  caveat: ${c.caveat}"]
+		Str.join_with(lines.concat(growth).concat(fn_block).concat(finds).concat(fails).concat(cav), "\n")
 	}
 
 	# ------------------------------------------------------------ selections
@@ -582,7 +666,7 @@ BenchView := [].{
 
 	chart : BenchView.Card, Bench.Workload, Str -> BenchView.Chart
 	chart = |cd, w, metric| {
-		cases = w.cases.keep_if(|c| c.sized)
+		cases = Bench.measured(w).keep_if(|c| c.sized)
 		points = cases.map(
 			|c| {
 				s = Bench.stat(c, metric) ?? Bench.empty_stat
@@ -591,18 +675,20 @@ BenchView := [].{
 		)
 		growth = BenchView.growth_of(w, metric)
 		exponent = match growth {
+			Ok(g) if g.model => Model({ fixed: g.fixed, scale: g.scale, shape: g.shape, power: g.power })
 			Ok(g) => Fitted(g.exponent)
 			Err(_) => NoFit
 		}
 		top = if (Bench.is_time_metric(metric)) cd.rows.keep_if(|r| !r.caller and r.share >= 0.05).take_first(3) else []
 		lines = top.map_with_index(
 			|r, i| {
-				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
+				ys = List.map2(r.per_case, w.cases, |s, c| if (c.sized and !Bench.is_failed(c)) s * (Bench.stat(c, metric) ?? Bench.empty_stat).median else -1).keep_if(|y| y != -1)
 				{ name: r.name, ys, cls: "fn${i.to_str()}" }
 			},
 		)
 		svg = BenchDraw.cost({ points, exponent, lines, metric, width: 640, height: 320 })
 		sentence = match growth {
+			Ok(g) if g.model => "${Bench.metric_label(metric)} ≈ ${BenchView.formula(g, metric)} per run: ${g.class}${if (g.fixed_share >= 0.05) ", the fixed part ${Fmt.share(g.fixed_share)} of the largest case" else ""} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) => "${Bench.metric_label(metric)} grows as ${BenchView.power(g.exponent)}: ${g.class} (R² ${Fmt.fixed(g.r2, 2)})."
 			Err(_) => "Too few sizes with ${Bench.metric_label(metric)} to fit its growth."
 		}
@@ -671,7 +757,7 @@ BenchView := [].{
 						"<div class=\"${cls}\"><span class=\"ln\">${n.to_str()}</span><span class=\"heat\">${gutter}</span><code>${Fmt.xml(text)}</code></div>"
 					},
 				)
-				{ title: "${first.name} in ${first.mod_name}, lines ${start.to_str()}–${stop.to_str()}", html: Str.join_with(body, "") }
+				{ title: "${first.name} in ${Bench.source_path(m, first.mod_name)}, lines ${start.to_str()}–${stop.to_str()}", html: Str.join_with(body, "") }
 			}
 			_ => { title: if (first.name.is_empty()) "" else "No source for ${first.name} (${BenchView.location(first)}) in this report.", html: "" }
 		}

@@ -811,11 +811,13 @@ fn printHelp() void {
         \\  TARGET retain INPUT --name NAME --output DIR  preserve original witness
         \\  TARGET minimize INPUT OUTPUT [OPTIONS] minimize within the campaign budget
         \\  TARGET reduce-corpus INPUT OUTPUT  retain a coverage corpus
-        \\  TARGET profile [PATH...] [--time=SECONDS] [--iterations=N] [--output=DIR] [--interval-us=N]
+        \\  TARGET profile [PATH...] [--time=SECONDS] [--iterations=N] [--output=DIR] [--interval-us=N] [--serve]
         \\                                     profile CPU, allocations and coverage over examples and a corpus
         \\  TARGET cost [PATH...] [--runs=N]   measure the cost of saved inputs (default .roc-star/worst)
         \\  TARGET bench [WORKLOAD...] [--time=SECONDS] [--output=DIR] [--serve]
         \\                                     measure Bench workloads: per-case statistics, profiles, growth
+        \\                                     (profile, bench --serve [--port=N] [--no-open]: then serve the
+        \\                                     interactive report on 127.0.0.1; bench re-runs workloads from it)
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls
         \\
         \\Performance (worst-case search and budgets; a --fuzz build):
