@@ -101,10 +101,14 @@ rename; the behaviour is unchanged.
 
 == Measure performance
 
-`Bench.workload` describes the sizes to run, a `setup` that builds the input
-for one size, and the `run` to measure. `Bench.scenario` is one fixed case.
-Both are targets, so they sit in the same `Star.suite` as the fuzz and model
-targets for the same code:
+`Bench.workload` describes the cases to run, a `setup` that builds the input
+for one case, and the `run` to measure. A case is a size or a record of named
+parameters; cases that differ only in a `seed` field are instances of one
+case, reported with their spread. `measure` fits the growth against sizes
+read from the input or the result instead, and `max_growth` declares the
+fastest the cost may grow, which `bench` checks. `Bench.scenario` is one fixed
+case. Both are targets, so they sit in the same `Star.suite` as the fuzz and
+model targets for the same code:
 
 [source,roc]
 ----
@@ -112,9 +116,10 @@ target = Star.suite([
     queue_model,
     Bench.workload({
         name: "steady state",
-        sizes: [250, 500, 1000, 2000, 4000, 8000],
+        cases: [250, 500, 1000, 2000, 4000, 8000],
         setup: |n| { queue: prefilled(n), n },
         run: |input| steady(input.queue, input.n),
+        max_growth: Linear,
     }),
 ])
 ----
@@ -130,7 +135,9 @@ roc build --debug queue.roc --output=queue-bench
 
 `TARGET bench` repeats each case until its statistics settle and reports
 retired instructions, time, cycles and allocations per case, how each cost
-grows with the size, and which functions carry that growth. `TARGET profile`
+grows with the size, and which functions carry that growth. It exits with
+status 1 when a cost grows faster than its declared `max_growth`, so a
+workload doubles as a CI check. `TARGET profile`
 shows where the CPU time and allocations of declared examples, a corpus or a
 single saved input go, and, on a `--fuzz` build, what they covered. Both write
 a report that opens from disk, a JSON file (`roc-star-bench/0`,
@@ -174,16 +181,10 @@ all at version 0) and the budget and workload declarations may change before
   them, bench and profile still report time and allocations.
 * Linux unwinds CPU and allocation stacks with the executable's ELF unwind
   tables. That support is the newest part of this release and has had the
-  least use. On both hosts a deep stack can be cut short, so time spent deep
-  in recursion may be attributed to too few functions.
-* A growth figure is a log-log fit of `size^k` with no constant term. A fixed
-  per-run overhead makes small sizes look cheap and bends the exponent, so
-  span at least a factor of four and prefer larger sizes.
-* When `run` consumes its input, freeing that input happens inside `run` and
-  is measured with it.
-* Budgets and workload settings reach the runner through reserved goal and
-  region names (`roc-star-budget:...`, `roc-star-bench:...`). Do not declare
-  goals with those prefixes.
+  least use.
+* A run of a few dozen instructions is near the measurement floor. `bench`
+  subtracts the cost of an empty run from instructions and cycles and marks a
+  run it cannot tell from an empty one; time is not corrected.
 * The embedded report adds about 750 KB to every executable.
 
 Fixes for these limits are under way and will arrive in a later candidate.

@@ -18,8 +18,8 @@ agent. Without either, they print a summary on the console.
 
 == Write a workload
 
-`Bench.workload` takes the sizes to run, a `setup` that builds the input for
-one size, and the `run` to measure:
+`Bench.workload` takes the cases to run, a `setup` that builds the input for
+one case, and the `run` to measure:
 
 [source,roc]
 ----
@@ -30,9 +30,10 @@ target = Star.suite([
     queue_model,
     Bench.workload({
         name: "steady state",
-        sizes: [250, 500, 1000, 2000, 4000, 8000],
+        cases: [250, 500, 1000, 2000, 4000, 8000],
         setup: |n| { queue: prefilled(n), n },
         run: |input| steady(input.queue, input.n),
+        max_growth: Linear,
     }),
     Bench.scenario({
         name: "parse the sample config",
@@ -42,43 +43,118 @@ target = Star.suite([
 ])
 ----
 
-`setup` is not measured. It builds a fresh input before every run. The runner
-keeps that input alive until the measurement of `run` ends and releases it
-afterwards, so a `run` that only reads a large input is not charged for
-freeing it. `run` therefore shares its input: if it updates the input in
-place, the update copies it first. When updating the input is the operation,
-such as inserting into a prefilled structure, use `Bench.in_place`: its
-`update` owns the input and returns the updated value, which is released
-after the measurement. In `examples/bench/teardown.roc`, setting every element
-of a 16000-element list costs 966.7 k instructions and one 125 KiB copy as a
-`workload`, and 16.2 k instructions with no allocation as `in_place`.
-The result of `run` is handed to the runner and released after the
-measurement, so the work that produces it is not optimised away.
-
-Choose sizes that span at least a factor of four, ideally doubling. The growth
-figures come from fitting cost against these numbers, so a size should be the
-quantity the cost depends on: items in a list, bytes of a document, rows of a
-table. To try other sizes without a rebuild, pass them on the command line
-(see <<run-a-bench>>).
-
-The growth is fitted against the size you give, not against the input's
-bytes. When the input grows faster than the size, as nested indentation does
-(depth n takes about n² bytes), a cost linear in the bytes fits as super-linear
-in n. Make the size the quantity the cost should depend on, for example by
-building an input of n bytes, or read the growth against the bytes the
-`setup` produces.
+`setup` is not measured. It builds a fresh input before every run and hands
+it to the runner, which passes it on to `run`. The compiler cannot see
+through that hand-over, so a `run` whose input is a constant, such as
+`sample_config` above, is still measured running instead of being computed
+while the executable is built. The runner holds the input and the result of
+`run` until the measurement has stopped and releases them afterwards, so a
+`run` that only reads a large input is not charged for freeing it, and the
+work that produces the result is not optimised away. `run` therefore shares
+its input: if it updates the input in place, the update copies it first.
+When updating the input is the operation, such as inserting into a prefilled
+structure, use `Bench.in_place`: its `update` owns the input and returns the
+updated value, which is released after the measurement. In
+`examples/bench/teardown.roc`, setting every element of a 16000-element list
+costs about 912 k instructions and one 125 KiB copy as a `workload`, and
+about 880 k instructions with no allocation as `in_place`.
 
 `Bench.scenario` is a workload with one fixed case and no size. Use it for a
 representative job, such as rendering one real document, where the question is
-where the time goes and not how it grows.
-
-`Bench.workload!` and `Bench.scenario!` take effectful `setup!` and `run!`.
+where the time goes and not how it grows. `Bench.workload!`,
+`Bench.in_place!` and `Bench.scenario!` take effectful `setup!` and `run!`.
 
 A workload is a `Target`, so it sits in the same file and the same
 `Star.suite` as the fuzz and model targets for that code. `check`, `explore`
 and the other correctness commands skip a workload and say so.
 `TARGET --list-targets` marks each one as a `bench workload` or
-`bench scenario`.
+`bench scenario`, and `TARGET bench --list` lists every workload with its
+cases.
+
+=== Choose the cases
+
+A case is a number, its size, or a record of named parameters:
+
+[source,roc]
+----
+Bench.workload({
+    name: "layout by density",
+    cases: [{ nodes: 1000, density: 1 }, { nodes: 1000, density: 2 }, { nodes: 1000, density: 4 }, { nodes: 1000, density: 8 }],
+    setup: |c| random_graph(c.nodes, c.density),
+    run: |graph| layout(graph),
+})
+----
+
+The growth is fitted against each number that varies across the cases. Give
+it at least three values spanning a factor of four, ideally doubling, and make
+it the quantity the cost depends on: items in a list, bytes of a document,
+rows of a table. When several parameters vary, as on a grid, each is fitted
+with the others held at their most common values. A parameter that is a `Str`,
+`Bool` or tag names the case without being a size.
+
+A field named `seed` is not a parameter. Cases that differ only in their seed
+are instances of one case: each is measured on its own, and the case's figure
+is the median instance, reported with the spread of the instances. Use it for
+a family whose inputs vary in cost at one size, such as random formulas, where
+a single instance per size can show a step that is only one unlucky instance.
+`Bench.seeded(sizes, count)` makes `count` instances of every size:
+
+[source,roc]
+----
+Bench.workload({
+    name: "random 3-SAT at the threshold",
+    cases: Bench.seeded([25, 50, 75, 100, 125, 150], 8),
+    setup: |c| random_3sat(c.size, c.seed),
+    run: |formula| solve(formula),
+})
+----
+
+=== Fit against another size
+
+When the cost follows something other than the case's parameters, `measure`
+names what to fit against: sizes read from each case's input with
+`Bench.input`, or from the result of `run` with `Bench.output`. Each returns a
+number or a record of numbers, and runs once per case outside the
+measurement:
+
+[source,roc]
+----
+Bench.workload({
+    name: "virtual chains",
+    cases: [32, 64, 128, 256, 512],
+    setup: |n| stage(graph(n)),
+    run: |s| insert_virtual_chains(s),
+    measure: Bench.input(|s| { unit_edges: s.unit_edges.len() }),
+})
+----
+
+Fitted against `n`, this workload is quadratic; its graphs have about n²/4
+unit edges, and fitted against those it is linear. The same applies to an
+input that grows faster than its size, such as nested indentation, whose
+bytes grow as the square of the depth: `measure: Bench.input(|text|
+text.count_utf8_bytes())` fits against the bytes. With a record of several
+sizes, each is fitted on its own and the first is the axis of the findings.
+
+=== Declare the growth you expect
+
+`max_growth` is the fastest the cost may grow: `Constant`, `Logarithmic`,
+`Linear`, `NLogN`, `Quadratic`, `Cubic`, `Power(k)` for n^k, or
+`Exponential`. The cost is retired instructions, or time where hardware
+counters are unavailable. It is a ceiling, judged along every axis the growth
+is fitted against:
+
+* a cost that grows faster than the ceiling beyond doubt is a finding, and
+  `bench` exits with status 1, so a workload with a ceiling is a check for CI;
+* a cost that grows no faster passes, and its super-linear growth, being
+  declared, is not reported as a finding;
+* a cost whose growth the sizes cannot settle (too few cases, a step,
+  runs that vary too much) is reported as not judged and does not fail;
+* when a cost grows clearly slower than its ceiling, the report names the
+  tighter ceiling it could declare.
+
+`examples/bench/escapeScan.roc` declares `max_growth: Linear` for a scan with
+a planted quadratic rescan, and `bench` reports it over the ceiling and exits
+with status 1.
 
 [#run-a-bench]
 == Run a bench
@@ -107,25 +183,39 @@ samples the CPU for that case, with the same rule, and takes an exact
 allocation profile of one run. `--time`, `--min-time`, `--min-runs` and
 `--max-runs` change the limits; `TARGET bench --help` lists every option.
 
-Cases run in order of size whatever order `sizes` lists them in, and a size
+Cases run in order of size whatever order `cases` lists them in, and a case
 listed twice is measured once. Sizes 0 and 1 are measured but left out of the
 growth fit, which works on the logarithm of the size; the output says so, and
-says why when there are too few sizes to fit. A workload with no sizes is
+says why when there are too few sizes to fit. A workload with no cases is
 reported as not measured and the others still run. A run shorter than the
 clock's tick shows as `<42 ns`, and shares are not shown from fewer than 50 CPU
 samples.
 
-`--sizes=A,B,C` runs a sized workload at those sizes instead of the declared
-ones, `--max-size=N` leaves out the declared sizes above N, and `--scale=F`
-multiplies them by F. Each applies to every sized workload the command runs,
-and each workload's output says when its sizes came from the command line.
-`--sizes=NAME=A,B,C` sets the sizes of one workload, and can be given once
-per workload when their sizes mean different things:
+Cases are values the runner can change without a rebuild:
+
+`--sizes=A,B,C`:: runs each workload at those sizes instead of the declared
+ones: the varying parameter takes each value, for every combination of the
+other parameters and seeds.
+`--sizes=NAME=A,B,C`:: does the same for one workload, or for the case
+parameter `NAME` of every workload that has one, such as
+`--sizes=density=1,2,4,8`. Give it once per workload or parameter.
+`--max-size=N`:: leaves out the cases whose size is above N.
+`--scale=F`:: multiplies the sizes by F.
+`--where=PARAM=V,W`:: keeps only the cases whose parameter is one of the
+values.
+
+Each workload's output says when its sizes came from the command line:
 
 [source,sh]
 ----
 ./queue-bench bench 'steady state' --sizes=500,1000,2000,4000,8000,16000
 ----
+
+`bench` exits with status 1 when a case fails or a cost grows faster than
+its declared `max_growth`. `--fail-on=super-linear` also fails on any
+super-linear growth finding, declared ceiling or not, for a CI check over
+workloads that declare none; `--fail-on=none` reports without failing on
+growth.
 
 Each case runs in a process of its own. A case that crashes (a `crash`, a
 failed safety check such as an integer overflow, a stack overflow) or runs out
@@ -411,11 +501,14 @@ compared with the bench-summary.json the previous run left here (plain build the
   rates. Shares stay unbiased, only noisier.
 * Time is the figure that matters to a user and the least repeatable. Compare
   instructions to judge a change, and use time to confirm it.
-* A run includes the runner's entry into the measured region and its return,
-  a few dozen instructions: a `run` that only reads a field measures 66. Treat
-  that as the floor, not as the operation. Within a few ticks of the clock a
-  time is shown as the mean of the runs (`~28 ns (mean)`), and time is not
-  fitted when every case takes under a microsecond.
+* A run includes the runner's entry into the measured region and its return.
+  `bench` measures that floor once, as an identity `run` on an empty input
+  (about 56 instructions on Apple Silicon), reports it in `bench.json`
+  (`floor`) and subtracts it from every run's instructions and cycles, not
+  from time. A run within 16 instructions of the floor shows as `~0 (floor)`
+  and is reported as not distinguishable from an empty run. Within a few ticks
+  of the clock a time is shown as the mean of the runs (`~28 ns (mean)`), and
+  time is not fitted when every case takes under a microsecond.
 
 Retired instructions and cycles are available on Apple Silicon macOS and on
 Linux x86-64 when the kernel permits access to hardware perf events. Linux
