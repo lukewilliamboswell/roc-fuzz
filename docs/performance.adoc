@@ -88,10 +88,22 @@ unevenly. `bench` runs on a `--fuzz` build and warns that its numbers are
 distorted.
 
 For each case, `bench` warms up and then repeats `setup` and `run` until it has
-at least 10 runs and half a second of them, stopping at three seconds. It
-records every run on its own. It then samples the CPU for that case and takes
-an exact allocation profile of one run. `--time`, `--min-time`, `--min-runs`
-and `--max-runs` change the limits; `TARGET bench --help` lists every option.
+at least 10 runs and half a second of measured time, stopping at three seconds
+of measured time. Only `run` counts towards these limits, so an expensive
+`setup` does not cut the runs short; a case whose setup takes most of the time
+stops at three times the limit in wall time, and the output says so and how
+long setup takes per run. `bench` records every run on its own. It then
+samples the CPU for that case, with the same rule, and takes an exact
+allocation profile of one run. `--time`, `--min-time`, `--min-runs` and
+`--max-runs` change the limits; `TARGET bench --help` lists every option.
+
+Cases run in order of size whatever order `sizes` lists them in, and a size
+listed twice is measured once. Sizes 0 and 1 are measured but left out of the
+growth fit, which works on the logarithm of the size; the output says so, and
+says why when there are too few sizes to fit. A workload with no sizes is
+reported as not measured and the others still run. A run shorter than the
+clock's tick shows as `<42 ns`, and shares are not shown from fewer than 50 CPU
+samples.
 
 `--sizes=A,B,C` runs a sized workload at those sizes instead of the declared
 ones, `--max-size=N` leaves out the declared sizes above N, and `--scale=F`
@@ -195,7 +207,9 @@ has a card for each workload with its leading finding. A workload's page shows
 cost against size, the functions ordered by growth, a flame graph for each
 case, and the statistics of the runs. `--serve` opens it when the bench ends.
 `bench.json`:: Every case, run, profile and stack, in format `roc-star-bench/0`.
-`folded/`:: Folded stacks for each case, for other flame graph tools.
+`folded/`:: Folded stacks for each case, for other flame graph tools, named
+`WORKLOAD.CASE.PROFILE.folded` with every byte other than a letter, digit, `-`
+or `_` written as `%XX`.
 `bench-summary.json`:: Each workload's medians and growth from the last run
 that measured it, which the next `--agent` run compares against. A run of
 some workloads keeps the entries of the others.
