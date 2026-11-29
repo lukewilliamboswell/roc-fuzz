@@ -185,6 +185,25 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             options.timer = .itimer;
         } else if (std.mem.eql(u8, arg, "--timer=ticker")) {
             options.timer = .ticker;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            writeFd(1,
+                \\TARGET profile [PATH...] [OPTION...]
+                \\  Profile CPU, allocations and coverage over the declared examples and the
+                \\  files or directories named (default .roc-star/corpus). To measure a Bench
+                \\  workload, use TARGET bench instead.
+                \\
+                \\  --time=SECONDS        length of the CPU sampling pass (default 5)
+                \\  --iterations=N        or this many passes over the inputs
+                \\  --interval-us=N       sampling interval (default 250)
+                \\  --timer=ticker|itimer what drives the sampling signal (default ticker)
+                \\  --unwind=auto|frame-pointers|tables  how stacks are walked (default auto)
+                \\  --output=DIR          where profile.json and the reports go (default .roc-star/profile)
+                \\  --source-dir=DIR      also look for the app's .roc files here
+                \\  --serve [--port=N] [--no-open]  keep serving the report to profile inputs again
+                \\  --agent               print one compact Markdown report for a coding agent
+                \\
+            );
+            std.c._exit(0);
         } else if (std.mem.startsWith(u8, arg, "-")) {
             fail("unknown profile option: {s}", .{arg});
         } else try options.paths.append(allocator, arg);
@@ -488,10 +507,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     // Pass 2: CPU samples.
     const interval_us = settings.interval_us;
     const expected: usize = if (settings.time_s) |t| @intFromFloat(t * 1e6 / @as(f64, @floatFromInt(interval_us)) * 1.5 + 1000) else 200_000;
-    // Snapshots: 8 KiB per expected sample (twice the deepest stack seen in
-    // the examples), at most 1 GiB, reserved lazily.
-    const snapshot_budget = std.math.clamp(@as(usize, @min(expected, 2_000_000)) * 8192, @as(usize, 16 << 20), @as(usize, 1 << 30));
-    sampler.install(gpa, @min(expected, 2_000_000), if (use_tables) .snapshot else .frame_pointers, snapshot_budget) catch |err| fail("cannot install sampler: {s}", .{@errorName(err)});
+    sampler.install(gpa, @min(expected, 2_000_000), if (use_tables) .tables else .frame_pointers, if (use_tables) unwinder else null) catch |err| fail("cannot install sampler: {s}", .{@errorName(err)});
     const budget_ns: ?u64 = if (settings.time_s) |t| @intFromFloat(t * 1e9) else null;
     var iterations: u64 = 0;
     var cpu_runs: u64 = 0;
@@ -519,7 +535,6 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     const slot_used = folded.slot_used;
     const in_trace_hooks = folded.in_trace_hooks;
     const depth_total = folded.depth_total;
-    const unwind_ns = folded.unwind_ns;
     const in_boundary = folded.in_boundary;
     const cpu_unwind_stats = folded.unwind_stats;
     var stack_sizes = folded.stack_sizes;
@@ -615,16 +630,16 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             @as(f64, @floatFromInt(scan_ns)) / 1e6,
             if (s.unwind_choice == .tables) " (--unwind=tables)" else "",
         });
-        note(&notes, arena, "cpu: the signal handler copied the stack between the interrupted sp and the host boundary (median {d} bytes, 99th percentile {d}, max {d}; {d} samples over the {d} KiB cap, {d} dropped with the {d} MiB buffer full), and {d} samples were unwound after the pass in {d:.1} ms ({d:.2} us each)", .{
-            pick(sizes, 0.5),                               pick(sizes, 0.99),
-            if (sizes.len > 0) sizes[sizes.len - 1] else 0, stats.truncated,
-            sampler.snapshot_cap_bytes / 1024,              stats.dropped,
-            snapshot_budget >> 20,                          stats.samples,
-            @as(f64, @floatFromInt(unwind_ns)) / 1e6,       if (stats.samples == 0) 0 else @as(f64, @floatFromInt(unwind_ns)) / 1e3 / @as(f64, @floatFromInt(stats.samples)),
+        note(&notes, arena, "cpu: the signal handler unwound the live stack between the interrupted sp and the host boundary (median {d} bytes, 99th percentile {d}, max {d}; deepest {d} frames, {d} samples deeper than {d} frames kept their innermost and outermost {d}; {d} dropped with the sample buffer full) in {d:.2} us per sample", .{
+            pick(sizes, 0.5),                                                                                       pick(sizes, 0.99),
+            if (sizes.len > 0) sizes[sizes.len - 1] else 0,                                                         stats.max_depth,
+            stats.elided,                                                                                           sampler.max_frames,
+            sampler.max_frames / 2,                                                                                 stats.dropped,
+            if (stats.samples == 0) 0 else sampler.handlerSeconds() * 1e6 / @as(f64, @floatFromInt(stats.samples)),
         });
-        note(&notes, arena, "cpu unwind: {d} return addresses recovered; rules applied: {d} epilogue emulation, {d} by prologue emulation, {d} compact FRAME, {d} compact FRAMELESS, {d} DWARF CFI, {d} assumed frame records outside the executable; failures: {d} without a rule, {d} reads outside the copied stack, {d} non-increasing sp, {d} null return addresses, {d} past the boundary, {d} over {d} frames", .{
+        note(&notes, arena, "cpu unwind: {d} return addresses recovered; rules applied: {d} epilogue emulation, {d} by prologue emulation, {d} compact FRAME, {d} compact FRAMELESS, {d} DWARF CFI, {d} assumed frame records (outside the executable or code without unwind tables); failures: {d} without a rule, {d} reads outside the stack, {d} non-increasing sp, {d} null return addresses, {d} past the boundary, {d} over {d} frames", .{
             us.frames,      us.by_source[@backingInt(unwind.Source.epilogue)], us.by_source[@backingInt(unwind.Source.prologue)], us.by_source[@backingInt(unwind.Source.compact_frame)], us.by_source[@backingInt(unwind.Source.compact_frameless)], us.by_source[@backingInt(unwind.Source.dwarf)], us.by_source[@backingInt(unwind.Source.frame_record_guess)],
-            us.rule_misses, us.read_failures,                                  us.bad_sp,                                         us.zero_pc,                                             us.past_boundary,                                           us.depth_limit,                                 capture.max_depth,
+            us.rule_misses, us.read_failures,                                  us.bad_sp,                                         us.zero_pc,                                             us.past_boundary,                                           us.depth_limit,                                 unwind.max_walk,
         });
         const total_unwind = unwinder.stats;
         note(&notes, arena, "allocations: stacks unwound synchronously from the unwind tables on the live stack at each allocation ({d} return addresses, {d} unwinds short of the boundary; the allocation pass took {d:.1} ms)", .{ total_unwind.frames - alloc_unwind_before.frames, totals.incomplete_stacks, @as(f64, @floatFromInt(alloc_ns)) / 1e6 });
@@ -723,13 +738,12 @@ pub const Folded = struct {
     slot_used: u64 = 0,
     in_trace_hooks: u64 = 0,
     depth_total: u64 = 0,
-    unwind_ns: u64 = 0,
     in_boundary: u64 = 0,
     unwind_stats: unwind.Stats = .{},
     stack_sizes: std.ArrayList(u32) = .empty,
 };
 
-/// Turn the sampler's samples (frame-pointer walks or stack snapshots) into
+/// Turn the sampler's samples (frame-pointer walks or table unwinds) into
 /// raw stacks interned in `raw`, adding one to `cpu_weights` per sample.
 /// Samples inside the boundary function itself are counted in `in_boundary`
 /// and dropped. Does not release the sampler.
@@ -745,45 +759,38 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
     var slot_used: u64 = 0;
     var in_trace_hooks: u64 = 0;
     var depth_total: u64 = 0;
-    var unwind_ns: u64 = 0;
     var in_boundary: u64 = 0;
     var cpu_unwind_stats: unwind.Stats = .{};
     var stack_sizes: std.ArrayList(u32) = .empty;
     const debug_samples = std.c.getenv("ROC_STAR_PROFILE_DEBUG_SAMPLES") != null;
     const boundary_start = s.boundary_start;
     if (use_tables) {
-        const t0 = nowNs();
         var key: std.ArrayList(usize) = .empty;
-        var out: [capture.max_depth]usize = undefined;
-        var it = sampler.snapshots();
-        while (it.next()) |snap| {
+        var it = sampler.unwound();
+        while (it.next()) |smp| {
             // Inside the boundary function itself, just before or after the
             // call: harness time.
-            if (snap.pc >= boundary_bounds[0] and snap.pc < boundary_bounds[1]) {
+            if (smp.pc >= boundary_bounds[0] and smp.pc < boundary_bounds[1]) {
                 in_boundary += 1;
                 continue;
             }
-            stack_sizes.append(gpa, @intCast(@min(capture.boundary_fp -| snap.sp, std.math.maxInt(u32)))) catch {};
-            const mem: unwind.Memory = .{ .base = snap.sp, .words = snap.stack };
-            const result = unwinder.unwind(.{ .pc = snap.pc, .sp = snap.sp, .fp = snap.fp, .lr = snap.lr }, mem, .interrupted, &out);
+            stack_sizes.append(gpa, @intCast(@min(smp.stack_bytes, std.math.maxInt(u32)))) catch {};
             key.clearRetainingCapacity();
-            key.append(gpa, snap.pc) catch break;
-            key.appendSlice(gpa, out[0..result.len]) catch break;
-            if (!result.complete) sampler.stats.incomplete += 1;
+            key.append(gpa, smp.pc) catch break;
+            key.appendSlice(gpa, smp.frames) catch break;
             depth_total += key.items.len;
-            if (capture.symbolName(snap.pc)) |leaf_name| {
+            if (capture.symbolName(smp.pc)) |leaf_name| {
                 if (std.mem.startsWith(u8, leaf_name, "__sanitizer_cov_trace")) in_trace_hooks += 1;
             }
             const root = if (key.items.len == 1) key.items[0] else key.items[key.items.len - 1] - 1;
             if (entry_start != null and functionStart(image, root) == entry_start) {
                 rooted += 1;
-            } else if (debug_samples) print("unrooted pc=0x{x} lr=0x{x} sp=0x{x} boundary=0x{x} chain={any} complete={}\n", .{ snap.pc - image.slide, snap.lr -% image.slide, snap.sp, capture.boundary_fp, out[0..result.len], result.complete });
+            } else if (debug_samples) print("unrooted pc=0x{x} chain={any} complete={}\n", .{ smp.pc - image.slide, smp.frames, smp.complete });
             const id = raw.intern(key.items) catch break;
             const entry = cpu_weights.getOrPut(gpa, id) catch break;
             if (!entry.found_existing) entry.value_ptr.* = 0;
             entry.value_ptr.* += 1;
         }
-        unwind_ns = nowNs() - t0;
         cpu_unwind_stats = unwinder.stats;
     } else {
         var key: std.ArrayList(usize) = .empty;
@@ -840,7 +847,7 @@ pub fn foldSamples(s: *Session, raw: *capture.RawStacks, cpu_weights: *std.AutoA
             entry.value_ptr.* += 1;
         }
     }
-    return .{ .rooted = rooted, .lr_used = lr_used, .slot_used = slot_used, .in_trace_hooks = in_trace_hooks, .depth_total = depth_total, .unwind_ns = unwind_ns, .in_boundary = in_boundary, .unwind_stats = cpu_unwind_stats, .stack_sizes = stack_sizes };
+    return .{ .rooted = rooted, .lr_used = lr_used, .slot_used = slot_used, .in_trace_hooks = in_trace_hooks, .depth_total = depth_total, .in_boundary = in_boundary, .unwind_stats = cpu_unwind_stats, .stack_sizes = stack_sizes };
 }
 
 const Summary = struct { inputs: usize = 0, metrics_ns: u64 = 0, cpu_runs: u64 = 0, samples: u64 = 0, outside: u64 = 0, allocs: u64 = 0, bytes: u64 = 0, peak: u64 = 0, matches: bool = true };

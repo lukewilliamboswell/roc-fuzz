@@ -97,8 +97,27 @@ pub const FrameKind = enum {
     return_address,
 };
 
-pub const Result = struct { len: usize, complete: bool };
+pub const Result = struct {
+    /// Return addresses written to `out`.
+    len: usize,
+    complete: bool,
+    /// Frames walked but not kept: the stack was deeper than `out`, which
+    /// then holds its innermost and outermost frames with this many left
+    /// out between them.
+    elided: usize = 0,
+};
 
+/// The most frames one unwind walks before it gives up.
+pub const max_walk = 1 << 16;
+
+/// Signal safety: once `init` has run, `unwind` allocates nothing, takes no
+/// lock and reads stack memory only through its `Memory` window, so the
+/// SIGPROF handler unwinds the live stack with it. Rules come from a table
+/// `init` builds (every row of every FDE) and a fixed-size cache. The one
+/// call outside the async-signal-safe list is `dladdr`, for the function
+/// start of a pc outside the executable (libsystem); each such pc is looked
+/// up once and cached. dyld's lock is recursive and the profiled thread does
+/// not run dyld code inside a measured call, so the call cannot deadlock.
 pub const Unwinder = struct {
     gpa: std.mem.Allocator,
     image: *const capture.Image,
@@ -108,11 +127,23 @@ pub const Unwinder = struct {
     unwind_info: []const u8 = &.{},
     eh: ?Dwarf.Unwind = null,
     vm: Dwarf.Unwind.VirtualMachine = .{},
-    /// Lookup pc -> rule (null: no usable rule).
-    cache: std.AutoHashMapUnmanaged(usize, ?CachedRule) = .empty,
+    /// Every row of every FDE in `__eh_frame` as a rule, by runtime start pc.
+    rows: []const TableRow = &.{},
+    /// Lookup pc -> rule, filled on first use; a power of two in length.
+    cache: []CacheSlot = &.{},
+    /// pc outside the executable -> start of its function (0: unknown).
+    foreign: []ForeignSlot = &.{},
     stats: Stats = .{},
 
-    const CachedRule = struct { rule: Rule, source: Source };
+    pub const CachedRule = struct { rule: Rule, source: Source };
+    /// `miss`: an FDE covers the pc but its row is not one the unwinder
+    /// uses; `gap`: no FDE covers it (the row after an FDE's end).
+    pub const TableRow = struct { start: usize, rule: Rule, kind: enum { rule, miss, gap } };
+    const CacheSlot = struct { key: usize = 0, rule: Rule = Rule.frame_record, source: Source = .dwarf, found: bool = false };
+    const ForeignSlot = struct { key: usize = 0, start: usize = 0 };
+    const cache_slots = 1 << 15;
+    const foreign_slots = 1 << 12;
+    const probes = 8;
 
     pub fn init(gpa: std.mem.Allocator, image: *const capture.Image, boundary_fn: [2]usize) Unwinder {
         var self: Unwinder = .{ .gpa = gpa, .image = image, .boundary_fn = boundary_fn };
@@ -127,50 +158,64 @@ pub const Unwinder = struct {
                 self.eh = eh;
             } else |_| eh.deinit(gpa);
         }
+        self.rows = self.buildRows() catch &.{};
+        self.cache = gpa.alloc(CacheSlot, cache_slots) catch &.{};
+        @memset(self.cache, .{});
+        self.foreign = gpa.alloc(ForeignSlot, foreign_slots) catch &.{};
+        @memset(self.foreign, .{});
         return self;
     }
 
     pub fn deinit(self: *Unwinder) void {
         if (self.eh) |*eh| eh.deinit(self.gpa);
         self.vm.deinit(self.gpa);
-        self.cache.deinit(self.gpa);
+        self.gpa.free(self.rows);
+        self.gpa.free(self.cache);
+        self.gpa.free(self.foreign);
     }
 
-    /// Prepare the rules for every pc in `pcs` ahead of time, so a later
-    /// `unwind` on the live stack (an allocation hook) rarely evaluates CFI.
+    /// Whether this unwinder can be used: tables were found and the lookup
+    /// structures were allocated.
     pub fn hasTables(self: *const Unwinder) bool {
-        return self.unwind_info.len > 0 or self.eh != null;
+        return (self.unwind_info.len > 0 or self.rows.len > 0) and self.cache.len > 0 and self.foreign.len > 0;
     }
 
     /// Unwind from `start`, writing return addresses innermost first and
     /// stopping before the first return address inside the boundary
-    /// function. `complete` means that address was reached.
+    /// function. `complete` means that address was reached. A stack deeper
+    /// than `out` keeps its innermost `out.len / 2` frames and its outermost
+    /// rest, so the root stays known; `elided` counts the frames between.
     pub fn unwind(self: *Unwinder, start: Regs, mem: Memory, first: FrameKind, out: []usize) Result {
         var regs = start;
         var kind = first;
         var n: usize = 0;
         while (true) {
-            const next = self.step(regs, mem, kind) orelse return .{ .len = n, .complete = false };
+            const next = self.step(regs, mem, kind) orelse return finish(out, n, false);
             if (next.pc == 0) {
                 self.stats.zero_pc += 1;
-                return .{ .len = n, .complete = false };
+                return finish(out, n, false);
             }
-            if (next.pc - 1 >= self.boundary_fn[0] and next.pc - 1 < self.boundary_fn[1]) return .{ .len = n, .complete = true };
+            if (next.pc - 1 >= self.boundary_fn[0] and next.pc - 1 < self.boundary_fn[1]) return finish(out, n, true);
             // The caller's frame lies above the callee's; only a frameless
             // leaf leaves sp unchanged.
             if (next.sp < regs.sp or (next.sp == regs.sp and kind != .interrupted)) {
                 self.stats.bad_sp += 1;
-                return .{ .len = n, .complete = false };
+                return finish(out, n, false);
             }
             if (next.sp > mem.base + mem.words.len * 8 + 16) {
                 self.stats.past_boundary += 1;
-                return .{ .len = n, .complete = false };
+                return finish(out, n, false);
             }
-            if (n == out.len) {
+            if (n == max_walk or out.len < 2) {
                 self.stats.depth_limit += 1;
-                return .{ .len = n, .complete = false };
+                return finish(out, n, false);
             }
-            out[n] = next.pc;
+            if (n < out.len) {
+                out[n] = next.pc;
+            } else {
+                const inner = out.len / 2;
+                out[inner + (n - inner) % (out.len - inner)] = next.pc;
+            }
             n += 1;
             self.stats.frames += 1;
             regs = next;
@@ -178,9 +223,16 @@ pub const Unwinder = struct {
         }
     }
 
+    fn finish(out: []usize, walked: usize, complete: bool) Result {
+        if (walked <= out.len) return .{ .len = walked, .complete = complete };
+        const inner = out.len / 2;
+        std.mem.rotate(usize, out[inner..], (walked - inner) % (out.len - inner));
+        return .{ .len = out.len, .complete = complete, .elided = walked - out.len };
+    }
+
     fn step(self: *Unwinder, regs: Regs, mem: Memory, kind: FrameKind) ?Regs {
         if (kind == .interrupted) {
-            const bounds = self.image.functionOf(regs.pc);
+            const bounds = self.functionOf(regs.pc);
             if (emulateEpilogue(regs, mem, bounds)) |next| {
                 self.count(.epilogue);
                 return next;
@@ -197,15 +249,18 @@ pub const Unwinder = struct {
             self.count(cached.source);
             return apply(cached.rule, regs, mem, &self.stats);
         }
-        if (!self.image.contains(lookup)) {
-            // Shared libraries keep frame records; a leaf past a prologue
-            // that built none is described by that prologue.
-            if (kind == .interrupted) if (self.functionStart(regs.pc)) |start| {
-                if (emulatePrologue(start, regs.pc, .whole)) |p| if (!p.sets_fp) {
-                    self.count(.prologue);
-                    return apply(p.rule, regs, mem, &self.stats);
-                };
+        // A leaf without a rule (shared-library code, or a function of the
+        // executable built without unwind tables) is described by its
+        // prologue when that builds no frame record.
+        if (kind == .interrupted) if (self.functionOf(regs.pc)) |b| {
+            if (emulatePrologue(b[0], regs.pc, .whole)) |p| if (!p.sets_fp) {
+                self.count(.prologue);
+                return apply(p.rule, regs, mem, &self.stats);
             };
+        };
+        // Shared libraries keep frame records, and so does code of the
+        // executable that the tables do not describe at all.
+        if (!self.image.contains(lookup) or !self.describes(lookup)) {
             self.count(.frame_record_guess);
             return apply(Rule.frame_record, regs, mem, &self.stats);
         }
@@ -213,13 +268,39 @@ pub const Unwinder = struct {
         return null;
     }
 
+    /// Whether the unwind tables have an entry for the function around `pc`
+    /// at all; a miss inside a described function is a real failure.
+    fn describes(self: *const Unwinder, pc: usize) bool {
+        if (compactEncoding(self.unwind_info, pc - self.image.header) != null) return true;
+        return self.rowIndex(pc) != null;
+    }
+
     fn count(self: *Unwinder, source: Source) void {
         self.stats.by_source[@backingInt(source)] += 1;
     }
 
-    fn functionStart(self: *const Unwinder, pc: usize) ?usize {
-        const bounds = self.image.functionOf(pc) orelse return null;
-        return bounds[0];
+    /// The bounds of the function containing `pc`; outside the executable,
+    /// from `dladdr` once per pc (see the note on signal safety above).
+    pub fn functionOf(self: *Unwinder, pc: usize) ?[2]usize {
+        if (self.image.contains(pc) or self.foreign.len == 0) return self.image.functionOf(pc);
+        if (pc == 0) return null;
+        const mask = self.foreign.len - 1;
+        var i = slotOf(pc, mask);
+        var probe: usize = 0;
+        while (probe < probes) : (probe += 1) {
+            const slot = &self.foreign[i];
+            if (slot.key == pc) return if (slot.start == 0) null else .{ slot.start, pc + 4096 };
+            if (slot.key == 0) break;
+            i = (i + 1) & mask;
+        }
+        const bounds = self.image.functionOf(pc);
+        self.foreign[i] = .{ .key = pc, .start = if (bounds) |b| b[0] else 0 };
+        return bounds;
+    }
+
+    inline fn slotOf(pc: usize, mask: usize) usize {
+        const h = (@as(u64, pc) >> 2) *% 0x9E37_79B9_7F4A_7C15;
+        return @as(usize, @truncate(h >> 32)) & mask;
     }
 
     /// How many functions with DWARF CFI save x30 without a frame record
@@ -254,15 +335,29 @@ pub const Unwinder = struct {
         return violations;
     }
 
-    /// The rule at `pc` from the image's unwind tables.
+    /// The rule at `pc` from the image's unwind tables, through the cache.
     pub fn ruleAt(self: *Unwinder, pc: usize) ?CachedRule {
-        if (self.cache.get(pc)) |cached| return cached;
+        if (self.cache.len == 0) return self.computeRule(pc);
+        const mask = self.cache.len - 1;
+        var i = slotOf(pc, mask);
+        const home = i;
+        var free: ?usize = null;
+        var probe: usize = 0;
+        while (probe < probes) : (probe += 1) {
+            const slot = &self.cache[i];
+            if (slot.key == pc) return if (slot.found) .{ .rule = slot.rule, .source = slot.source } else null;
+            if (slot.key == 0) {
+                free = i;
+                break;
+            }
+            i = (i + 1) & mask;
+        }
         const computed = self.computeRule(pc);
-        self.cache.put(self.gpa, pc, computed) catch {};
+        self.cache[free orelse home] = if (computed) |c| .{ .key = pc, .rule = c.rule, .source = c.source, .found = true } else .{ .key = pc };
         return computed;
     }
 
-    fn computeRule(self: *Unwinder, pc: usize) ?CachedRule {
+    fn computeRule(self: *const Unwinder, pc: usize) ?CachedRule {
         if (!self.image.contains(pc)) return null;
         if (compactEncoding(self.unwind_info, pc - self.image.header)) |encoding| {
             switch (encoding & mode_mask) {
@@ -271,14 +366,106 @@ pub const Unwinder = struct {
                     const size: i32 = @intCast(((encoding >> 12) & 0xfff) * 16);
                     return .{ .rule = .{ .cfa_fp = false, .cfa_off = size, .ra = .same, .fp = .same }, .source = .compact_frameless };
                 },
-                mode_dwarf => if (self.dwarfRule(pc, encoding & 0x00FF_FFFF)) |rule| return .{ .rule = rule, .source = .dwarf },
                 else => {},
             }
         }
-        const eh = &(self.eh orelse return null);
-        const offset = (eh.lookupPc(pc - self.image.slide, @sizeOf(usize), .little) catch return null) orelse return null;
-        const rule = self.dwarfRule(pc, offset) orelse return null;
-        return .{ .rule = rule, .source = .dwarf };
+        const index = self.rowIndex(pc) orelse return null;
+        const row = self.rows[index];
+        return if (row.kind == .rule) .{ .rule = row.rule, .source = .dwarf } else null;
+    }
+
+    /// The table row whose range holds `pc`, if an FDE covers it.
+    fn rowIndex(self: *const Unwinder, pc: usize) ?usize {
+        const rows = self.rows;
+        if (rows.len == 0 or pc < rows[0].start) return null;
+        var lo: usize = 0;
+        var hi: usize = rows.len;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (rows[mid].start <= pc) lo = mid else hi = mid;
+        }
+        return if (rows[lo].kind != .gap) lo else null;
+    }
+
+    /// The range of the FDE that covers `pc`.
+    pub fn fdeBounds(self: *const Unwinder, pc: usize) ?[2]usize {
+        var i = self.rowIndex(pc) orelse return null;
+        var lo = i;
+        while (lo > 0 and self.rows[lo - 1].kind != .gap and self.rows[lo - 1].start < self.rows[lo].start) lo -= 1;
+        while (i + 1 < self.rows.len and self.rows[i + 1].kind != .gap) i += 1;
+        if (i + 1 >= self.rows.len) return null;
+        return .{ self.rows[lo].start, self.rows[i + 1].start };
+    }
+
+    /// Evaluate every FDE once, recording the rule of each of its rows.
+    /// Roc's CFI has a handful of rows per function.
+    fn buildRows(self: *Unwinder) ![]const TableRow {
+        const eh = &(self.eh orelse return &.{});
+        const lookup = eh.lookup orelse return &.{};
+        const fdes = switch (lookup) {
+            .sorted_fdes => |f| f,
+            else => return &.{},
+        };
+        var rows: std.ArrayList(TableRow) = .empty;
+        errdefer rows.deinit(self.gpa);
+        for (fdes) |entry| {
+            const cie, const fde = eh.getFde(entry.fde_offset, .little) catch continue;
+            if (fde.pc_range == 0) continue;
+            const begin: usize = @intCast(fde.pc_begin + self.image.slide);
+            const end: usize = begin + @as(usize, @intCast(fde.pc_range));
+            var reader: std.Io.Reader = .fixed(fde.instructions);
+            var offset: u64 = 0;
+            var last: ?TableRow = null;
+            while (true) {
+                if (offset < fde.pc_range) {
+                    const pc = begin + @as(usize, @intCast(offset));
+                    const rule = self.dwarfRule(pc, entry.fde_offset);
+                    // An FDE row the unwinder cannot use is a miss, not a gap.
+                    const row: TableRow = .{ .start = pc, .rule = rule orelse Rule.frame_record, .kind = if (rule != null) .rule else .miss };
+                    if (last == null or !sameRow(last.?, row)) {
+                        try rows.append(self.gpa, row);
+                        last = row;
+                    }
+                }
+                const advanced = nextAdvance(&reader, cie.code_alignment_factor) orelse break;
+                offset += advanced;
+            }
+            try rows.append(self.gpa, .{ .start = end, .rule = Rule.frame_record, .kind = .gap });
+        }
+        // At equal starts a gap row sorts first, so the row that begins the
+        // next FDE wins the lookup.
+        std.mem.sort(TableRow, rows.items, {}, struct {
+            fn less(_: void, a: TableRow, b: TableRow) bool {
+                if (a.start != b.start) return a.start < b.start;
+                return a.kind == .gap and b.kind != .gap;
+            }
+        }.less);
+        return rows.toOwnedSlice(self.gpa);
+    }
+
+    fn sameRow(a: TableRow, b: TableRow) bool {
+        return a.kind == b.kind and std.meta.eql(a.rule, b.rule);
+    }
+
+    /// Skip CFA instructions up to and including the next location advance;
+    /// its size in bytes, or null at the end of the program.
+    fn nextAdvance(reader: *std.Io.Reader, code_alignment: u32) ?u64 {
+        const Instruction = Dwarf.Unwind.VirtualMachine.Instruction;
+        while (reader.seek < reader.buffer.len) {
+            const insn = Instruction.read(reader, @sizeOf(usize), .little) catch return null;
+            switch (insn) {
+                .advance_loc => |delta| return @as(u64, delta) * code_alignment,
+                // An absolute location: rare, and the evaluator rejects it.
+                .set_loc => return null,
+                .register => |r| switch (r.rule) {
+                    .expr, .val_expr => |len| reader.discardAll(len) catch return null,
+                    else => {},
+                },
+                .def_cfa_expr => |len| reader.discardAll(len) catch return null,
+                else => {},
+            }
+        }
+        return null;
     }
 
     fn dwarfRule(self: *Unwinder, pc: usize, fde_offset: usize) ?Rule {
@@ -700,4 +887,72 @@ test "epilogue emulation runs straight-line code to ret" {
 
 test "compact encoding lookup handles an empty section" {
     try std.testing.expectEqual(@as(?u32, null), compactEncoding(&.{}, 0));
+}
+
+test "a deep stack keeps its innermost and outermost frames" {
+    var out: [8]usize = undefined;
+    // Walk 20 frames numbered 1..20 into 8 slots the way `unwind` does.
+    for (0..20) |n| {
+        if (n < out.len) out[n] = n + 1 else out[4 + (n - 4) % 4] = n + 1;
+    }
+    const r = Unwinder.finish(&out, 20, true);
+    try std.testing.expectEqual(@as(usize, 8), r.len);
+    try std.testing.expectEqual(@as(usize, 12), r.elided);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4, 17, 18, 19, 20 }, &out);
+    var short: [8]usize = undefined;
+    try std.testing.expectEqual(Result{ .len = 3, .complete = false }, Unwinder.finish(&short, 3, false));
+}
+
+var test_unwinder: *Unwinder = undefined;
+var test_out: []usize = &.{};
+
+noinline fn testBoundary(depth: usize) Result {
+    capture.boundary_fp = @frameAddress();
+    const r = testRecurse(depth);
+    std.mem.doNotOptimizeAway(&r);
+    return r;
+}
+
+noinline fn testRecurse(depth: usize) Result {
+    if (depth == 0) return testLeaf();
+    const r = testRecurse(depth - 1);
+    std.mem.doNotOptimizeAway(&r);
+    return r;
+}
+
+noinline fn testLeaf() Result {
+    const sp = asm volatile ("mov %[r], sp"
+        : [r] "=r" (-> usize),
+    );
+    const pc = asm volatile ("adr %[r], ."
+        : [r] "=r" (-> usize),
+    );
+    return test_unwinder.unwind(.{ .pc = pc, .sp = sp, .fp = @frameAddress(), .lr = 0 }, .live(sp, capture.boundary_fp + 16), .exact, test_out);
+}
+
+test "the unwinder walks the live stack to the boundary" {
+    if (native_arch != .aarch64 or native_os != .macos) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var image = try capture.loadImage(gpa);
+    defer gpa.free(image.function_starts);
+    var u = Unwinder.init(gpa, &image, .{ 0, 0 });
+    defer u.deinit();
+    if (!u.hasTables()) return error.SkipZigTest;
+    // A test binary may lack function starts: bound testBoundary by its FDE.
+    u.boundary_fn = u.fdeBounds(@intFromPtr(&testBoundary)) orelse return error.SkipZigTest;
+    test_unwinder = &u;
+    const saved = capture.boundary_fp;
+    defer capture.boundary_fp = saved;
+    var out: [16]usize = undefined;
+    test_out = &out;
+    // One return address per recursion, testLeaf's included.
+    const shallow = testBoundary(3);
+    try std.testing.expect(shallow.complete);
+    try std.testing.expectEqual(@as(usize, 4), shallow.len);
+    const deep = testBoundary(40);
+    try std.testing.expect(deep.complete);
+    try std.testing.expectEqual(@as(usize, 16), deep.len);
+    try std.testing.expectEqual(@as(usize, 41 - 16), deep.elided);
+    // The outermost kept frame returns into the outermost recursion.
+    try std.testing.expectEqual(image.functionOf(@intFromPtr(&testRecurse)).?[0], image.functionOf(out[15] - 1).?[0]);
 }

@@ -140,7 +140,7 @@ fn touch(s: *PerStack) void {
 /// own record returns into the hook, so that first entry is dropped and the
 /// leaf is the host allocator entry point (`roc_alloc` and friends).
 noinline fn stackId() ?u32 {
-    var buffer: [2 + capture.max_depth]usize = undefined;
+    var buffer: [2 + sampler.max_frames]usize = undefined;
     // Outside the Roc call (the host building the input list) there is no
     // boundary to walk to: use the synthetic empty stack.
     if (!@atomicLoad(bool, &sampler.in_roc, .acquire)) {
