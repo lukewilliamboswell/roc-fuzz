@@ -1,15 +1,16 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Building a Set from bytes may grow both Dict backing lists. Keep that work
 ## within a linear budget while checking the resulting contents independently.
 main! : List(U8) => U8
 main! = |data| {
-	Fuzz.expect_no_leaks!(
+	Star.expect_no_leaks!(
 		|| {
 			limit = 40 * List.len(data) + 128
-			set = Fuzz.expect_allocs_at_most!(
+			set = Star.expect_allocs_at_most!(
 				limit,
 				|| List.fold(data, Set.empty(), Set.insert),
 			)

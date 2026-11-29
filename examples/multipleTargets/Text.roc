@@ -1,4 +1,4 @@
-import fuzz.Fuzz
+import star.Fuzz
 
 Input := { value : Str, delimiter : Str }.{
 	parser_for : _

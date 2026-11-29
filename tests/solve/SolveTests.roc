@@ -1,11 +1,11 @@
 ## Tests of `Solve` that use only what the platform exposes: the promises of
-## each query, in small examples. They live outside the platform, where no
+## each function, in small examples. They live outside the platform, where no
 ## application's `roc test` runs them. `roc test tests/solve/main.roc` does.
-import fuzz.Solve
+import star.Solve
 
 SolveTests := [].{}
 
-# Unknowns of every kind in one record, and ordinary values back out.
+# Free variables of every kind in one record, and ordinary values back out.
 expect {
 	answer = Solve.find(
 		{ small: Solve.u8_in(10, 20), wide: Solve.u64, on: Solve.bool }.Solve,
@@ -33,9 +33,9 @@ expect {
 }
 
 # The plain evaluator on ordinary values: no solver involved.
-expect Solve.check({ x: Solve.u8, y: Solve.u8 }.Solve, |v| (v.x + v.y).eq(44), [40, 4]) == Ok(Bool.True)
-expect Solve.check({ x: Solve.u8, y: Solve.u8 }.Solve, |v| (v.x + v.y).eq(44), [200, 100]) == Err(Overflow)
-expect Solve.check({ x: Solve.u8, y: Solve.u8 }.Solve, |v| v.x.plus_wrap(v.y).eq(44), [200, 100]) == Ok(Bool.True)
+expect Solve.evaluate({ x: Solve.u8, y: Solve.u8 }.Solve, |v| (v.x + v.y).eq(44), [40, 4]) == Ok(Bool.True)
+expect Solve.evaluate({ x: Solve.u8, y: Solve.u8 }.Solve, |v| (v.x + v.y).eq(44), [200, 100]) == Err(Overflow)
+expect Solve.evaluate({ x: Solve.u8, y: Solve.u8 }.Solve, |v| v.x.plus_wrap(v.y).eq(44), [200, 100]) == Ok(Bool.True)
 expect (Solve.Uint.from_u8(250) + 5).eval() == Ok(255)
 expect (Solve.Uint.from_u8(250) + 6).eval() == Err(Overflow)
 expect Solve.if_else(Solve.Uint.from_u8(3).lt(4), 10, 20).value() == 10
@@ -52,7 +52,7 @@ expect Solve.find_near(Solve.map(Solve.uint(4), |x| { x: x }), |v| Solve.any([v.
 expect Solve.find_near(Solve.map(Solve.uint(4), |x| { x: x }), |v| Solve.any([v.x.eq(7), v.x.eq(12)]), [3]) == Ok(Found({ x: 7 }))
 
 # A proposal outside the range counts as the nearest end of the range, and
-# proposing 0 for an unknown that can be 0 asks for its smallest value.
+# proposing 0 for a free variable that can be 0 asks for its smallest value.
 expect Solve.find_near({ x: Solve.u8_in(3, 200), y: Solve.u8 }.Solve, |v| (v.x + v.y).gt(250), [0, 0]) == Ok(Found({ x: 3, y: 248 }))
 expect match Solve.find_near({ x: Solve.u8_in(3, 200), y: Solve.u8 }.Solve, |v| (v.x + v.y).gt(250), [999]) {
 	Ok(Found(v)) => v.x.value() == 200 and v.y.value() > 50 and v.y.value() < 56
@@ -60,14 +60,14 @@ expect match Solve.find_near({ x: Solve.u8_in(3, 200), y: Solve.u8 }.Solve, |v| 
 }
 
 # A budget too small for the question is answered with what was spent. No
-# budget is needed to see that a claim with no unknowns left is true.
+# budget is needed to see that a claim with no free variables left is true.
 expect {
 	hard = |budget| Solve.prove_within({ a: Solve.u8, b: Solve.u8 }.Solve, |v| v.a.times_wrap(v.b).eq(v.b.times_wrap(v.a)), budget)
 	hard(50) == Ok(GaveUp({ conflicts: 50, decisions: 98, propagations: 2631, restarts: 0 }))
 		and Solve.prove_within({ a: Solve.u8, b: Solve.u8 }.Solve, |v| v.a.lte(v.a), 0) == Ok(Proved)
 }
 
-# A prepared claim answers many queries: each one steered on its own, and
+# A prepared claim answers many questions: each one steered on its own, and
 # with or without the extra claim the claim was prepared with.
 expect match Solve.prepare_with({ x: Solve.u8, y: Solve.u8 }.Solve, |v| v.x.lt(v.y), |v| [(v.x + v.y).eq(100)]) {
 	Ok(prepared) => {
@@ -102,7 +102,7 @@ expect {
 	quotient = |v| (v.x // v.y).shared()
 	Solve.prove(pair, |v| v.y.neq(0).implies(Solve.all([quotient(v).lte(v.x), (quotient(v) * v.y).lte(v.x)]))) == Ok(Proved)
 		and Solve.prove(pair, |v| Solve.all([quotient(v).lte(v.x), (quotient(v) * v.y).lte(v.x)])) == Ok(Crashes({ x: 0, y: 0 }))
-		and Solve.check(pair, |v| quotient(v).eq(quotient(v)), [7, 0]) == Err(DivByZero)
+		and Solve.evaluate(pair, |v| quotient(v).eq(quotient(v)), [7, 0]) == Err(DivByZero)
 		and (Solve.Uint.from_u8(200).shared() + Solve.Uint.from_u8(55).shared()).eval() == Ok(255)
 }
 

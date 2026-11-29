@@ -1,0 +1,15 @@
+(test "A report from a host that fits fixed cost plus growth shows the fitted shape, the failed case and the stack caveat"
+  (steps
+    (stub-http "profile" :url "/api/profile" :status 200 :body "{\"schema\":\"roc-star-bench/0\",\"source_paths\":{\"app\":\"src/app.roc\"},\"frames\":[{\"name\":\"main\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"name\":\"scan\",\"module\":\"app\",\"line\":5,\"kind\":\"roc\"}],\"stacks\":[[0,1]],\"workloads\":[{\"name\":\"w\",\"kind\":\"workload\",\"cases\":[{\"label\":\"100\",\"size\":100,\"runs\":50,\"failed\":null,\"metrics\":{\"instructions\":{\"median\":1100}},\"profiles\":{\"cpu\":{\"total\":10,\"weights\":[[0,10]]}}},{\"label\":\"1000\",\"size\":1000,\"runs\":40,\"failed\":null,\"metrics\":{\"instructions\":{\"median\":2000}},\"profiles\":{\"cpu\":{\"total\":100,\"weights\":[[0,100]]}}},{\"label\":\"10000\",\"size\":10000,\"runs\":10,\"failed\":null,\"metrics\":{\"instructions\":{\"median\":11000}},\"profiles\":{\"cpu\":{\"total\":1000,\"weights\":[[0,1000]]}}},{\"label\":\"100000\",\"size\":100000,\"runs\":0,\"failed\":\"[roc crashed] out of memory\"}],\"growth\":[{\"metric\":\"instructions\",\"exponent\":0.5,\"r2\":0.97,\"class\":\"linear\",\"fixed\":1000,\"scale\":1.0,\"shape\":\"linear\",\"class_low\":\"linear\",\"class_high\":\"linear\",\"power\":1.0,\"power_low\":0.95,\"power_high\":1.05,\"fixed_share\":0.09}],\"functions\":[{\"frame\":1,\"decl_line\":5,\"decl_line_inferred\":true,\"share_largest\":0.9,\"exponent\":1.0,\"class\":\"linear\",\"per_case\":[0.9,0.9,0.9,0]}],\"findings\":[\"instructions grow linear\"],\"notes\":[\"one case failed\"],\"stacks\":{\"cpu_complete\":0.6,\"alloc_complete\":null,\"withhold_below\":0.3,\"caveat_below\":0.9}}]}")
+    (run-effect 1)
+    (stub-http "info" :url "/api/info" :status 503 :body "{\"offline\":true}")
+    (run-effect 2)
+    (expect-text (test-id "card-failed") "Failed: 100000: [roc crashed] out of memory")
+    (click (text "w"))
+    (expect-text (test-id "bench-verdict") "grows linear")
+    (expect-text (test-id "cost-sentence") "instructions ≈ 1.00k + 1·n per run: linear, the fixed part 9.0% of the largest case (log-log slope n^0.5).")
+    (expect-visible (test-id "failed-cases"))
+    (expect-visible (text "one case failed"))
+    (expect-text (test-id "stack-caveat") "60.0% of the largest case's CPU samples have complete stacks: a function's share counts only those, so treat the shares as lower bounds.")
+    (expect-visible (text "app:5 (from the source)"))
+  ))

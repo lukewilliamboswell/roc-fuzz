@@ -8,12 +8,12 @@ latest published release and the current `trunk` branch are supported.
 ## Report a vulnerability privately
 
 Do not disclose a suspected vulnerability in a public issue, discussion, pull
-request, or chat. Use [GitHub private vulnerability reporting](https://github.com/lukewilliamboswell/roc-fuzz/security/advisories/new)
+request, or chat. Use [GitHub private vulnerability reporting](https://github.com/lukewilliamboswell/roc-star/security/advisories/new)
 so details remain private while they are investigated.
 
 Include the affected version or commit, supported platform, impact, reproduction
 steps or a minimal testcase, and any suggested mitigation. Reports about a Roc
-compiler defect should explain how it is exposed through roc-fuzz; the
+compiler defect should explain how it is exposed through roc-star; the
 maintainer will coordinate with the Roc project when appropriate.
 
 The maintainer aims to acknowledge a vulnerability report within 3 business

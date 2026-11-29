@@ -1,6 +1,6 @@
 = Release bundle provenance
 
-roc-fuzz does not store native archives or objects in Git. The independent
+roc-star does not store native archives or objects in Git. The independent
 `link-inputs.yml` producer builds x64-musl and Apple
 Silicon inputs on native GitHub-hosted runners, packages them without
 `libhost.a`, and tests the exact archives with fresh hosts and final bundles. It
@@ -39,8 +39,9 @@ checks that file against `Blueprint.roc` and `Blueprint.lock`: every input of
 the environment is either a component or excluded with a reason. It lists
 every member of the archive by digest and binds the documents to the bundle's
 final bytes. The components are the platform itself and the libFuzzer, Zig
-runtime, musl and LLVM runtime code in the native inputs; Zig is a build
-dependency. What the documents do not establish is stated as incomplete
+runtime, musl and LLVM runtime code in the native inputs; Zig, and the
+`llvm-objcopy` that removes the host's debug information, are build
+dependencies. What the documents do not establish is stated as incomplete
 coverage, not left out.
 
 The build pins the Zig release and the SHA-256 of the `libfuzzer-sys` source
@@ -57,8 +58,8 @@ Download a bundle from the GitHub release, then run:
 
 [source,console]
 ----
-gh attestation verify roc-fuzz-<version>.tar.zst \
-  --repo lukewilliamboswell/roc-fuzz
+gh attestation verify roc-star-<version>.tar.zst \
+  --repo lukewilliamboswell/roc-star
 ----
 
 Verification checks the bundle digest, Sigstore signature, certificate
@@ -71,9 +72,9 @@ For offline or archived verification, download the matching
 
 [source,console]
 ----
-gh attestation verify roc-fuzz-<version>.tar.zst \
-  --bundle roc-fuzz-<version>.tar.zst.intoto.jsonl \
-  --repo lukewilliamboswell/roc-fuzz
+gh attestation verify roc-star-<version>.tar.zst \
+  --bundle roc-star-<version>.tar.zst.intoto.jsonl \
+  --repo lukewilliamboswell/roc-star
 ----
 
 The SBOM documents are attested with the bundle. Each names the bundle's

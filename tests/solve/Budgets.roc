@@ -1,15 +1,15 @@
 ## A question that is too hard gets "gave up" for an answer, with the bill.
-import fuzz.Solve
+import star.Solve
 
 Budgets := [].{
 	Pair : { a : Solve.Uint, b : Solve.Uint }
 
-	Verdict : Try([Proved, Refuted(Pair), Crashes(Pair), GaveUp(Solve.Effort)], Solve.Problem)
+	Answer : Try([Proved, Refuted(Pair), Crashes(Pair), GaveUp(Solve.Effort)], Solve.Problem)
 
 	## Multiplication does not care about the order of its operands. True at
 	## every width, and a question SAT solvers are bad at: each bit more makes
 	## it several times harder.
-	times_commutes : U8, U64 -> Verdict
+	times_commutes : U8, U64 -> Answer
 	times_commutes = |width, budget| Solve.prove_within(
 		{ a: Solve.uint(width), b: Solve.uint(width) }.Solve,
 		|v| v.a.times_wrap(v.b).eq(v.b.times_wrap(v.a)),
@@ -35,7 +35,7 @@ expect Budgets.times_commutes(5, 1_000) == Ok(Proved)
 ## conflicts, forty seconds of an optimised build.)
 expect Budgets.times_commutes(10, 1_000) == Ok(GaveUp({ conflicts: 1000, decisions: 1319, propagations: 82_304, restarts: 0 }))
 
-## A budget of nothing buys no search. Only a claim that is settled by the
+## A budget of nothing buys no solving. Only a claim that is settled by the
 ## time its formula is loaded gets an answer, and this is not one.
 expect Budgets.times_commutes(10, 0) == Ok(GaveUp({ conflicts: 0, decisions: 0, propagations: 0, restarts: 0 }))
 

@@ -1,6 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
+import star.Fuzz
+import star.Star
 
 # Each member of a suite declares its own goals and has its own outcome:
 # `reached` passes, and `unreached` declares a goal no input can reach, so it
@@ -11,15 +12,15 @@ member = |name, goals| Fuzz.target_with!({
 	generator: Fuzz.list(Fuzz.u8, 8),
 	test!: |bytes| {
 		if bytes.len() > 8 {
-			Fuzz.mark!("more than eight bytes")
+			Star.mark!("more than eight bytes")
 		}
-		Fuzz.mark!("checked")
+		Star.mark!("checked")
 		Fuzz.keep
 	},
 	show: Str.inspect,
 }).with_goals(goals)
 
-target = Fuzz.suite([
+target = Star.suite([
 	member("reached", ["checked"]),
 	member("unreached", ["checked", "more than eight bytes"]),
 ])

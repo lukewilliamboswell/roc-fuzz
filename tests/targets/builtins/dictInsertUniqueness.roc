@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Asserts both directions of `Dict.insert`'s uniqueness contract, using the
 ## platform's allocation counters rather than the dictionary's contents.
@@ -28,7 +29,7 @@ main! = |data| {
 	# Pre-size outside the measured region: `with_capacity` allocates the
 	# entries and bucket lists itself.
 	unique_start = Dict.with_capacity(n)
-	unique = Fuzz.expect_allocs_at_most!(
+	unique = Star.expect_allocs_at_most!(
 		0,
 		|| {
 			var $dict = unique_start
@@ -45,7 +46,7 @@ main! = |data| {
 	base = Dict.with_capacity(n)
 	alias = base
 	# An empty input inserts nothing, so there is nothing to copy.
-	shared = Fuzz.expect_allocs_at_least!(
+	shared = Star.expect_allocs_at_least!(
 		if (n == 0) 0 else 1,
 		|| {
 			var $dict = base

@@ -33,7 +33,7 @@ new item to the end, while `pop` removes an item from the front. A test using
 only an empty stack would pass, so the defect is easy to overlook.
 
 The fuzz target is a separate development application that imports this module;
-the shipped application does not need to depend on roc-fuzz.
+the shipped application does not need to depend on roc-star.
 
 == Write the target
 
@@ -41,9 +41,9 @@ Create `fuzz/stack/main.roc`:
 
 [source,roc]
 ----
-app [target] { fuzz: platform "PLATFORM_URL" }
+app [target] { star: platform "PLATFORM_URL" }
 
-import fuzz.Fuzz
+import star.Fuzz
 import Stack
 
 test : List(U8) -> Fuzz.Outcome
@@ -68,7 +68,7 @@ target = Fuzz.target_with({
 ----
 
 Replace `PLATFORM_URL` with the platform URL in the notes of the
-https://github.com/lukewilliamboswell/roc-fuzz/releases/latest[latest release].
+https://github.com/lukewilliamboswell/roc-star/releases/latest[latest release].
 
 The target connects the three ideas from the previous chapter:
 
@@ -88,14 +88,14 @@ equal the generated `initial` value.
 |===
 
 `Fuzz.keep` means the generated case completed normally and satisfied the
-property. `crash` means roc-fuzz must save the case as a failure. `show` tells
-roc-fuzz how to render the generated value for a person.
+property. `crash` means roc-star must save the case as a failure. `show` tells
+roc-star how to render the generated value for a person.
 
-The application header selects an immutable roc-fuzz release. Install the
+The application header selects an immutable roc-star release. Install the
 compatible Roc compiler documented with that release separately. For another project, select a release from
-https://github.com/lukewilliamboswell/roc-fuzz/releases[GitHub Releases] and use
+https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases] and use
 the compiler documented with that release. Roc obtains the platform through its
-normal package mechanism; there is no separate roc-fuzz installer.
+normal package mechanism; there is no separate roc-star installer.
 
 == Build and find the bug
 
@@ -110,16 +110,16 @@ Start with the bounded default run:
 
 [source,sh]
 ----
-./stack-fuzz run --report-dir=.roc-fuzz/first-run
+./stack-fuzz run --report-dir=.roc-star/first-run
 ----
 
-roc-fuzz generates initial stacks and repeatedly runs the property. An empty
+roc-star generates initial stacks and repeatedly runs the property. An empty
 stack passes even with the bug, while a non-empty stack can expose the mismatch
 between the two ends. The supervisor prints the outcome and report location:
 
 [source,console]
 ----
-Report: .roc-fuzz/first-run/report.json
+Report: .roc-star/first-run/report.json
 ----
 
 The report directory contains `report.json`, a human summary and the child's
@@ -133,7 +133,7 @@ decoded representative with `show` instead of opening the binary as text:
 
 [source,sh]
 ----
-./stack-fuzz show .roc-fuzz/first-run/original-input.bin
+./stack-fuzz show .roc-star/first-run/original-input.bin
 ----
 
 For this target, `show` prints the generated initial stack. Reproduce the failure
@@ -141,17 +141,17 @@ in a fresh process:
 
 [source,sh]
 ----
-./stack-fuzz replay .roc-fuzz/first-run/original-input.bin
+./stack-fuzz replay .roc-star/first-run/original-input.bin
 ----
 
-Then ask roc-fuzz for a smaller reproducing input:
+Then ask roc-star for a smaller reproducing input:
 
 [source,sh]
 ----
 ./stack-fuzz minimize \
-  .roc-fuzz/first-run/original-input.bin .roc-fuzz/minimized-crash
-./stack-fuzz show .roc-fuzz/minimized-crash
-./stack-fuzz replay .roc-fuzz/minimized-crash
+  .roc-star/first-run/original-input.bin .roc-star/minimized-crash
+./stack-fuzz show .roc-star/minimized-crash
+./stack-fuzz replay .roc-star/minimized-crash
 ----
 
 Minimization is most useful for structured or long inputs, but using the same
@@ -174,7 +174,7 @@ without a failed property:
 [source,sh]
 ----
 roc build --fuzz fuzz/stack/main.roc --output=stack-fuzz
-./stack-fuzz replay .roc-fuzz/minimized-crash
+./stack-fuzz replay .roc-star/minimized-crash
 ./stack-fuzz run
 ----
 
@@ -183,7 +183,7 @@ target's `examples` list:
 
 [source,sh]
 ----
-./stack-fuzz retain .roc-fuzz/minimized-crash --name previous-crash --output=fuzz/regressions
+./stack-fuzz retain .roc-star/minimized-crash --name previous-crash --output=fuzz/regressions
 ----
 
 After adding the printed declaration, rebuild so the executable contains the
@@ -230,8 +230,8 @@ proved correct.
 == Understand a normal run
 
 By default, `run` checks every declared example once in a fresh process, then
-explores for 60 seconds. It keeps useful inputs under `.roc-fuzz/corpus` and
-saves failures in the run's report directory under `.roc-fuzz/reports/`. The corpus is a set
+explores for 60 seconds. It keeps useful inputs under `.roc-star/corpus` and
+saves failures in the run's report directory under `.roc-star/reports/`. The corpus is a set
 of inputs that reached behavior worth revisiting; later runs reuse it and
 continue searching from those discoveries.
 
@@ -262,7 +262,7 @@ generator, combinator, and target signatures.
 
 The repository's `examples/` applications use relative paths to the local platform;
 prepare its native inputs before building them. Published releases provide a
-`roc-fuzz-examples-VERSION.zip` download containing complete runnable applications
+`roc-star-examples-VERSION.zip` download containing complete runnable applications
 with that release's content-addressed platform URL. Neither the platform nor
 an archived example pins a compiler: a daily compatibility check runs the latest
 release's archived examples, unchanged, on the newest Roc nightly.

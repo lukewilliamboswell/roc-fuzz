@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -10,7 +11,7 @@ import pf.Arbitrary
 main! : List(U8) => U8
 main! = |data| {
 	bytes = Arbitrary.new(data).arbitrary_list_u8().value
-	string = match Fuzz.expect_allocs_at_most!(1, || Str.from_utf8(bytes)) {
+	string = match Star.expect_allocs_at_most!(1, || Str.from_utf8(bytes)) {
 		Ok(value) => value
 		Err(BadUtf8({ index, .. })) => {
 			prefix = List.take_first(bytes, index)

@@ -1,4 +1,4 @@
-import fuzz.Fuzz
+import star.Fuzz
 
 Collections :: [].{
 	split_roundtrip = Fuzz.target_with({

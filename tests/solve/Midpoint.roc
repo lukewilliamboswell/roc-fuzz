@@ -1,6 +1,6 @@
 ## Overflow-freedom for an index computation, and one function that is both the
 ## real code and the term.
-import fuzz.Solve
+import star.Solve
 
 Midpoint := [].{
 

@@ -1,9 +1,35 @@
-= Contributing to roc-fuzz
+= Contributing to roc-star
 
-The platform has four layers:
+== Project goals
+
+roc-star exists to help Roc programmers deliver quality software. Judge a
+change by these goals:
+
+* *Correctness and performance together.* They are two critical quality
+  factors and often the foundation of the rest, and they are hard to balance
+  without suitable tooling. A tool for one should not make the other harder to
+  see.
+* *Tools that work well together.* One target file, one executable, one
+  vocabulary and one shape of report. A result from one tool should be usable
+  by another without conversion.
+* *The toolchain Roc developers already have.* A user needs `roc` and this
+  platform. Do not require a separate fuzzer, solver or profiler.
+* *The best experience we can provide.* Output states what was found, where,
+  and what to run next, for a person or a coding agent.
+
+Some of these tools may later move into the `roc` command itself. Until then
+roc-star is free to try things, so prefer the design that serves these goals
+over one that preserves an earlier interface.
+
+== Platform layers
+
+The platform has five layers:
 
 * `platform/Fuzz.roc` defines typed generators, record-builder
 composition, and statically dispatched target construction.
+* `platform/Star.roc` defines what every kind of target shares: suites,
+measured regions, allocation counters and assertions, and trace events and
+rules. Its effects are hosted functions that `src/main.zig` implements.
 * `platform/Target.roc` erases the app's input type behind closures.
 * `platform/main.roc` exposes the byte-oriented native boundary and
 declares the x64-musl and Apple Silicon macOS targets.
@@ -24,7 +50,7 @@ Use the https://lukewilliamboswell.github.io/roc-automation/documentation.html#w
 
 == Toolchain
 
-roc-fuzz follows the
+roc-star follows the
 https://lukewilliamboswell.github.io/roc-automation/[roc-automation manual].
 Two Roc compilers are involved, and they are not interchangeable:
 
@@ -41,7 +67,7 @@ Two Roc compilers are involved, and they are not interchangeable:
 `roc-stable`, the Roc bundles the scripts depend on, and the programs they
 start. https://github.com/lukewilliamboswell/roc-blueprint[roc-blueprint]
 fetches the compiler archives and uses Nix for the other tools, the same way on
-a contributor's machine and on every CI runner. To work on roc-fuzz you need:
+a contributor's machine and on every CI runner. To work on roc-star you need:
 
 * https://nixos.org/download[Nix];
 * the `blueprint` command, from the roc-blueprint release that the platform URL
@@ -49,10 +75,10 @@ a contributor's machine and on every CI runner. To work on roc-fuzz you need:
   or the release's prebuilt binary checked against its published SHA-256;
 * a current Roc nightly installed as `roc`.
 
-The environment supplies the Zig release that `Blueprint.roc` names, from
-https://github.com/mitchellh/zig-overlay[zig-overlay], to build the host and its
-linker inputs and to format the host bindings. `scripts/native-deps.json` names
-the same release, and the supply-chain check holds the two together.
+Blueprint fetches Zig from the official release archive in `Blueprint.roc`
+and verifies it against `Blueprint.lock`. Zig builds the host and linker
+inputs and formats the host bindings. The supply-chain check compares the
+installed version with the native recipe in `scripts/native-deps.json`.
 
 [source,sh]
 ----
@@ -70,8 +96,20 @@ Linker inputs have an independent, content-addressed release cycle;
 update. This separation means a host or Roc source change does not rebuild large,
 stable runtime inputs. The builder uses `zig ar`.
 
+The host keeps its symbol table, so `bench` and `profile` name the platform's
+own functions, such as its allocator, and drops its debug information, which
+would record the paths of the sources, the caches and Zig's library: Zig
+compiles it with `-fno-strip` in the fixed directory `/tmp/roc-star-host-build`,
+holding copies of the sources and of Zig's library and the caches, and
+`llvm-objcopy --strip-debug` (from the `llvm` tool in `Blueprint.roc`) removes
+the debug sections from each member. Building in the fixed directory keeps the
+Mach-O sections' addresses the same wherever the build starts, so two builds
+from different checkouts give the same bytes. The host is about 8.2 MB for
+`arm64mac` and 9.2 MB for `x64musl`, and adds about 0.3 MB of symbols to a
+built executable.
+
 Repository examples use relative paths to the working-tree platform. Each
-release provides `roc-fuzz-examples-VERSION.zip` with complete applications,
+release provides `roc-star-examples-VERSION.zip` with complete applications,
 supporting modules, the cases that describe them, and that release's exact
 platform URL. Nothing else in an archived example differs from the repository.
 The `Nightly compatibility` workflow runs the latest release's archive, exactly
@@ -379,7 +417,7 @@ supervisor lifecycle suite, type-checks the platform and runs its
 `tests/targets.json`. After native inputs are prepared, `test-targets`
 provides the focused operations shown above.
 
-For an application built with `Fuzz.suite`, add a `suites` entry in
+For an application built with `Star.suite`, add a `suites` entry in
 `tests/targets.json` with the case name and its `members`, each containing
 `name` and `expected_failure`. Both the target driver and release archive use
 this inventory to select every member while sharing one executable.
@@ -501,14 +539,15 @@ file would only replay it. Repository formatting is checked separately, not agai
 an older release's frozen source.
 
 Every property callback has an automatic allocation observation. Source examples
-run independently of the coverage corpus and can be accepted into an exact
-baseline. Explicit named regions use `Fuzz.measure!` or manual measurement
+run independently of the coverage corpus and can be accepted into a baseline
+of allocation ceilings. Explicit named regions use `Star.measure!` or manual measurement
 windows; ordinary Roc assertions inspect their statistics. Existing builtin
 regressions also use allocation assertion helpers around specific operations.
-The `quality` stage exercises the real executable's unbaselined, acceptance and
-exact-match workflow for targets with declared examples. The native suite tests
-crashes, deadlines, rejected inputs, baseline drift in both directions, original
-shared evidence and atomic write failures.
+The `quality` stage exercises the real executable's unbaselined, acceptance,
+matched, improved and tightening workflow for targets with declared examples.
+The native suite tests crashes, deadlines, rejected inputs, values above and
+below their ceilings, refused and explicit raises, changed example inventories,
+inputs and regions, original shared evidence and atomic write failures.
 
 Assert on a difference between two counter reads, never on a raw value:
 the counter is process-wide and libFuzzer reuses one process across
@@ -599,13 +638,13 @@ One immutable GitHub release per version holds:
 | The bundle, under the filename `roc bundle` emits
 | What users depend on. The filename is its content hash.
 
-| `roc-fuzz-examples-VERSION.zip`
+| `roc-star-examples-VERSION.zip`
 | The examples pinned to this release's bundle, with the cases that describe them.
 
-| `roc-fuzz-docs-VERSION.zip`
+| `roc-star-docs-VERSION.zip`
 | The manual and API reference for this version. The documentation site restores the latest release's copy.
 
-| `roc-fuzz-VERSION.pdf`
+| `roc-star-VERSION.pdf`
 | The manual.
 
 | `<bundle>.spdx.json`, `<bundle>.cdx.json`
@@ -623,7 +662,7 @@ One immutable GitHub release per version holds:
 Before dispatching a release, commit a non-empty `docs/releases/X.Y.Z.adoc`, or
 `docs/releases/X.Y.Z-rcN.adoc` for a release candidate. Keep these publisher
 inputs out of the manual's reading path. The first heading
-must be `= roc-fuzz VERSION`. Release notes are reviewed as documentation and
+must be `= roc-star VERSION`. Release notes are reviewed as documentation and
 should explain the release to users: lead with the theme, show notable features
 and compatibility changes, name the supported hosts, link to
 verification material, and give upgrade or feedback guidance.
@@ -719,13 +758,13 @@ the bindings check and by compilation.
 == Shared examples archive
 
 The examples ZIP has one root named
-`roc-fuzz-examples-VERSION`, containing `README.md`, `spec.json`, and `examples/`.
+`roc-star-examples-VERSION`, containing `README.md`, `spec.json`, and `examples/`.
 The specification derives from the published examples in `tests/targets.json`.
 Each app requests `build_args: ["--fuzz"]` and records replay and one-second
 seeded smoke cases. Cases keep exact stdout and exit expectations while
 `stderr_match: "ignore"` allows libFuzzer statistics to vary; raw stderr remains
 available for diagnosis. Seeds and local harness metadata live under
-`examples/.roc-fuzz/`. The local driver also accepts flat archives.
+`examples/.roc-star/`. The local driver also accepts flat archives.
 
 The release test jobs run the exact ZIP and bundle through the reviewed shared
 `release-package test-archive` utility before publication. Its loopback bundle

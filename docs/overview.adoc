@@ -1,12 +1,12 @@
 [#why-fuzz-a-roc-application]
-= Test a Roc application with roc-fuzz
+= Test a Roc application with roc-star
 
 Suppose a decoder passes every example you wrote, but one unusual combination
 of lengths and Unicode text still makes it fail. An `expect` checks the cases
 you thought of; adding more of them helps only when you can imagine the
 troublesome input in advance.
 
-roc-fuzz adds techniques for the cases you did not think of. Each answers a
+roc-star adds techniques for the cases you did not think of. Each answers a
 different question about the same code, and their results feed one another:
 
 . A *fuzz target* states a property over typed, generated inputs. Coverage
@@ -47,7 +47,8 @@ is the hands-on start.
 |xref:observations.adoc#check-what-passing-does-not-show[Goals, trace rules and allocation measurements]
 |Named events, rules about them, and measured regions
 |The goals reached, each with its first witness; trace and allocation failures;
-an exact per-example allocation baseline
+a per-example allocation baseline of ceilings that only tighten unless you
+raise them
 
 |Does a stateful component survive every sequence of calls?
 |A xref:modelling.adoc#describe-the-machine[`Model`]
@@ -56,8 +57,8 @@ an exact per-example allocation baseline
 findings over a large world
 
 |Does this arithmetic hold for every value?
-|A xref:solve.adoc#state-unknowns-and-a-claim[`Solve`] claim
-|Unknown fixed-width integers and a claim about them
+|A xref:solve.adoc#declare-free-variables-and-a-claim[`Solve`] claim
+|Fixed-width integers as free variables, and a claim about them
 |`Proved`, or values that refute the claim or make it crash
 
 |Does it keep holding as the code changes?
@@ -76,7 +77,7 @@ Each technique stops somewhere, and the chapters state where:
   declared goal unreached is reported as `inconclusive`, not passed.
 * A model search covers only the small world you list. A fuzz target over the
   same machine reaches further, with no guarantee of completeness.
-* `Solve` works on integers of 1 to 64 bits. A claim that multiplies unknowns
+* `Solve` works on integers of 1 to 64 bits. A claim that multiplies free variables
   gets several times harder with each bit, a `Proved` answer rests on the
   solver, and as an input generator it is orders of magnitude slower than a
   hand-written one.
@@ -106,7 +107,7 @@ flowchart LR
 
 == What a fuzz target is
 
-A *fuzz target* is a small Roc application that connects roc-fuzz to one
+A *fuzz target* is a small Roc application that connects roc-star to one
 behavior in your code. It contains three essential ideas:
 
 * a *generator* that creates the Roc values to try;
@@ -125,7 +126,7 @@ flowchart LR
     Property --> Target
 ....
 
-The target is necessary because roc-fuzz cannot infer what correctness means for
+The target is necessary because roc-star cannot infer what correctness means for
 your application. It can explore inputs and notice crashes, hangs, leaks, and
 new behavior in the compiled program, but only you can state application rules such as:
 
@@ -158,7 +159,7 @@ Unit tests and fuzzing answer different questions and work best together.
 |You must build generation, search strategy, repeatability, failure storage, and
 diagnostic tools.
 
-|roc-fuzz
+|roc-star
 |Uses execution feedback to explore, retains useful inputs, and saves failures
 that can be shown, replayed, and minimized.
 |You must define meaningful generators and properties; a weak property can miss
@@ -176,10 +177,10 @@ cases. Unit tests can share the same application invariants.
 target decode an arbitrary byte array itself. A generator can produce a `U64`,
 a `Str`, or a record such as
 `{ delimiter : Str, value : Str }`. You choose the useful ranges and shapes.
-roc-fuzz does not automatically know your application's domain rules.
+roc-star does not automatically know your application's domain rules.
 
 *Coverage-guided* describes how the search chooses where to spend effort.
-roc-fuzz observes which parts of the compiled program each input reaches. When
+roc-star observes which parts of the compiled program each input reaches. When
 an input reaches behavior not seen before, it retains that input and creates
 further variations from it. This feedback makes the search more purposeful than
 independent random samples.
@@ -204,18 +205,18 @@ The retained useful inputs form a *corpus*. A later run can reuse that corpus to
 resume from behavior already discovered. Coverage here is search feedback, not
 a percentage and not proof that the program is correct.
 
-roc-fuzz embeds a mature native fuzzing engine in the executable built by Roc.
-Normal users interact with roc-fuzz commands and Roc values; knowledge of that
+roc-star embeds a mature native fuzzing engine in the executable built by Roc.
+Normal users interact with roc-star commands and Roc values; knowledge of that
 engine is needed only for the
 xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
 
-== What roc-fuzz provides
+== What roc-star provides
 
-Applications use three of the platform's modules. `Fuzz` builds targets from
-typed generators for common Roc values and tools for combining them, declared
-examples, marks, trace rules and allocation measurements. `Model` describes and
-checks state machines. `Solve` states and answers claims about fixed-width
-integers.
+Applications use four of the platform's modules. `Fuzz` builds targets from
+typed generators for common Roc values and declared examples. `Star` holds what
+every kind of target shares: suites that combine targets into one executable,
+marks, trace rules and allocation measurements. `Model` describes and checks
+state machines. `Solve` states and answers claims about fixed-width integers.
 
 A target builds into one self-contained executable:
 
@@ -279,6 +280,6 @@ Fuzzing consumes CPU time and stores a corpus and failure artifacts. More time
 can explore more behavior, but a clean run means only that no failure was found
 during that search.
 
-roc-fuzz currently supports Linux x86-64 with musl and Apple Silicon macOS 11 or
+roc-star currently supports Linux x86-64 with musl and Apple Silicon macOS 11 or
 newer. Continue with xref:getting-started.adoc[Fuzz your first function] to build
 a target against a small application module and work through a failure.

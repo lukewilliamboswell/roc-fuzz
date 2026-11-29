@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	deflate: "https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc2/CQoQh2ycoMgMbrkSnQJdsEhWjp67fYrT7hWwgQXynEBy.tar.zst",
-	roc: "nightly-2026-11-25-d5a4f1e",
+	roc: "nightly-2026-11-27-f79ae91",
 	tar: "https://github.com/lukewilliamboswell/roc-tar/releases/download/0.0.3-rc1/8egXmMy7h6TTkRzUmxWygp2GnPe4mBSNGy5Q2ZZYkppu.tar.zst",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 	zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc6/CxK9QaRb2VBQn2hKHAmSQ1zFYW2AGNC6XLuDXeHDamZY.tar.zst",
@@ -54,17 +54,17 @@ main! = |_args| {
 			Script.require!(Path.read_utf8!(Path.join(source, "examples/nested/main.roc"))? == original, "Packaging must preserve source examples")?
 			suite = Path.join(temp, "suite")
 			actual = ReleaseExamples.unpack!(first, suite)?
-			canonical = Path.join(suite, "roc-fuzz-examples-1.2.3")
+			canonical = Path.join(suite, "roc-star-examples-1.2.3")
 			shared : ReleaseExamples.SharedSuite
 			shared = Json.parse(Path.read_utf8!(Path.join(canonical, "spec.json"))?)?
 			Script.require!(shared.release == manifest.version and shared.dependencies == [manifest.platform_url], "Shared suite must name the exact released bundle")?
 			example = shared.apps.first()?
 			Script.require!(example.build_args == ["--fuzz"] and example.cases.len() == 2, "Every example must replay and smoke a fuzz build")?
-			Script.require!(example.cases.first()?.args == ["replay", "../.roc-fuzz/corpus/nested/seed"], "Nested examples resolve seeds from their own directory")?
-			Script.require!(Path.read_bytes!(Path.join(canonical, "examples/.roc-fuzz/corpus/nested/seed"))? == [0], "Archive must carry decoded seed bytes")?
+			Script.require!(example.cases.first()?.args == ["replay", "../.roc-star/corpus/nested/seed"], "Nested examples resolve seeds from their own directory")?
+			Script.require!(Path.read_bytes!(Path.join(canonical, "examples/.roc-star/corpus/nested/seed"))? == [0], "Archive must carry decoded seed bytes")?
 			Script.require!(Path.read_bytes!(Path.join(canonical, "examples/nested/witnesses/regression.bin"))? == [0, 1, 255, 0, 82, 70, 90], "Archive must preserve original witness bytes and relative paths")?
 			entries = Archive.entries!(Archive.Format.Zip, first, ReleaseExamples.limit)?
-			Script.require!(entries.all(|entry| Script.starts_with(entry.name, "roc-fuzz-examples-1.2.3/")), "Archive must have one canonical root")?
+			Script.require!(entries.all(|entry| Script.starts_with(entry.name, "roc-star-examples-1.2.3/")), "Archive must have one canonical root")?
 			Script.require!(!entries.any(|entry| entry.name.contains("tests/targets/")), "Internal test targets must remain outside example packaging and URL rewrites")?
 			# Suite metadata survives packaging and selects every member from one build.
 			members = [{ name: "passing", expected_failure: Bool.False }, { name: "finding", expected_failure: Bool.True }]
@@ -76,15 +76,15 @@ main! = |_args| {
 			_ = ReleaseExamples.unpack!(multi, multi_root)?
 			Script.require!(TargetSuites.load!(Path.join(multi_root, "tests/targets.json"))? == suites, "Archived suites must retain member identities")?
 			multi_spec : ReleaseExamples.SharedSuite
-			multi_spec = Json.parse(Path.read_utf8!(Path.join(multi_root, "roc-fuzz-examples-1.2.3/spec.json"))?)?
+			multi_spec = Json.parse(Path.read_utf8!(Path.join(multi_root, "roc-star-examples-1.2.3/spec.json"))?)?
 			checks = multi_spec.apps.first()?.cases
 			Script.require!(multi_spec.apps.len() == 1 and checks.len() == 4, "One suite build must exercise every member")?
 			Script.require!(checks.take_first(2).all(|check| check.args.first() == Ok("--target=passing") and check.exit_code == 0), "Passing member selection must survive packaging")?
 			Script.require!(checks.drop_first(2).all(|check| check.args.first() == Ok("--target=finding") and check.exit_code == 1), "Finding member selection must retain its exit code")?
-			Script.require!(checks.first()?.args == ["--target=passing", "replay", "../.roc-fuzz/corpus/nested/passing/seed"], "Each suite member must have its own corpus")?
-			Script.require!(checks.get(2)?.args == ["--target=finding", "replay", "../.roc-fuzz/corpus/nested/finding/seed"], "Distinct member encodings must not share a corpus")?
+			Script.require!(checks.first()?.args == ["--target=passing", "replay", "../.roc-star/corpus/nested/passing/seed"], "Each suite member must have its own corpus")?
+			Script.require!(checks.get(2)?.args == ["--target=finding", "replay", "../.roc-star/corpus/nested/finding/seed"], "Distinct member encodings must not share a corpus")?
 			for name in ["passing", "finding"] {
-				Script.require!(Path.read_bytes!(Path.join(multi_root, "examples/.roc-fuzz/corpus/nested/${name}/seed"))? == [0], "Each archived member must retain its seed")?
+				Script.require!(Path.read_bytes!(Path.join(multi_root, "examples/.roc-star/corpus/nested/${name}/seed"))? == [0], "Each archived member must retain its seed")?
 			}
 			AutomationIO.json!(Path.join(source, "tests/targets.json"), inventory)?
 			flat = Path.join(temp, "legacy.zip")

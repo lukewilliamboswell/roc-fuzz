@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 # Compose two typed float generators; both include arbitrary bits and IEEE edges.
 Input : { x : F64, y : F64 }
@@ -113,7 +114,7 @@ test = |{ x, y }| {
 
 ## Numeric arctangent checks must not allocate heap memory.
 test! : Input => Fuzz.Outcome
-test! = |input| Fuzz.expect_allocs_at_most!(0, || test(input))
+test! = |input| Star.expect_allocs_at_most!(0, || test(input))
 
 target = Fuzz.target_with!({
 	examples: [],

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Order : [Before, Same, After]
 
@@ -100,7 +101,7 @@ test_narrow! = |input| {
 			p10: index,
 		},
 	)
-	sorted = Fuzz.expect_allocs_at_most!(
+	sorted = Star.expect_allocs_at_most!(
 		4,
 		|| List.sort_with(items, |left, right| compare_u64(left.key, right.key)),
 	)
@@ -132,7 +133,7 @@ test_wide! = |input| {
 			p11: key,
 		},
 	)
-	sorted = Fuzz.expect_allocs_at_most!(
+	sorted = Star.expect_allocs_at_most!(
 		8,
 		|| List.sort_with(items, |left, right| compare_u64(left.key, right.key)),
 	)

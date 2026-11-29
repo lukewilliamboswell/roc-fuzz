@@ -1,5 +1,5 @@
 ## Constraints with shapes that random numbers almost never have.
-import fuzz.Solve
+import star.Solve
 
 Shapes := [].{
 	Window : { len : U64, start : U64, count : U64 }

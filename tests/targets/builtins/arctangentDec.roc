@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 # Compose integer generators into a full-width Dec, then vary its magnitude.
 # Every signed 128-bit payload is reachable (with shift = 0); larger shifts
@@ -86,6 +87,6 @@ test = |{ x, y }| {
 
 ## Numeric arctangent checks must not allocate heap memory.
 test! : Input => Fuzz.Outcome
-test! = |input| Fuzz.expect_allocs_at_most!(0, || test(input))
+test! = |input| Star.expect_allocs_at_most!(0, || test(input))
 
 target = Fuzz.target_with!({ examples: [], name: "arctangentDec", generator: { x: decimal, y: decimal }.Fuzz, test!, show: |input| Str.inspect(input) })

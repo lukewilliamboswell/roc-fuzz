@@ -2,5 +2,5 @@
 = Release downloads
 
 Find immutable bundles, examples, documentation and release-specific changes on
-https://github.com/lukewilliamboswell/roc-fuzz/releases[GitHub Releases].
+https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases].
 Copy a platform URL from the release you intend to use.

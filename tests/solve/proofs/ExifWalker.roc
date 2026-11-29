@@ -81,7 +81,7 @@
 ## of the caller and of `inspect_frame` each take from over a minute to
 ## several minutes there, so they are not asked. Their functions stay, to be
 ## asked under `--opt=speed`.
-import fuzz.Solve
+import star.Solve
 
 ExifWalker := [].{
 	# -- The real code, copied ------------------------------------------------
@@ -271,12 +271,12 @@ ExifWalker := [].{
 	segments : Solve.Vars(Segment(Solve.Uint))
 	segments = { start: Solve.u64, length: Solve.u64, len: Solve.u64 }.Solve
 
-	SegmentVerdict : Try([Proved, Refuted(Segment(Solve.Uint)), Crashes(Segment(Solve.Uint))], Solve.Problem)
+	SegmentAnswer : Try([Proved, Refuted(Segment(Solve.Uint)), Crashes(Segment(Solve.Uint))], Solve.Problem)
 
 	## Stage one. Given what the caller is assumed to have checked, does the
 	## header stage run without overflow, read inside the list, and leave
 	## `after_header` behind?
-	header_is_safe : (Segment(Solve.Uint) -> Solve.Claim) -> SegmentVerdict
+	header_is_safe : (Segment(Solve.Uint) -> Solve.Claim) -> SegmentAnswer
 	header_is_safe = |assumed| Solve.prove(
 		segments,
 		|v| assumed(v).implies(
@@ -289,7 +289,7 @@ ExifWalker := [].{
 
 	## Under `segment_lies_inside`, the first three lines of the walker crash
 	## exactly when `length < 6`.
-	header_crashes_exactly_below_six : {} -> SegmentVerdict
+	header_crashes_exactly_below_six : {} -> SegmentAnswer
 	header_crashes_exactly_below_six = |{}| Solve.prove(
 		segments,
 		|v| segment_lies_inside(v.start, v.length, v.len).implies(
@@ -387,7 +387,7 @@ ExifWalker := [].{
 
 	## Lines 299 to 304 of `inspect_frame`: it tests `length < 6` itself and
 	## then reads `start` to `start + 5`.
-	frame_is_safe : {} -> SegmentVerdict
+	frame_is_safe : {} -> SegmentAnswer
 	frame_is_safe = |{}| Solve.prove(
 		segments,
 		|v| segment_lies_inside(v.start, v.length, v.len).implies(v.length.lt(6).not().implies((v.start + 5).lt(v.len))),

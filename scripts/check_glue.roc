@@ -4,7 +4,7 @@ app [main!] {
 	arg_path: "https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	deflate: "https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc2/CQoQh2ycoMgMbrkSnQJdsEhWjp67fYrT7hWwgQXynEBy.tar.zst",
-	roc: "nightly-2026-11-25-d5a4f1e",
+	roc: "nightly-2026-11-27-f79ae91",
 	tar: "https://github.com/lukewilliamboswell/roc-tar/releases/download/0.0.3-rc1/8egXmMy7h6TTkRzUmxWygp2GnPe4mBSNGy5Q2ZZYkppu.tar.zst",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 	zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc6/CxK9QaRb2VBQn2hKHAmSQ1zFYW2AGNC6XLuDXeHDamZY.tar.zst",
@@ -40,7 +40,7 @@ main! = |raw_args| {
 	root = Project.root!()?
 	# Roc's glue command misreports a specification under a path component
 	# containing `-` as missing, so the work directory avoids one.
-	work = Path.utf8(Script.trim(AutomationIO.text!("mktemp", ["-d", "-t", "rocfuzz_glue_XXXXXX"], root)?))
+	work = Path.utf8(Script.trim(AutomationIO.text!("mktemp", ["-d", "-t", "rocstar_glue_XXXXXX"], root)?))
 	result = check!(options, root, work)
 	AutomationIO.run!("rm", ["-rf", Path.display(work)], root)?
 	result

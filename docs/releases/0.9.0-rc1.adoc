@@ -1,0 +1,229 @@
+= roc-star 0.9.0-rc1
+
+roc-fuzz is now roc-star: one platform for the correctness and the
+performance of Roc code. Alongside fuzz targets, models and proofs, a suite
+can now hold performance workloads, and the same executable can bench them,
+profile saved inputs, enforce cost budgets and search for the most expensive
+input. This is a release candidate for downstream packages to pin and test.
+The performance tooling is new and still changing: its limits are listed
+under "Performance maturity and limits" below.
+
+== Rename your platform to roc-star
+
+The platform, its app alias and everything it writes carry the new name.
+Change every application header and import:
+
+[source,roc]
+----
+app [target] { star: platform "{platform-url}" }
+
+import star.Fuzz
+import star.Star
+----
+
+Also change:
+
+* the data directory, from `.roc-fuzz/` to `.roc-star/`: move saved corpora,
+  failures and reports you want to keep;
+* environment variables, from `ROC_FUZZ_*` to `ROC_STAR_*`, such as
+  `ROC_STAR_RELEASE`, `ROC_STAR_SHA` and `ROC_STAR_SELECTED_TARGET`;
+* report consumers, to the `roc-star-*` format ids. The versions are
+  unchanged: `roc-fuzz-quality/2` is now `roc-star-quality/2`, and the same
+  holds for the baseline, allocation, trace, worker and examples formats;
+* release assets you download, now `roc-star-examples-VERSION.zip`,
+  `roc-star-docs-VERSION.zip` and `roc-star-VERSION.pdf`.
+
+Saved allocation baselines record `roc-fuzz-baseline/1` and
+`roc-fuzz-allocations/1` and are rejected. Change those two ids to
+`roc-star-baseline/1` and `roc-star-allocations/1` to keep the accepted
+values, or review the allocations and rerun `accept`.
+
+The repository moved to `lukewilliamboswell/roc-star`. Links to the old name
+redirect, and earlier releases keep their published assets and URLs.
+
+== Allocation baselines are ceilings
+
+An accepted allocation baseline is now a ratchet rather than an exact match.
+`check` and `run` pass when every compared statistic is at or below its
+accepted value, so a compiler release that allocates less no longer fails CI:
+
+* a value below its ceiling passes with `baseline_status` `improved`, and the
+  console, `--agent` and `report.json` name the `accept` that tightens the
+  baseline;
+* a value above its ceiling is a `finding` with `baseline_status` `exceeded`,
+  naming the example, region, statistic and both values;
+* an example that is new, removed, or has another revision, input or region
+  inventory is `baseline_changed` until `accept` records it, as before.
+
+`accept` lowers ceilings and records changed examples. It refuses to raise a
+ceiling, writes nothing and lists the values that would rise; pass
+`--allow-increase` to raise them. `deallocs` is recorded but not compared.
+The new `baseline_comparison` report field lists every value above or below
+its ceiling.
+
+Baselines saved as `roc-star-baseline/1` keep working unchanged: their values
+are read as ceilings. A report consumer that expects `baseline_status`
+`matched` after a passing `check` should also accept `improved`.
+
+== Move shared utilities to `Star`
+
+`Fuzz` now holds only fuzzing: target constructors, examples, generators,
+`keep` and `reject`. What every kind of target uses moved to the new `Star`
+module, with no aliases left in `Fuzz`:
+
+* `Star.suite`, which combines fuzz targets, models and workloads into one
+  executable;
+* measured regions: `Star.measure!` and `Star.start_measure!`;
+* allocation counters and assertions, such as `Star.alloc_count!`,
+  `Star.expect_allocs_at_most!` and `Star.expect_no_leaks!`;
+* trace events: `Star.mark!`, `Star.before!`, `Star.count!`,
+  `Star.forbidden!` and `Star.trace_rules!`.
+
+Replace `Fuzz.suite`, `Fuzz.measure!`, `Fuzz.mark!` and the others with the
+same name under `Star`, and add `import star.Star`.
+
+== Updated `Model` and `Solve` vocabulary
+
+`Model` and `Solve` use the names agreed for their next stage. Each is a
+rename; the behaviour is unchanged.
+
+| Before | Now |
+|---|---|
+| `action` | `event` |
+| `Machine.actions` | `Machine.enabled` |
+| `always_step`, `sometimes_step` | `step_always`, `step_sometimes` |
+| `always_possible` | `always_reachable` |
+| `Step` | `StepVerdict` |
+| `Impossible({ at })` | `Disabled({ at })` |
+| `Rule(state, action)` | `Rule(state, event, truth)`; a search takes `truth = Bool` |
+| `Applied.outside`, `Report.broken` | `Applied.disabled`, `Report.blamed` |
+| `path_target` | `apply_target` |
+| `Solve.check`, `Solve.measure` | `Solve.evaluate`, `Solve.size` |
+| size fields `unknowns`, `variables` | `free_variables`, `solver_variables` |
+
+== Measure performance
+
+`Bench.workload` describes the cases to run, a `setup` that builds the input
+for one case, and the `run` to measure. A case is a size or a record of named
+parameters; cases that differ only in a `seed` field are instances of one
+case, reported with their spread. `measure` fits the growth against sizes
+read from the input or the result instead, and `max_growth` declares the
+fastest the cost may grow, which `bench` checks. `Bench.scenario` is one fixed
+case. Both are targets, so they sit in the same `Star.suite` as the fuzz and
+model targets for the same code:
+
+[source,roc]
+----
+target = Star.suite([
+    queue_model,
+    Bench.workload({
+        name: "steady state",
+        cases: [250, 500, 1000, 2000, 4000, 8000],
+        setup: |n| { queue: prefilled(n), n },
+        run: |input| steady(input.queue, input.n),
+        max_growth: Linear,
+    }),
+])
+----
+
+Build with `--debug` and without `--fuzz`, then run the workloads:
+
+[source,sh]
+----
+roc build --debug queue.roc --output=queue-bench
+./queue-bench bench
+./queue-bench bench --agent
+----
+
+`TARGET bench` repeats each case until its statistics settle and reports
+retired instructions, time, cycles and allocations per case, how each cost
+grows with the size, which functions carry that growth, and where allocation
+is wasted. Each case runs in its own process under `--timeout` and
+`--memory-limit`, so a case that crashes or hangs fails alone, and `--sizes`
+tries other sizes without a rebuild. `bench` exits with status 1 when a cost
+grows faster than its declared `max_growth`, so a workload doubles as a CI
+check. `Bench.in_place` is for a workload whose point is updating its input
+in place.
+
+`TARGET profile` shows where the CPU time and allocations of declared
+examples, a corpus or a single saved input go, and, on a `--fuzz` build, what
+they covered. Both commands write a report that opens from disk, a JSON file
+(`roc-star-bench/0`, `roc-star-profile/0`) and folded stacks. With `--serve`
+the executable serves the report on localhost instead: from a workload's page
+you can run it again or at other sizes and see what changed.
+
+On a `--fuzz` build, performance becomes a property:
+
+* `Target.with_budget([MaxInstructionsPerByte(2_000), MaxAllocs(100)])`
+  declares what one input may cost. An input over budget is a failure, saved,
+  replayed and minimized like a crash. `--max-METRIC=N` and
+  `--max-METRIC-per-byte=N` set or replace a budget for one run.
+* `explore --maximize=METRIC` searches for the most expensive input and keeps
+  the worst one per metric under `.roc-star/worst`; `TARGET cost` measures
+  saved inputs again. `--max-growth=METRIC:EXPONENT` fails a campaign whose
+  worst inputs grow faster than the claim.
+
+The new chapter of the manual, "Measure and profile performance", covers
+workloads, bench output and profiles.
+
+== Hand results to a coding agent
+
+Every reporting command (`check`, `accept`, `run`, `explore`, `replay`,
+`minimize`, `reduce-corpus`, `profile`, `bench` and `cost`) takes `--agent`,
+or reads `ROC_STAR_AGENT=1`. It prints one compact Markdown report on stdout
+instead of the usual console output: the verdict and exit code, each finding
+with its evidence, source excerpt and the command that reproduces it, and the
+next commands to run. A bench run with `--agent` also compares itself with the
+previous `bench.json` at the same path. Files written and exit codes do not
+change.
+
+== Performance maturity and limits
+
+The performance tooling is new in this candidate. Its commands, its report
+formats (`roc-star-bench/0`, `roc-star-profile/0` and the worst-case files,
+all at version 0) and the budget and workload declarations may change before
+0.9.0. Correctness targets are unaffected.
+
+* Bench and profile run on Apple Silicon macOS and Linux x86-64. Retired
+  instructions and cycles come from the hardware counters: always on macOS,
+  and on Linux only when the kernel allows access to perf events. Without
+  them, bench and profile still report time and allocations.
+* Linux unwinds CPU and allocation stacks with the executable's ELF unwind
+  tables. That support is the newest part of this release and has had the
+  least use.
+* A run of a few dozen instructions is near the measurement floor. `bench`
+  subtracts the cost of an empty run from instructions and cycles and marks a
+  run it cannot tell from an empty one; time is not corrected.
+* The embedded report adds about 815 KB to every executable.
+* Allocation counts depend on the compiler. On current nightlies a
+  `for x in list` loop allocates once each time it is entered in a build
+  without `--opt=speed` (roc-lang/roc#13505), which raises counts and can
+  exceed an accepted baseline or an allocation ceiling in a target.
+* Roc nightly-2026-11-27-f79ae91 crashes in `roc check` when an app's
+  top-level constant re-exports a generator defined in an imported module
+  (roc-lang/roc#13572). Pass the generator to the target directly.
+
+Please report what you find.
+
+== Upgrade and rebuild
+
+1. Change the platform URL and alias in each header to
+   `{ star: platform "{platform-url}" }` and every `import fuzz.X` to
+   `import star.X`.
+2. Move the names listed under `Star` and rename the `Model` and `Solve`
+   vocabulary.
+3. Move `.roc-fuzz/` to `.roc-star/` and rename `ROC_FUZZ_*` variables.
+   Coming from an older roc-fuzz release, also check that you give every `Fuzz.target_with`
+   an `examples` field (`examples: []` for none), declare `parser_for : _`
+   and `encoder_for : _` on a nominal input type, and replace
+   `--artifact-dir=DIR` with `--report-dir=DIR` for `run`, `check` and
+   `accept`.
+4. Rebuild every executable, then rerun `accept` after reviewing allocations.
+
+This candidate was built and tested with Roc nightly-2026-11-27-f79ae91 and
+Zig 0.17.1; the exact compiler versions are listed below. The supported hosts
+are Linux x86-64 and Apple Silicon macOS. The release includes
+[the manual]({manual-url}), examples, SBOM documents and provenance. This is a
+prerelease and never the latest release: test it with your existing targets
+and report regressions, with the compiler version, target name and a retained
+input if one is available.

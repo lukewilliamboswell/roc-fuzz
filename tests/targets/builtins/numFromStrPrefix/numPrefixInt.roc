@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import NumText
 import Prefix
 
@@ -17,9 +18,6 @@ import Prefix
 ##   bytes agree, and neither allocates or leaks;
 ## * a `from_str`-accepted body followed by a terminator and any tail parses
 ##   as the whole body.
-generator : Fuzz.Generator(Prefix.Case)
-generator = Prefix.case_generator
-
 check! : Prefix.Case => {}
 check! = |case| {
 	Prefix.check_int!(case, "U8", U8.highest.to_u128(), 0, Prefix.int_ops(U8.from_str, U8.from_str_prefix, U8.from_utf8_prefix, U8.to_str))
@@ -36,14 +34,16 @@ check! = |case| {
 
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
-	Fuzz.expect_no_leaks!(|| check!(case))
+	Star.expect_no_leaks!(|| check!(case))
 	Fuzz.keep
 }
 
 target = Fuzz.target_with!({
 	examples: [],
 	name: "numPrefixInt",
-	generator,
+	# Not a top-level alias: nightly-2026-11-27-f79ae91 panics when an app
+	# constant re-exports an imported record-builder generator.
+	generator: Prefix.case_generator,
 	test!,
 	show: Prefix.show_case,
 })

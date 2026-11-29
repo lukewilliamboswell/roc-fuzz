@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Input := { hi : U64, lo : U64, mode : U8, fraction : U64 }.{
 	parser_for : _
@@ -82,7 +83,7 @@ test! = |input| {
 	x_attos = pick_value(input)
 	x = Dec.from_attos(x_attos)
 
-	{ rounded, floored, ceiled, truncated } = Fuzz.expect_allocs_at_most!(
+	{ rounded, floored, ceiled, truncated } = Star.expect_allocs_at_most!(
 		0,
 		|| {
 			rounded: Dec.round_try(x),

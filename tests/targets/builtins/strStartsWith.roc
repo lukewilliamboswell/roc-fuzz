@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -14,7 +15,7 @@ main! = |data| {
 	{ value: retain2, .. } = after_str2.ratio(1, 2)
 	tmp1 = if (retain1) str1 else ""
 	tmp2 = if (retain2) str2 else ""
-	starts = Fuzz.expect_allocs_at_most!(0, || str1.starts_with(str2))
+	starts = Star.expect_allocs_at_most!(0, || str1.starts_with(str2))
 	result = if (starts) 1 else 0
 	(tmp1.count_utf8_bytes() + tmp2.count_utf8_bytes() + result).to_u8_wrap()
 }

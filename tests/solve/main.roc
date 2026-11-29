@@ -1,1 +1,1 @@
-package [BitTricks, Budgets, Generator, Midpoint, ReliableLink, RunningMaximum, Shapes, Signed, SolveTests] { fuzz: platform "../../platform/main.roc" }
+package [BitTricks, Budgets, Generator, Midpoint, ReliableLink, RunningMaximum, Shapes, Signed, SolveTests] { star: platform "../../platform/main.roc" }

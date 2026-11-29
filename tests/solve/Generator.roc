@@ -1,14 +1,14 @@
 ## A generator that asks one claim again and again: the claim is built and
 ## loaded once, and each call only steers and solves.
-import fuzz.Solve
+import star.Solve
 
 Generator := [].{
 	Progress(n) : { acked : n, got : n, sent : n }
 
-	unknowns : Solve.Vars(Progress(Solve.Uint))
-	unknowns = { acked: Solve.u64_in(0, 999_999), got: Solve.u64_in(0, 999_999), sent: Solve.u64_in(0, 999_999) }.Solve
+	free_variables : Solve.Vars(Progress(Solve.Uint))
+	free_variables = { acked: Solve.u64_in(0, 999_999), got: Solve.u64_in(0, 999_999), sent: Solve.u64_in(0, 999_999) }.Solve
 
-	## What every world must satisfy: at most eight messages are sent and
+	## What every state must satisfy: at most eight messages are sent and
 	## not yet acknowledged, and what was received lies between the two.
 	in_flight : Progress(Solve.Uint) -> Solve.Claim
 	in_flight = |v| Solve.all([v.acked.lte(v.got), v.got.lte(v.sent), v.sent.lte(v.acked + 8)])
@@ -42,15 +42,15 @@ Generator := [].{
 	## work between calls. This claim is small; one of 38,000 clauses costs
 	## the compiler about a tenth of a second.
 	ready : Try(Solve.Prepared(Progress(Solve.Uint)), Solve.Problem)
-	ready = Solve.prepare_with(unknowns, in_flight, extras)
+	ready = Solve.prepare_with(free_variables, in_flight, extras)
 
-	## A world near the proposed numbers in which the chosen extras hold too.
-	world : List(U64), List(U64) -> Try([World(Progress(U64)), Impossible, GaveUp(Solve.Effort)], Solve.Problem)
-	world = |proposed, assuming| {
+	## A state near the proposed numbers in which the chosen extras hold too.
+	state : List(U64), List(U64) -> Try([State(Progress(U64)), NoState, GaveUp(Solve.Effort)], Solve.Problem)
+	state = |proposed, assuming| {
 		formula = ready?
 		match Solve.ask(formula, { near: proposed, assuming, within: 10_000 })? {
-			Found(v) => Ok(World({ acked: v.acked.value(), got: v.got.value(), sent: v.sent.value() }))
-			None => Ok(Impossible)
+			Found(v) => Ok(State({ acked: v.acked.value(), got: v.got.value(), sent: v.sent.value() }))
+			None => Ok(NoState)
 			GaveUp(spent) => Ok(GaveUp(spent))
 		}
 	}
@@ -70,32 +70,32 @@ Generator := [].{
 }
 
 ## The proposal already fits the claim, so it comes back as it is.
-expect Generator.world([70_000, 70_003, 70_005], []) == Ok(World({ acked: 70_000, got: 70_003, sent: 70_005 }))
+expect Generator.state([70_000, 70_003, 70_005], []) == Ok(State({ acked: 70_000, got: 70_003, sent: 70_005 }))
 
 ## The same proposal with extras switched on, from the same prepared claim:
 ## moved to a wrap, then with everything received as well.
-expect Generator.world([70_000, 70_003, 70_005], [Generator.crossing]) == Ok(World({ acked: 131_064, got: 131_067, sent: 131_072 }))
+expect Generator.state([70_000, 70_003, 70_005], [Generator.crossing]) == Ok(State({ acked: 131_064, got: 131_067, sent: 131_072 }))
 
-expect Generator.world([70_000, 70_003, 70_005], [Generator.crossing, Generator.all_received]) == Ok(World({ acked: 131_064, got: 131_072, sent: 131_072 }))
+expect Generator.state([70_000, 70_003, 70_005], [Generator.crossing, Generator.all_received]) == Ok(State({ acked: 131_064, got: 131_072, sent: 131_072 }))
 
-expect Generator.world([70_000, 70_003, 70_005], [Generator.all_received, Generator.ack_pending]) == Ok(World({ acked: 70_000, got: 70_003, sent: 70_003 }))
+expect Generator.state([70_000, 70_003, 70_005], [Generator.all_received, Generator.ack_pending]) == Ok(State({ acked: 70_000, got: 70_003, sent: 70_003 }))
 
-## Proposing zeros asks for the smallest world, number by number.
-expect Generator.world([0, 0, 0], [Generator.crossing]) == Ok(World({ acked: 65_528, got: 65_528, sent: 65_536 }))
+## Proposing zeros asks for the smallest state, number by number.
+expect Generator.state([0, 0, 0], [Generator.crossing]) == Ok(State({ acked: 65_528, got: 65_528, sent: 65_536 }))
 
-expect Generator.world([0, 0, 0], [Generator.all_received, Generator.ack_pending]) == Ok(World({ acked: 0, got: 1, sent: 1 }))
+expect Generator.state([0, 0, 0], [Generator.all_received, Generator.ack_pending]) == Ok(State({ acked: 0, got: 1, sent: 1 }))
 
 ## Extras that cannot hold together: a window that crosses a wrap is not
-## empty. The answer is that there is no such world, not a wrong one.
-expect Generator.world([70_000, 70_003, 70_005], [Generator.crossing, Generator.idle]) == Ok(Impossible)
+## empty. The answer is that there is no such state, not a wrong one.
+expect Generator.state([70_000, 70_003, 70_005], [Generator.crossing, Generator.idle]) == Ok(NoState)
 
-## An extra the prepared claim does not have is a mistake in the query.
-expect Generator.world([1, 2, 3], [7]) == Err(NoSuchExtra(7))
+## An extra the prepared claim does not have is a mistake in the question.
+expect Generator.state([1, 2, 3], [7]) == Err(NoSuchExtra(7))
 
-## Every world, whatever was assumed, passes the same rules as ordinary Roc,
-## and asking again gives the same world.
+## Every state, whatever was assumed, passes the same rules as ordinary Roc,
+## and asking again gives the same state.
 expect {
-	queries = [
+	questions = [
 		([], []),
 		([5, 5, 5], [Generator.ack_pending]),
 		([999_999, 0, 500_000], [Generator.crossing]),
@@ -103,9 +103,9 @@ expect {
 		([65_536, 65_536, 65_536], [Generator.crossing, Generator.all_received]),
 		([65_536, 65_536, 65_536], [Generator.idle]),
 	]
-	queries.all(
-		|(proposed, assuming)| match Generator.world(proposed, assuming) {
-			Ok(World(progress)) => Generator.fits(progress, assuming) and Generator.world(proposed, assuming) == Ok(World(progress))
+	questions.all(
+		|(proposed, assuming)| match Generator.state(proposed, assuming) {
+			Ok(State(progress)) => Generator.fits(progress, assuming) and Generator.state(proposed, assuming) == Ok(State(progress))
 			_ => Bool.False
 		},
 	)

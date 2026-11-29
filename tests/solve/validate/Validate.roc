@@ -2,7 +2,7 @@
 ## `Circuit` or `Blast` is trusted on inspection: the solver's answers are
 ## compared with brute force through the plain evaluator.
 ##
-## For a claim over a few narrow unknowns there are few enough assignments to
+## For a claim over a few narrow free variables there are few enough assignments to
 ## try them all. `census` does that with `Term.holds` and counts the ones where
 ## the claim is true, false, or crashes. `compare` then asks the solver to list
 ## every assignment where the claim holds, every one where its negation holds,
@@ -12,7 +12,7 @@
 ## evaluator split the assignments identically.
 ##
 ## The claims come from two places: one per operator, with both operands free
-## at 4 bits and the result compared with a third unknown, and a seeded random
+## at 4 bits and the result compared with a third free variable, and a seeded random
 ## generator that nests every construct of the term language. `varied` turns
 ## each random claim into one that also uses the signed forms and shared
 ## terms.
@@ -22,7 +22,7 @@
 ##
 ## The other promises are checked the same way, against all assignments:
 ##
-## - Steering (`steering_agrees`): the values a steered query returns are the
+## - Steering (`steering_agrees`): the values a steered question returns are the
 ##   best there are in the order `Solve.find_near` documents, found here by
 ##   trying every assignment. The same for a prepared claim with extra claims
 ##   assumed.
@@ -200,7 +200,7 @@ Validate := [].{
 
 	# -- One claim per operator ----------------------------------------------
 
-	## Three unknowns of the same width: two operands and a result.
+	## Three free variables of the same width: two operands and a result.
 	triple : U8 -> List(Engine.Decl)
 	triple = |width| List.repeat({ sort: Number(width), lo: 0, hi: Term.mask(width) }, 3)
 
@@ -258,7 +258,7 @@ Validate := [].{
 
 	# -- Random claims -------------------------------------------------------
 
-	## The unknowns random claims are about: two 3-bit numbers (one with a
+	## The free variables random claims are about: two 3-bit numbers (one with a
 	## range cut at both ends), a 2-bit number and a truth value. 384
 	## assignments in all.
 	shape : List(Engine.Decl)
@@ -759,7 +759,7 @@ Validate := [].{
 		{ agreed: $agreed, differed: $differed, unshared: $unshared, definitions: $definitions }
 	}
 
-	## A running maximum over `count` unknowns of `width` bits, each step used
+	## A running maximum over `count` free variables of `width` bits, each step used
 	## three times: "no element is `window` or more below an earlier one".
 	running : U64, U8, U64, [Marked, WrittenOut] -> Term
 	running = |count, width, window, how| {
@@ -798,7 +798,7 @@ Validate := [].{
 
 	# -- Steering ------------------------------------------------------------
 
-	## How far each proposed unknown is from its proposal, in the order
+	## How far each proposed free variable is from its proposal, in the order
 	## `Solve.find_near` promises: the bits in which the value differs from
 	## the proposal (moved into range), read as a number, so that a higher bit
 	## that differs counts for more than all the lower ones together.
@@ -822,19 +822,19 @@ Validate := [].{
 	## Is the first list smaller, comparing first elements first?
 	before : List(U64), List(U64) -> Bool
 	before = |a, b| {
-		var $verdict = Level
+		var $order = Level
 		var $i = 0
-		while $i < a.len() and $verdict == Level {
+		while $i < a.len() and $order == Level {
 			x = a.get($i) ?? 0
 			y = b.get($i) ?? 0
 			if x < y {
-				$verdict = Less
+				$order = Less
 			} else if x > y {
-				$verdict = More
+				$order = More
 			}
 			$i = $i + 1
 		}
-		$verdict == Less
+		$order == Less
 	}
 
 	## By trying every assignment: the smallest `distance` any assignment has
@@ -1002,7 +1002,7 @@ Validate := [].{
 
 	## A list asked for under growing budgets: what was found is always the
 	## start of the list found without a budget, and the whole of it when the
-	## search finished. Giving up can come after the last answer, while the
+	## solver finished. Giving up can come after the last answer, while the
 	## solver is still showing there are no more, and it reports exactly the
 	## budget as spent over the whole list.
 	listing_agrees : List(Engine.Decl), Term, U64 -> Try(Spending, Term.Fault)
@@ -1442,7 +1442,7 @@ expect Validate.signed_agrees(2)
 
 # -- Shared terms ----------------------------------------------------------------
 
-# A running maximum over three 3-bit unknowns, each step shared: the same on
+# A running maximum over three 3-bit free_variables, each step shared: the same on
 # all 512 assignments as the term written out, which is what removing the
 # marks gives, and split by the solver exactly as by the evaluator.
 expect {
@@ -1460,7 +1460,7 @@ expect Term.elaborate(Validate.running(16, 8, 3, WrittenOut)).map_ok(Validate.we
 expect Term.elaborate(Validate.running(16, 8, 3, Marked)).map_ok(Validate.weigh) == Ok({ definitions: 15, parts: 171 })
 expect Term.elaborate(Validate.running(200, 8, 3, Marked)).map_ok(Validate.weigh) == Ok({ definitions: 199, parts: 2195 })
 
-# Twelve steps over 8-bit unknowns, steered: the values the solver returns
+# Twelve steps over 8-bit free_variables, steered: the values the solver returns
 # satisfy the same rule written as ordinary Roc, which the proposals do not.
 expect {
 	decls = List.repeat({ sort: Number(8), lo: 0, hi: 240 }, 12)

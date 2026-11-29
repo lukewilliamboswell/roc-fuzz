@@ -1,6 +1,7 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
+import star.Fuzz
+import star.Star
 
 ## Nominal inputs explicitly opt into binary parsing and encoding. Generation
 ## is a bias; the same precondition below validates both decoded and generated
@@ -17,15 +18,15 @@ test! = |input| {
 	if input.radix < 2 or input.radix > 36 {
 		return Fuzz.reject
 	}
-	Fuzz.trace_rules!([Before("copy", "checked"), Count("checked", 1), Forbidden("failed")])
-	measured = Fuzz.measure!("copy", || List.map(input.bytes, |byte| byte))
+	Star.trace_rules!([Before("copy", "checked"), Count("checked", 1), Forbidden("failed")])
+	measured = Star.measure!("copy", || List.map(input.bytes, |byte| byte))
 	if measured.value != input.bytes {
 		crash "copy changed bytes"
 	}
 	if measured.stats.reallocs != 0 {
 		crash "copy unexpectedly reallocated"
 	}
-	Fuzz.mark!("checked")
+	Star.mark!("checked")
 	Fuzz.keep
 }
 

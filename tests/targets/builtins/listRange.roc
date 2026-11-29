@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Allocation invariant: materializing a `U8` range into a `List` allocates
 ## at most once (a single backing buffer sized for the range).
@@ -14,7 +15,7 @@ main! = |data| {
 				U8.range_exclusive_to(start, end)
 			}
 			values : List(U8)
-			values = Fuzz.expect_allocs_at_most!(
+			values = Star.expect_allocs_at_most!(
 				1,
 				|| List.from_iter(range.iter()),
 			)

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -8,7 +9,7 @@ import pf.Arbitrary
 main! : List(U8) => U8
 main! = |data| {
 	list = Arbitrary.new(data).arbitrary_list_u8().value
-	len = Fuzz.expect_allocs_at_most!(0, || list.len())
+	len = Star.expect_allocs_at_most!(0, || list.len())
 	len.to_u8_wrap()
 }
 

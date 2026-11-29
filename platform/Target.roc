@@ -1,21 +1,56 @@
 ## Advanced, type-erased bridge between a typed Roc property and the native
 ## runner.
 ##
-## Applications normally construct this value with `Fuzz.target` or
-## `Fuzz.target_with` and expose it as `target`. The methods here define the
-## small byte-oriented ABI consumed by the embedded runner.
-Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) }, goals : () -> List(Str) }), Targets(List(Target))].{
+## Applications normally construct this value with `Fuzz.target`, a `Model`
+## or `Bench` constructor, or `Star.suite`, and expose it as `target`. The
+## methods here define the small byte-oriented ABI consumed by the embedded
+## runner.
+Target := [Target({ name : Str, kind : Target.Kind, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) }, goals : () -> List(Str), budgets : List(Target.Budget), plan : () -> Target.Plan }), Targets(List(Target))].{
 
-	## Construct a target from low-level runner callbacks.
+	## What a target is for. The correctness commands (`check`, `explore` and
+	## the others) run a `Property`; `bench` measures a `Workload` or a
+	## `Scenario`, and the correctness commands skip it.
+	Kind : [Property, Workload, Scenario]
+
+	## A limit on what one kept input of a property may cost; see
+	## [`with_budget`](#Target.with_budget).
+	Budget : [MaxInstructions(U64), MaxInstructionsPerByte(U64), MaxAllocs(U64), MaxAllocsPerByte(U64), MaxAllocBytes(U64), MaxAllocBytesPerByte(U64), MaxPeakLiveBytes(U64), MaxReallocMovedBytes(U64), MaxStackBytes(U64)]
+
+	## The fastest a workload's cost may grow: one of the shapes `bench`
+	## reports, from the slowest to the fastest (`Power(k)` is `n^k`), or
+	## `Unlimited`, the default, for no ceiling.
+	Growth : [Constant, Logarithmic, Linear, NLogN, Quadratic, Cubic, Power(F64), Exponential, Unlimited]
+
+	## What `bench` reads from a workload: its cases, each encoded with the
+	## platform's binary codec; the growth its cost may not exceed; and what
+	## the growth is fitted against (`Case`: the case's parameters; `Input`
+	## or `Output`: the sizes its `measure` reports).
+	Plan : { cases : List(List(U8)), max_growth : Target.Growth, measure : [Case, Input, Output] }
+
+	## Construct a property from low-level runner callbacks.
 	##
 	## `run!` returns zero for a kept input and a non-zero status for a rejected
 	## input. Failures should use `crash` or `expect` rather than status codes.
 	new : { name : Str, run! : List(U8) => U8, show : List(U8) -> Str, example_count : () -> U64, example : U64 -> { name : Str, revision : Str, bytes : List(U8) } } -> Target
-	new = |inner| Target({ name: inner.name, run!: inner.run!, show: inner.show, example_count: inner.example_count, example: inner.example, goals: || [] })
+	new = |inner| Target({ name: inner.name, kind: Property, run!: inner.run!, show: inner.show, example_count: inner.example_count, example: inner.example, goals: || [], budgets: [], plan: || no_plan })
+
+	## Construct a workload or scenario from low-level runner callbacks.
+	## Prefer the `Bench` constructors. `run!` receives one case of `plan`,
+	## encoded, and runs it once through the measured region of `Bench`.
+	new_bench : { name : Str, kind : [Workload, Scenario], run! : List(U8) => U8, plan : () -> Target.Plan } -> Target
+	new_bench = |inner| {
+		label = inner.name
+		purpose : Target.Kind
+		purpose = match inner.kind {
+			Workload => Workload
+			Scenario => Scenario
+		}
+		Target({ name: label, kind: purpose, run!: inner.run!, show: |_| label, example_count: || 0, example: |_| crash "a bench target has no examples; its cases are in its plan", goals: || [], budgets: [], plan: inner.plan })
+	}
 
 	## Declare goals: named events that some kept input of a campaign must
 	## reach. An input reaches a goal by recording an event of that name with
-	## [`Fuzz.mark!`](#Fuzz.mark) or by completing a measured region of that
+	## [`Star.mark!`](#Star.mark) or by completing a measured region of that
 	## name. A campaign is the declared examples, the saved corpus and
 	## exploration together.
 	##
@@ -26,8 +61,8 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 	## 	generator: Fuzz.bytes,
 	## 	test!: |input| {
 	## 		match parse(input) {
-	## 			Ok(_) => Fuzz.mark!("parsed a document")
-	## 			Err(_) => Fuzz.mark!("refused a document")
+	## 			Ok(_) => Star.mark!("parsed a document")
+	## 			Err(_) => Star.mark!("refused a document")
 	## 		}
 	## 		Fuzz.keep
 	## 	},
@@ -51,7 +86,48 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 			declared = inner.goals
 			Target({ ..inner, goals: || declared().concat(names) })
 		}
-		Targets(_) => crash "declare goals on each member before combining them with Fuzz.suite"
+		Targets(_) => crash "declare goals on each member before combining them with Star.suite"
+	}
+
+	## Declare performance budgets: what one kept input may cost. An input
+	## over budget is a failure, saved, replayed and minimized like a crash.
+	##
+	## ```roc
+	## target = Fuzz.target_with!({ ... }).with_budget([MaxInstructionsPerByte(2_000), MaxAllocs(100), MaxStackBytes(64_000)])
+	## ```
+	##
+	## Instructions are retired instructions of the call into the property,
+	## judged on the minimum of five runs; every other quantity is exact. A
+	## per-byte budget divides by the input length, or by 32 for a shorter
+	## input. A command-line `--max-...` option for the same quantity replaces
+	## the declared one for that run. Calling this again adds to the budgets
+	## already declared, and a later budget for a quantity replaces an earlier
+	## one.
+	with_budget : Target, List(Target.Budget) -> Target
+	with_budget = |value, declared| match value {
+		Target(inner) => Target({ ..inner, budgets: inner.budgets.concat(declared) })
+		Targets(_) => crash "declare budgets on each member before combining them with Star.suite"
+	}
+
+	## The budgets this target declares, in declaration order.
+	budgets : Target -> List(Target.Budget)
+	budgets = |value| match value {
+		Target(inner) => inner.budgets
+		Targets(_) => crash "select a suite member before using its bridge callbacks"
+	}
+
+	## What this target is for.
+	kind : Target -> Target.Kind
+	kind = |value| match value {
+		Target(inner) => inner.kind
+		Targets(_) => crash "select a suite member before using its bridge callbacks"
+	}
+
+	## A `Bench` target's cases and settings; no cases for a property.
+	plan : Target -> Target.Plan
+	plan = |value| match value {
+		Target(inner) => (inner.plan)()
+		Targets(_) => crash "select a suite member before using its bridge callbacks"
 	}
 
 	## The goals this target declares, in declaration order.
@@ -61,7 +137,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 		Targets(_) => crash "select a suite member before using its bridge callbacks"
 	}
 
-	## Assemble a flat inventory for the native runner. Prefer `Fuzz.suite`.
+	## Assemble a flat inventory for the native runner. Prefer `Star.suite`.
 	new_suite : List(Target) -> Target
 	new_suite = |properties| {
 		var $members = []
@@ -106,7 +182,7 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 	## Decode and test one raw input, returning the runner status code.
 	##
 	## This is effectful so a target may read the platform's allocation
-	## counters (see `Fuzz.alloc_count!`). A target whose property needs no
+	## counters (see `Star.alloc_count!`). A target whose property needs no
 	## effects can still be written as a plain pure function
 	## a pure body
 	## satisfies this signature unchanged.
@@ -138,3 +214,6 @@ Target := [Target({ name : Str, run! : List(U8) => U8, show : List(U8) -> Str, e
 		Targets(_) => crash "select a suite member before using its bridge callbacks"
 	}
 }
+
+no_plan : Target.Plan
+no_plan = { cases: [], max_growth: Unlimited, measure: Case }

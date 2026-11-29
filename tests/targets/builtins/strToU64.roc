@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -10,7 +11,7 @@ main! = |data| {
 	{ value: string, state } = Arbitrary.new(data).arbitrary_str()
 	{ value: retain, .. } = state.ratio(1, 2)
 	tmp = if (retain) string else ""
-	result = Fuzz.expect_allocs_at_most!(0, || U64.from_str(string))
+	result = Star.expect_allocs_at_most!(0, || U64.from_str(string))
 	bonus = match result {
 		Ok(_) => 0
 		Err(_) => 1

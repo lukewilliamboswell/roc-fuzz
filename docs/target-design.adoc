@@ -33,12 +33,12 @@ cannot find an ordinary wrong answer.
 == Share an executable across properties
 
 Keep properties independent while compiling their shared library code once.
-Pass existing target values to `Fuzz.suite` instead of combining their assertions
+Pass existing target values to `Star.suite` instead of combining their assertions
 or adding a selector byte to their input:
 
 [source,roc]
 ----
-target = Fuzz.suite([json_roundtrip, json_limits, xml_events])
+target = Star.suite([json_roundtrip, json_limits, xml_events])
 ----
 
 Members may use different input types and generators. Names must be nonempty
@@ -72,7 +72,7 @@ directories for properties whose inputs have different meanings.
 
 == Generate useful values
 
-roc-fuzz provides generators for numeric values, strings, bytes, and collections.
+roc-star provides generators for numeric values, strings, bytes, and collections.
 Use a bounded generator when the full type includes values that are irrelevant
 or too expensive for this target:
 
@@ -185,7 +185,9 @@ A typed example is encoded into real corpus seed bytes; it does not need an
 inverse generator. Saved declarations keep original artifacts. Every example
 runs independently of corpus retention, exactly once in a fresh process during
 checking or acceptance. Increment revisions when an example's meaning changes.
-The baseline also checks the actual input digest, even if the revision is unchanged.
+The baseline also checks the actual input digest, even if the revision is unchanged:
+an example with a new revision or digest needs `accept` to record its allocation
+ceilings again.
 
 == Handle invalid input deliberately
 
@@ -196,7 +198,7 @@ return `Err` for malformed text and still satisfy a robustness property. Return
 Prefer a generator that creates valid domain values. Return `Fuzz.reject` when a
 precondition is awkward to encode and the generated case is outside the property
 you are testing. Do not use `crash` or `expect` to reject such a case; those mean
-roc-fuzz found a failure worth saving.
+roc-star found a failure worth saving.
 
 Watch the report's attempted, accepted and rejected counts. If most inputs are
 rejected, redesign the generator so the campaign spends more time in the code

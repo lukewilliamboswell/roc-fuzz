@@ -1,6 +1,7 @@
 app [target] { model: "../../../set-model/main.roc", pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import model.Model
 
 # Equality ignores payload; every key deliberately hashes to the same bucket.
@@ -40,7 +41,7 @@ target = Fuzz.target_with!({
 			return Fuzz.reject
 		}
 
-		Fuzz.expect_allocs_at_most!(
+		Star.expect_allocs_at_most!(
 			100000,
 			||
 				Model.run(

@@ -90,6 +90,11 @@ stable corpus directory across campaigns:
 TARGET run quality/corpus/my-target --time=3600 --max-input-size=4096
 ----
 
+The campaign writes every new input it keeps into that directory, thousands
+in an hour. Point it at a directory under version control only when you mean
+to commit what it finds; otherwise use one under `.roc-star/` or a CI cache,
+and keep the seeds you want in a separate, reviewed directory.
+
 Declare a few small `Fuzz.example` values that reach meaningfully different
 behavior; they become encoded corpus seeds that the fuzzer can mutate. Use
 `Fuzz.saved` for original entropy or encoded witnesses. Both forms reach the
@@ -110,9 +115,11 @@ still holds an input for every goal the original reached.
 Keep valuable seeds and fixed crash inputs with the target in version
 control. Use a deliberate directory such as `fuzz/corpus/<target>/`,
 document why each seed matters, and replay it in tests. Generated
-`.roc-fuzz/` directories are ignored at every depth; keep evolving
+`.roc-star/` directories are ignored at every depth; keep evolving
 campaign corpora in local storage or CI caches, and preserve findings as
-CI artifacts until reduced to regressions. Run them after code changes
+CI artifacts until reduced to regressions. `.roc-star/` grows quickly
+during exploration (a gigabyte or more in minutes of fuzzing a large target):
+delete old runs under `.roc-star/reports/` and reduce corpora you keep. Run them after code changes
 so the target does not silently stop compiling or exercising the
 intended behavior.
 
@@ -144,7 +151,7 @@ Coverage feedback tells the engine which inputs explore new behavior; it
 does not tell the runner whether a result is correct. The property in
 the target is the correctness oracle.
 
-roc-fuzz saves explicit Roc `crash` and failed `expect` calls, per-input
+roc-star saves explicit Roc `crash` and failed `expect` calls, per-input
 timeouts, and process memory-limit failures. A wrong answer that does
 not break the target's property is invisible to the fuzzer, which is why
 choosing a strong property matters more than simply calling the function
@@ -167,14 +174,49 @@ minimized as expected; and
 * the corpus and fixed failures have a clear place in the repository and
 CI.
 
+== Hand the results to a coding agent
+
+When a coding agent runs the target, changes the code and runs it again, add
+`--agent`, or set `ROC_STAR_AGENT=1` in the agent's environment:
+
+[source,sh]
+----
+TARGET check --agent
+TARGET explore --time=60 --agent
+TARGET replay FAILURE --agent
+----
+
+The command then prints one Markdown report on standard output in place of its
+usual console output; standard error is used only when the command itself
+fails. The files it writes and its exit code are the same as without the flag.
+Every report has the same shape:
+
+* `# roc-star COMMAND: TARGET`, then a `verdict:` line with the outcome and the
+  exit code;
+* `## Findings`, most important first: a failing example or exploration input
+  with its failure message, saved witness, decoded value and the command that
+  reproduces it; allocation values above the baseline, or examples it no
+  longer describes, with the example, region and values; or the goals a
+  campaign never reached;
+* `## Limits`, one line for each thing the result cannot show;
+* `## Next commands`, with the command that re-runs this one and the path of
+  `report.json` and its format, and, when allocations fell below the baseline,
+  the `accept` that tightens it.
+
+`accept`, `run`, `minimize`, `reduce-corpus` and the performance commands
+`profile`, `bench` and `cost` take the flag too;
+xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate]
+shows a bench report. Commands that already print
+data, such as `show`, `measure` and `examples`, ignore it.
+
 == Command reference
 
 [cols="2,3",options="header"]
 |===
 |Command |Behavior
 |`TARGET` or `TARGET run [CORPUS] [OPTIONS]` |Check examples and baseline, then explore, with one report.
-|`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare the baseline.
-|`TARGET accept [OPTIONS]` |Explicitly accept the complete valid allocation observations.
+|`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare its allocations with the baseline's ceilings.
+|`TARGET accept [OPTIONS]` |Record the complete valid allocation observations as ceilings, lowering accepted values; refuse to raise one without `--allow-increase`.
 |`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently.
 |`TARGET examples` |List names, revisions and input digests.
 |`TARGET show INPUT` |Display the decoded representative.
@@ -183,6 +225,8 @@ CI.
 |`TARGET retain INPUT --name NAME --output DIR` |Keep original bytes and print a source declaration.
 |`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing finding within the campaign budget.
 |`TARGET reduce-corpus INPUT OUTPUT` |Retain coverage-relevant inputs in OUTPUT.
+|`TARGET bench [WORKLOAD...] [OPTIONS]` |Measure `Bench` workloads; see xref:performance.adoc#run-a-bench[Run a bench].
+|`TARGET profile [PATH...] [OPTIONS]` |Profile CPU and allocations over examples and saved inputs; see xref:performance.adoc#profile-saved-inputs[Profile saved inputs].
 |`TARGET raw ...` |Advanced libFuzzer controls.
 |===
 
@@ -204,14 +248,16 @@ Friendly execution options include:
 |`--detailed` |Capture a detailed logical trace for replay.
 |`--no-detect-leaks` |Disable the broader invocation leak check.
 |`--allow-unreached-goals` |Report unreached goals without making the campaign inconclusive.
+|`--allow-increase` |`accept` only: also raise allocation ceilings that the observations exceed, and list them.
+|`--agent` |Print one Markdown report for a coding agent; see <<hand-the-results-to-a-coding-agent>>.
 |===
 
 Provenance options are `--source-revision`, `--roc-version`,
 `--platform-release` and `--platform-sha256`, each supplied as `--name=value`.
 See xref:quality.adoc#read-the-evidence[Read the evidence] for the report these
 options are recorded in, and
-xref:observations.adoc#allocation-ratchets[Accept an exact allocation baseline]
-for `--baseline` and `--profile`.
+xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
+for `--baseline`, `--profile` and `--allow-increase`.
 
 Minimization and corpus reduction accept `--time`, `--runs`, `--timeout` and
 `--report-dir`. They default to a 60-second campaign budget and require a positive

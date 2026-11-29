@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import pf.Arbitrary
 
 ## Persistence checker for `Dict.insert` with *refcounted* keys and values.
@@ -46,7 +47,7 @@ key_gen = Fuzz.map(Fuzz.u64_in(0, key_space - 1), |n| U64.to_u16_wrap(n))
 ## Padded well past the 24-byte small-string boundary so the key is heap
 ## allocated and therefore refcounted.
 make_key : U16 -> Str
-make_key = |n| "roc-fuzz-dict-refcount-key-${U16.to_str(n)}"
+make_key = |n| "roc-star-dict-refcount-key-${U16.to_str(n)}"
 
 make_value : U16, U8 -> List(U8)
 make_value = |n, size| {
@@ -241,7 +242,7 @@ check_alloc_invariants! = |count| {
 		match List.first($triples) {
 			Ok((k, _v1, v2)) => {
 				alias = $ad
-				$ad = Fuzz.expect_allocs_at_least!(
+				$ad = Star.expect_allocs_at_least!(
 					1,
 					|| Dict.insert($ad, k, List.concat(v2, [0])),
 				)

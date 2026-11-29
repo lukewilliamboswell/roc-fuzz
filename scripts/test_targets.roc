@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	arg_path: "https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-25-d5a4f1e",
+	roc: "nightly-2026-11-27-f79ae91",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 }
 
@@ -584,6 +584,35 @@ quality_step! = |item, work, stated| {
 		if report.baseline_status != "matched" {
 			return Err(StepFailed("baseline was not matched"))
 		}
+		ratchet!(executable, directory, wanted.outcome)?
+	}
+	Ok({})
+}
+
+## Accepted observations are ceilings. Raising every accepted peak (a leading
+## 9 makes any number larger) turns the same observations into improvements:
+## they pass, and `accept` tightens the file back to what it was.
+ratchet! = |executable, directory, outcome| {
+	first = executable.output!(["accept", "--baseline=ratchet.json", "--report-dir=ratchet-accept"], directory)?
+	if first.status != Exited(0) {
+		return Err(StepFailed("accept failed\n${tail(first)}"))
+	}
+	baseline = Path.join(directory, "ratchet.json")
+	accepted = Path.read_utf8!(baseline)?
+	key = "\"peak_live_bytes\":"
+	Path.write_utf8!(baseline, Str.join_with(accepted.split_on(key), "${key}9"))?
+	improved = executable.output!(["check", "--baseline=ratchet.json", "--report-dir=improved"], directory)?
+	if improved.status != Exited(outcome_code(outcome)) {
+		return Err(StepFailed("observations below their ceilings did not pass\n${tail(improved)}"))
+	}
+	report : { baseline_status : Str, baseline_comparison : { improved : List({ statistic : Str }), next_command : Str } }
+	report = Json.parse(Path.read_utf8!(Path.join(directory, "improved/report.json"))?)?
+	if report.baseline_status != "improved" or report.baseline_comparison.improved.is_empty() or !report.baseline_comparison.improved.all(|change| change.statistic == "peak_live_bytes") or !report.baseline_comparison.next_command.contains("accept --baseline=ratchet.json") {
+		return Err(StepFailed("observations below their ceilings were not reported as improvements"))
+	}
+	tightened = executable.output!(["accept", "--baseline=ratchet.json", "--report-dir=tightened"], directory)?
+	if tightened.status != Exited(0) or Path.read_utf8!(baseline)? != accepted {
+		return Err(StepFailed("accept did not tighten the ceilings to the observations\n${tail(tightened)}"))
 	}
 	Ok({})
 }
@@ -600,7 +629,7 @@ goal_witnesses! = |executable, directory, names| {
 	report : { format : Str, goals : { status : Str, inventory : List({ name : Str, first : { source : Str, input_path : Str } }) } }
 	report = Json.parse(Path.read_utf8!(Path.join(directory, "explored/report.json"))?)?
 	log = Path.read_utf8!(Path.join(directory, "explored/run.log"))?
-	if report.format != "roc-fuzz-quality/2" or report.goals.status != "reached" or report.goals.inventory.map(|goal| goal.name) != names {
+	if report.format != "roc-star-quality/2" or report.goals.status != "reached" or report.goals.inventory.map(|goal| goal.name) != names {
 		return Err(StepFailed("exploration reported the wrong goals"))
 	}
 	if !log.contains("Loaded 2 modules") or !log.contains(", ${names.len().to_str()} [0x") {

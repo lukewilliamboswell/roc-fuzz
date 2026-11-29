@@ -1,4 +1,4 @@
-//! Native adapter for the self-contained roc-fuzz executable.
+//! Native adapter for the self-contained roc-star executable.
 
 const std = @import("std");
 const abi = @import("roc_platform_abi.zig");
@@ -6,6 +6,12 @@ const observation = @import("observation.zig");
 const quality = @import("quality_runner.zig");
 const bookkeeping = @import("allocation_bookkeeping.zig");
 const goals = @import("goals.zig");
+const alloc_profile = @import("perf/alloc_profile.zig");
+const profile_command = @import("perf/profile_command.zig");
+const bench_command = @import("perf/bench_command.zig");
+const perf = @import("perf/search.zig");
+const perf_budget = @import("perf/budget.zig");
+const agent = @import("perf/agent.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -38,7 +44,7 @@ const max_args = 256;
 
 var roc_host: abi.RocHost = undefined;
 var host_initialized = false;
-/// The application's target, built once by `roc_fuzz_build` in `initHost`.
+/// The application's target, built once by `roc_star_build` in `initHost`.
 /// The host owns one reference for the life of the process and lends Roc one
 /// more for each call; see `heldTarget`. Everything allocated while it is
 /// built is bookkeeping, so no input and no observation sees it.
@@ -65,7 +71,7 @@ var current_input_ptr: ?[*]const u8 = null;
 var current_input_len: usize = 0;
 var friendly_run_active = false;
 var leak_detection_enabled = true;
-var artifact_directory: []const u8 = ".roc-fuzz";
+var artifact_directory: []const u8 = ".roc-star";
 /// Standalone workers report a nonzero exit; libFuzzer workers save artifacts.
 var standalone_worker = false;
 
@@ -117,7 +123,7 @@ fn initHost() void {
     // samples already includes the target. A crash here ends the process
     // before the first command runs.
     building_target = true;
-    held_target = abi.roc_fuzz_build();
+    held_target = abi.roc_star_build();
     building_target = false;
 }
 
@@ -136,16 +142,16 @@ fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
     const actual_alignment = @max(alignment, @alignOf(usize));
     const header_len = actual_alignment;
     const total = std.math.add(usize, length, header_len) catch return null;
-    var base: ?*anyopaque = null;
-    if (std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
+    var base: ?*anyopaque = large_blocks.take(total, actual_alignment);
+    if (base == null and std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
     const base_bytes: [*]u8 = @ptrCast(base.?);
     const size_ptr: *usize = @ptrFromInt(@intFromPtr(base_bytes) + header_len - @sizeOf(usize));
     size_ptr.* = metadata;
     return @ptrFromInt(@intFromPtr(base_bytes) + header_len);
 }
 
-/// Allocation counters served to the running Roc target. `Fuzz.alloc_count!`
-/// and `Fuzz.live_alloc_count!` read these, so a target can assert how many
+/// Allocation counters served to the running Roc target. `Star.alloc_count!`
+/// and `Star.live_alloc_count!` read these, so a target can assert how many
 /// allocations a region performed and whether that region left anything
 /// outstanding.
 ///
@@ -185,7 +191,7 @@ fn invalidMetric(err: anyerror) noreturn {
 }
 
 fn observationFailure(err: anyerror) noreturn {
-    writeErr("[roc-fuzz invalid observation] ");
+    writeErr("[roc-star invalid observation] ");
     writeErr(@errorName(err));
     writeErr("\n");
     finishRocFailure();
@@ -198,8 +204,57 @@ fn allocationMetadata(ptr: *anyopaque) usize {
 
 fn deallocImpl(ptr: *anyopaque, alignment: usize) void {
     const header_len = @max(alignment, @alignOf(usize));
-    std.c.free(@ptrFromInt(@intFromPtr(ptr) - header_len));
+    const base: *anyopaque = @ptrFromInt(@intFromPtr(ptr) - header_len);
+    const total = bookkeeping.length(allocationMetadata(ptr)) + header_len;
+    if (large_blocks.keep(base, total, @max(alignment, @alignOf(usize)))) return;
+    std.c.free(base);
 }
+
+/// During `bench`, freed large blocks are kept for the next run of the case
+/// instead of going back to the system. macOS maps a large allocation fresh
+/// on every request and the kernel zeroes its pages on first touch, work
+/// that the instruction counter includes: a 1 MiB `List.repeat` measured
+/// 710 k instructions per run with it, a few thousand without. Bench runs
+/// repeat the same allocations, so a block of the same size class serves
+/// the next run with its pages already resident. Other commands do not use
+/// it.
+const large_blocks = struct {
+    const min_bytes = 64 * 1024;
+    const slots = 16;
+    const max_kept_bytes = 512 * 1024 * 1024;
+    var bases: [slots]?*anyopaque = @splat(null);
+    var sizes: [slots]usize = @splat(0);
+    var aligns: [slots]usize = @splat(0);
+    var kept_bytes: usize = 0;
+
+    fn take(total: usize, alignment: usize) ?*anyopaque {
+        if (!bench_command.armed or total < min_bytes) return null;
+        for (&bases, &sizes, &aligns) |*b, *sz, al| {
+            const block = b.* orelse continue;
+            // Same alignment, and no more than a quarter larger.
+            if (al != alignment or sz.* < total or sz.* > total + total / 4) continue;
+            b.* = null;
+            kept_bytes -= sz.*;
+            // The header records the requested length; the block keeps its
+            // size for when it is kept again.
+            return block;
+        }
+        return null;
+    }
+
+    fn keep(base: *anyopaque, total: usize, alignment: usize) bool {
+        if (!bench_command.armed or total < min_bytes or kept_bytes + total > max_kept_bytes) return false;
+        for (&bases, &sizes, &aligns) |*b, *sz, *al| {
+            if (b.* != null) continue;
+            b.* = base;
+            sz.* = total;
+            al.* = alignment;
+            kept_bytes += total;
+            return true;
+        }
+        return false;
+    }
+};
 
 pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const ptr = allocImpl(length, alignment, false) orelse outOfMemory();
@@ -215,6 +270,9 @@ pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque
         checkedAdd(&g_live_alloc_count, 1);
         checkedAdd(&g_requested_bytes, length);
         engine.alloc(length) catch |err| observationFailure(err);
+        if (alloc_profile.active) alloc_profile.onAlloc(ptr, length);
+        if (perf.tracking) perf.onAlloc(length);
+        if (bench_command.measuring) bench_command.onAlloc(length);
     }
     return ptr;
 }
@@ -230,6 +288,9 @@ pub export fn roc_dealloc(ptr: *anyopaque, alignment: usize) callconv(.c) void {
         if (g_live_alloc_count == 0) invalidMetric(error.InvalidAllocation);
         g_live_alloc_count -= 1;
         checkedAdd(&g_dealloc_count, 1);
+        if (alloc_profile.active) alloc_profile.onFree(ptr);
+        if (perf.tracking) perf.onDealloc(old_length);
+        if (bench_command.measuring) bench_command.onDealloc(old_length);
     }
     deallocImpl(ptr, alignment);
 }
@@ -247,35 +308,38 @@ pub export fn roc_realloc(ptr: *anyopaque, new_length: usize, alignment: usize) 
         checkedAdd(&g_realloc_count, 1);
         checkedAdd(&g_requested_bytes, new_length);
         engine.realloc(old_length, new_length) catch |err| observationFailure(err);
+        if (perf.tracking) perf.onRealloc(old_length, new_length);
+        if (bench_command.measuring) bench_command.onRealloc(old_length, new_length);
     }
+    if (!internal and alloc_profile.active) alloc_profile.onRealloc(ptr, new_ptr, old_length, new_length);
     const copy_len = @min(old_length, new_length);
     @memcpy(@as([*]u8, @ptrCast(new_ptr))[0..copy_len], @as([*]const u8, @ptrCast(ptr))[0..copy_len]);
     deallocImpl(ptr, alignment);
     return new_ptr;
 }
 
-/// Fuzz.alloc_count! (hosted): () => U64 involves no refcounted values, so
+/// Star.alloc_count! (hosted): () => U64 involves no refcounted values, so
 /// under the hosted C ABI it takes no parameters.
 fn hostedAllocCount() callconv(.c) u64 {
     return g_alloc_count;
 }
 
-/// Fuzz.live_alloc_count! (hosted): () => U64.
+/// Star.live_alloc_count! (hosted): () => U64.
 fn hostedLiveAllocCount() callconv(.c) u64 {
     return g_live_alloc_count;
 }
 
-/// Fuzz.realloc_count! (hosted): () => U64.
+/// Star.realloc_count! (hosted): () => U64.
 fn hostedReallocCount() callconv(.c) u64 {
     return g_realloc_count;
 }
 
-/// Fuzz.dealloc_count! (hosted): () => U64.
+/// Star.dealloc_count! (hosted): () => U64.
 fn hostedDeallocCount() callconv(.c) u64 {
     return g_dealloc_count;
 }
 
-/// Fuzz.requested_bytes! (hosted): () => U64.
+/// Star.requested_bytes! (hosted): () => U64.
 fn hostedRequestedBytes() callconv(.c) u64 {
     return g_requested_bytes;
 }
@@ -290,14 +354,14 @@ fn hostedScopeStart(label: abi.RocStr) callconv(.c) u64 {
     return engine.start(copy[0..len]) catch |err| observationFailure(err);
 }
 
-fn hostedScopeFinish(id: u64) callconv(.c) abi.FuzzScope_finish {
+fn hostedScopeFinish(id: u64) callconv(.c) abi.StarScope_finish {
     if (return_box.scope != null) invalidMetric(error.UnfinishedReturnBox);
     const stats = engine.finish(id) catch |err| observationFailure(err);
     // A completed child region is an event in its parent, as a mark is.
     if (goal_tracker.count != 0 and engine.depth != 0) goal_tracker.event(engine.regionName(id));
-    var result: abi.FuzzScope_finish = undefined;
-    inline for (@typeInfo(observation.Stats).@"struct".fields) |field| {
-        @field(result, field.name) = @field(stats, field.name);
+    var result: abi.StarScope_finish = undefined;
+    inline for (@typeInfo(observation.Stats).@"struct".field_names) |name| {
+        @field(result, name) = @field(stats, name);
     }
     return result;
 }
@@ -308,7 +372,7 @@ fn hostedPrepareReturnBox() callconv(.c) void {
     return_box.prepare(id) catch |err| invalidMetric(err);
 }
 
-fn hostedScopeFinishReturn(id: u64, value: abi.RocBox) callconv(.c) abi.FuzzScope_finish_return {
+fn hostedScopeFinishReturn(id: u64, value: abi.RocBox) callconv(.c) abi.StarScope_finish_return {
     return_box.finish(id, @intFromPtr(value)) catch |err| invalidMetric(err);
     // Transfer the opaque owned box back to Roc unchanged. Its payload remains
     // alive through finish even when the caller projects only the statistics.
@@ -337,23 +401,72 @@ fn hostedForbidden(label: abi.RocStr) callconv(.c) void {
     engine.forbidden(label.asSlice()) catch |err| observationFailure(err);
 }
 
-comptime {
-    @export(&hostedScopeStart, .{ .name = "roc_fuzz_scope_start", .visibility = .hidden });
-    @export(&hostedScopeFinish, .{ .name = "roc_fuzz_scope_finish", .visibility = .hidden });
-    @export(&hostedPrepareReturnBox, .{ .name = "roc_fuzz_prepare_return_box", .visibility = .hidden });
-    @export(&hostedScopeFinishReturn, .{ .name = "roc_fuzz_scope_finish_return", .visibility = .hidden });
-    @export(&hostedMark, .{ .name = "roc_fuzz_mark", .visibility = .hidden });
-    @export(&hostedBefore, .{ .name = "roc_fuzz_before", .visibility = .hidden });
-    @export(&hostedCount, .{ .name = "roc_fuzz_count", .visibility = .hidden });
-    @export(&hostedForbidden, .{ .name = "roc_fuzz_forbidden", .visibility = .hidden });
+// The measured region of a Bench run (platform/Bench.roc). Each hook does as
+// little as it can: `start` reads the clocks last and `stop` reads them first,
+// so what lies between them is the run and the call into it.
+
+/// Bench.input! (hosted): Box(a) => Box(a). The runner hands the input back
+/// unchanged; the compiler cannot see that it does, so it cannot fold a
+/// `setup` it could evaluate at build time into `run`.
+fn hostedBenchInput(value: abi.RocBox) callconv(.c) abi.RocBox {
+    return value;
+}
+
+/// Bench.start! (hosted): () => {}.
+fn hostedBenchStart() callconv(.c) void {
+    bench_command.regionStart();
+}
+
+/// Bench.stop! (hosted): () => {}.
+fn hostedBenchStop() callconv(.c) void {
+    bench_command.regionStop();
+}
+
+/// Bench.done! (hosted): Box(a) => Box(a). Receives the run's input and result
+/// after the clocks stopped and hands them back for Roc to release, so their
+/// release is outside the measurement and the result is used.
+fn hostedBenchDone(value: abi.RocBox) callconv(.c) abi.RocBox {
+    bench_command.regionDone();
+    return value;
+}
+
+/// Bench.wants_size! (hosted): () => Bool.
+fn hostedBenchWantsSize() callconv(.c) bool {
+    return bench_command.wants_size;
+}
+
+/// Bench.size! (hosted): List(U8) => {}. The encoded sizes `measure` read.
+fn hostedBenchSize(encoded: abi.RocListWith(u8, false)) callconv(.c) void {
+    defer encoded.decref(&roc_host);
+    bench_command.reportSize(encoded.items());
 }
 
 comptime {
-    @export(&hostedAllocCount, .{ .name = "roc_fuzz_alloc_count", .visibility = .hidden });
-    @export(&hostedLiveAllocCount, .{ .name = "roc_fuzz_live_alloc_count", .visibility = .hidden });
-    @export(&hostedReallocCount, .{ .name = "roc_fuzz_realloc_count", .visibility = .hidden });
-    @export(&hostedDeallocCount, .{ .name = "roc_fuzz_dealloc_count", .visibility = .hidden });
-    @export(&hostedRequestedBytes, .{ .name = "roc_fuzz_requested_bytes", .visibility = .hidden });
+    @export(&hostedBenchInput, .{ .name = "roc_star_bench_input", .visibility = .hidden });
+    @export(&hostedBenchStart, .{ .name = "roc_star_bench_start", .visibility = .hidden });
+    @export(&hostedBenchStop, .{ .name = "roc_star_bench_stop", .visibility = .hidden });
+    @export(&hostedBenchDone, .{ .name = "roc_star_bench_done", .visibility = .hidden });
+    @export(&hostedBenchWantsSize, .{ .name = "roc_star_bench_wants_size", .visibility = .hidden });
+    @export(&hostedBenchSize, .{ .name = "roc_star_bench_size", .visibility = .hidden });
+}
+
+comptime {
+    @export(&hostedScopeStart, .{ .name = "roc_star_scope_start", .visibility = .hidden });
+    @export(&hostedScopeFinish, .{ .name = "roc_star_scope_finish", .visibility = .hidden });
+    @export(&hostedPrepareReturnBox, .{ .name = "roc_star_prepare_return_box", .visibility = .hidden });
+    @export(&hostedScopeFinishReturn, .{ .name = "roc_star_scope_finish_return", .visibility = .hidden });
+    @export(&hostedMark, .{ .name = "roc_star_mark", .visibility = .hidden });
+    @export(&hostedBefore, .{ .name = "roc_star_before", .visibility = .hidden });
+    @export(&hostedCount, .{ .name = "roc_star_count", .visibility = .hidden });
+    @export(&hostedForbidden, .{ .name = "roc_star_forbidden", .visibility = .hidden });
+}
+
+comptime {
+    @export(&hostedAllocCount, .{ .name = "roc_star_alloc_count", .visibility = .hidden });
+    @export(&hostedLiveAllocCount, .{ .name = "roc_star_live_alloc_count", .visibility = .hidden });
+    @export(&hostedReallocCount, .{ .name = "roc_star_realloc_count", .visibility = .hidden });
+    @export(&hostedDeallocCount, .{ .name = "roc_star_dealloc_count", .visibility = .hidden });
+    @export(&hostedRequestedBytes, .{ .name = "roc_star_requested_bytes", .visibility = .hidden });
 }
 
 pub export fn roc_dbg(bytes: [*]const u8, len: usize) callconv(.c) void {
@@ -401,6 +514,9 @@ fn printFailureSuggestions() void {
     var artifact_buffer: [4096]u8 = undefined;
     const artifact = std.fmt.bufPrint(&artifact_buffer, "{s}/crash-{s}", .{ artifact_directory, &digest_hex }) catch return;
 
+    // A budget given on the command line must be given again to reproduce.
+    var budget_buffer: [1024]u8 = undefined;
+    const budget_flags = perf.replayFlags(&budget_buffer);
     writeErr("\nNext steps:\n  ");
     writeErr(executable_name);
     writeErr(" show ");
@@ -409,14 +525,31 @@ fn printFailureSuggestions() void {
     writeErr(executable_name);
     writeErr(" replay ");
     writeErr(artifact);
+    writeErr(budget_flags);
     writeErr("\n  ");
     writeErr(executable_name);
     writeErr(" minimize ");
     writeErr(artifact);
-    writeErr(" .roc-fuzz/minimized-crash\n\n");
+    writeErr(" .roc-star/minimized-crash");
+    writeErr(budget_flags);
+    writeErr("\n\n");
 }
 
 fn finishRocFailure() noreturn {
+    perf.flushWitnesses();
+    if (bench_command.current_case) |name| {
+        // A bench case runs in a process of its own; the bench marks the
+        // case failed and goes on.
+        writeErr("[roc-star bench] the case that failed: ");
+        writeErr(name);
+        writeErr(if (bench_command.measuring) " (in run)\n" else " (in setup)\n");
+        std.c._exit(1);
+    }
+    if (profile_command.current_name) |name| {
+        writeErr("[roc-star profile] the input that failed: ");
+        writeErr(name);
+        writeErr("\n");
+    }
     // A single-input worker runs outside libFuzzer. The supervisor owns its
     // original bytes and observation storage, including on a fatal exit.
     if (standalone_worker) std.c._exit(1);
@@ -438,17 +571,17 @@ fn makeInput(bytes: []const u8) abi.RocListWith(u8, false) {
 }
 
 fn printName() void {
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     writeOut(name.asSlice());
     name.decref(&roc_host);
 }
 
 fn prepareExamples(allocator: std.mem.Allocator) ![]const quality.Example {
-    const count = abi.roc_fuzz_example_count(heldTarget(), selected_target);
+    const count = abi.roc_star_example_count(heldTarget(), selected_target);
     if (count > 4096) return error.TooManyExamples;
     const examples = try allocator.alloc(quality.Example, @intCast(count));
     for (examples, 0..) |*example, index| {
-        const prepared = abi.roc_fuzz_example(heldTarget(), selected_target, @intCast(index));
+        const prepared = abi.roc_star_example(heldTarget(), selected_target, @intCast(index));
         defer prepared.decref(&roc_host);
         if (prepared.bytes.items().len > max_input_len) return error.ExampleTooLarge;
         example.* = .{
@@ -464,9 +597,41 @@ fn prepareExamples(allocator: std.mem.Allocator) ![]const quality.Example {
 fn loadGoals() void {
     if (goals_loaded) return;
     goals_loaded = true;
-    const names = abi.roc_fuzz_goals(heldTarget(), selected_target);
+    const names = abi.roc_star_goals(heldTarget(), selected_target);
     defer names.deinit(&roc_host);
-    for (names.items()) |name| _ = goal_tracker.declare(name.asSlice()) catch |err| goalInventoryError(err, name.asSlice());
+    for (names.items()) |name| {
+        _ = goal_tracker.declare(name.asSlice()) catch |err| goalInventoryError(err, name.asSlice());
+    }
+    loadBudgets();
+    perf.refresh();
+}
+
+/// The budgets `Target.with_budget` declared for the selected target.
+fn loadBudgets() void {
+    const declared = abi.roc_star_budgets(heldTarget(), selected_target);
+    defer declared.decref(&roc_host);
+    for (declared.items()) |b| {
+        const Tag = @TypeOf(b.tag);
+        const metric: perf_budget.Metric, const per_byte: bool = switch (b.tag) {
+            Tag.MaxInstructions => .{ .instructions, false },
+            Tag.MaxInstructionsPerByte => .{ .instructions, true },
+            Tag.MaxAllocs => .{ .allocs, false },
+            Tag.MaxAllocsPerByte => .{ .allocs, true },
+            Tag.MaxAllocBytes => .{ .alloc_bytes, false },
+            Tag.MaxAllocBytesPerByte => .{ .alloc_bytes, true },
+            Tag.MaxPeakLiveBytes => .{ .peak_live_bytes, false },
+            Tag.MaxReallocMovedBytes => .{ .realloc_moved_bytes, false },
+            Tag.MaxStackBytes => .{ .stack_bytes, false },
+        };
+        // Every payload is the U64 limit.
+        const limit = b.payload_max_instructions();
+        perf_budget.addDeclared(metric, per_byte, limit) catch |err| {
+            writeErr("roc-star: invalid budgets declared by Target.with_budget: ");
+            writeErr(@errorName(err));
+            writeErr("\n");
+            std.c._exit(2);
+        };
+    }
 }
 
 fn goalInventoryError(err: goals.Error, name: []const u8) noreturn {
@@ -507,7 +672,7 @@ fn registerGoalCoverage() void {
 }
 
 fn showInput(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    const shown = abi.roc_fuzz_show(heldTarget(), selected_target, makeInput(input));
+    const shown = abi.roc_star_show(heldTarget(), selected_target, makeInput(input));
     defer shown.decref(&roc_host);
     return allocator.dupe(u8, shown.asSlice());
 }
@@ -540,10 +705,12 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
     quality.healthObservationReady();
     const live_before = physical_live_allocs;
     const bytes_before = physical_live_bytes;
-    const status = abi.roc_fuzz_run(heldTarget(), selected_target, makeInput(input));
+    const measured = runInput(input);
+    const status = measured.status;
     if (quality.workerLeakDetection() and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
         reportLeak(physical_live_allocs -| live_before);
     }
+    if (status == 0) perf.enforce(input, measured.costs);
     quality.healthFinish(status == 0);
     // Only a kept input reaches a goal: a rejected one is outside the domain.
     const reached = try allocator.alloc([]const u8, if (status == 0) goal_tracker.reached().len else 0);
@@ -560,8 +727,188 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
     };
 }
 
+/// One call into Roc, measured when a budget or search asked for costs.
+fn runInput(input: []const u8) perf.Measured {
+    if (!perf.enabled) return .{ .status = abi.roc_star_run(heldTarget(), selected_target, makeInput(input)), .costs = .{} };
+    return perf.measuredRun(makeInput(input));
+}
+
+fn perfRunRoc(list: abi.RocListWith(u8, false)) u8 {
+    return abi.roc_star_run(heldTarget(), selected_target, list);
+}
+
+fn perfTargetName(buffer: []u8) []const u8 {
+    const name = abi.roc_star_name(heldTarget(), selected_target);
+    defer name.decref(&roc_host);
+    const len = @min(name.asSlice().len, buffer.len);
+    @memcpy(buffer[0..len], name.asSlice()[0..len]);
+    return buffer[0..len];
+}
+
+fn profileReset() void {
+    engine.reset(engine.live_allocs, engine.live_bytes);
+    goal_tracker.begin();
+}
+
+fn profileCounters() profile_command.Counters {
+    return .{ .allocs = g_alloc_count, .requested_bytes = g_requested_bytes };
+}
+
+/// `TARGET profile ...` runs in this process without libFuzzer or quality
+/// workers; see src/perf/profile_command.zig.
+fn dispatchProfile(argc: *c_int, argv: *[*][*:0]u8) void {
+    if (argc.* < 2 or !std.mem.eql(u8, std.mem.span(argv.*[1]), "profile")) return;
+    const name = abi.roc_star_name(heldTarget(), selected_target);
+    var buffer: [1024]u8 = undefined;
+    const len = @min(name.asSlice().len, buffer.len);
+    @memcpy(buffer[0..len], name.asSlice()[0..len]);
+    name.decref(&roc_host);
+    profile_command.run(@intCast(argc.*), argv.*, .{
+        .target_name = buffer[0..len],
+        .selected = selected_target,
+        .held_target = &heldTarget,
+        .reset = &profileReset,
+        .make_input = &makeInput,
+        .examples = &prepareExamples,
+        .counters = &profileCounters,
+        .show = &showInput,
+    });
+}
+
+/// The bench kind of a suite member, from its `kind` field; null for a
+/// property.
+fn benchKind(index: u64) ?bench_command.Kind {
+    return switch (abi.roc_star_kind(heldTarget(), index)) {
+        .property => null,
+        .workload => .workload,
+        .scenario => .scenario,
+    };
+}
+
+fn benchTargetCount() u64 {
+    return abi.roc_star_target_count(heldTarget());
+}
+
+fn benchName(allocator: std.mem.Allocator, index: u64) []const u8 {
+    const name = abi.roc_star_name(heldTarget(), index);
+    defer name.decref(&roc_host);
+    return allocator.dupe(u8, name.asSlice()) catch outOfMemory();
+}
+
+/// A workload's plan: its encoded cases, its growth ceiling and what its
+/// growth is fitted against, copied out of Roc.
+fn benchPlan(allocator: std.mem.Allocator, index: u64) bench_command.Plan {
+    const plan = abi.roc_star_plan(heldTarget(), index);
+    defer plan.decref(&roc_host);
+    const cases = allocator.alloc([]const u8, plan.cases.items().len) catch outOfMemory();
+    for (plan.cases.items(), 0..) |case, i| {
+        cases[i] = allocator.dupe(u8, case.items()) catch outOfMemory();
+    }
+    const G = @TypeOf(plan.max_growth.tag);
+    const ceiling: ?bench_command.Ceiling = switch (plan.max_growth.tag) {
+        G.Unlimited => null,
+        G.Constant => .{ .shape = .constant },
+        G.Logarithmic => .{ .shape = .logarithmic },
+        G.Linear => .{ .shape = .linear },
+        G.NLogN => .{ .shape = .n_log_n },
+        G.Quadratic => .{ .shape = .quadratic },
+        G.Cubic => .{ .shape = .cubic },
+        G.Power => .{ .shape = .power, .power = plan.max_growth.payload_power() },
+        G.Exponential => .{ .shape = .exponential },
+    };
+    const M = @TypeOf(plan.measure);
+    return .{ .cases = cases, .max_growth = ceiling, .measure = switch (plan.measure) {
+        M.case => .case,
+        M.input => .input,
+        M.output => .output,
+    } };
+}
+
+/// One run of an empty workload through the same measured region.
+fn benchFloorRun() void {
+    _ = abi.roc_star_bench_floor();
+}
+
+/// `TARGET bench ...` runs before target selection: it runs every workload
+/// of a suite, or the ones named (`--target=NAME` names one too).
+fn dispatchBench(argc: *c_int, argv: *[*][*:0]u8) void {
+    const count: usize = @intCast(argc.*);
+    if (count < 2) return;
+    var at: usize = 1;
+    while (at < count and std.mem.startsWith(u8, std.mem.span(argv.*[at]), "--target=")) at += 1;
+    if (at >= count or !std.mem.eql(u8, std.mem.span(argv.*[at]), "bench")) return;
+    // Put the command first; selectors before it become workload names.
+    var i = at;
+    while (i > 1) : (i -= 1) {
+        const tmp = argv.*[i];
+        argv.*[i] = argv.*[i - 1];
+        argv.*[i - 1] = tmp;
+    }
+    bench_command.run(count, argv.*, .{
+        .target_count = &benchTargetCount,
+        .name = &benchName,
+        .kind = &benchKind,
+        .plan = &benchPlan,
+        .floor_run = &benchFloorRun,
+        .held_target = &heldTarget,
+        .reset = &profileReset,
+        .make_input = &makeInput,
+    });
+}
+
+/// Correctness commands skip a Bench workload: it has no property to check.
+/// A campaign command (run, check, accept, explore) succeeds without running
+/// anything, so a loop over a suite's members keeps working; an input
+/// command refuses.
+fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
+    const command: []const u8 = if (argc >= 2) std.mem.span(argv[1]) else return;
+    const kind = benchKind(selected_target) orelse return;
+    const allowed = [_][]const u8{ "examples", "show", "help", "--help", "-h" };
+    for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
+    // A command's own help is printed whatever the target.
+    for (2..@as(usize, @intCast(argc))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    }
+    // libFuzzer worker protocol and raw flags are never a user's command.
+    if (std.mem.startsWith(u8, command, "__") or (std.mem.startsWith(u8, command, "-") and !std.mem.startsWith(u8, command, "--"))) return;
+    const name = std.mem.sliceTo(&selected_name, 0);
+    const campaign = [_][]const u8{ "run", "check", "accept", "explore" };
+    var is_campaign = false;
+    for (campaign) |c| if (std.mem.eql(u8, command, c)) {
+        is_campaign = true;
+    };
+    if (std.mem.startsWith(u8, command, "--")) is_campaign = true;
+    var buffer: [2048]u8 = undefined;
+    const message = std.fmt.bufPrint(&buffer, "{s}: skipped {s}: it is a bench {s}, not a fuzz target; measure it with: {s} bench '{s}'\n", .{
+        command,
+        name,
+        @tagName(kind),
+        executable_name,
+        name,
+    }) catch "skipped a bench workload\n";
+    if (agent.enabled) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        var doc = agent.Doc.init(arena.allocator());
+        const a = arena.allocator();
+        doc.p("# roc-star {s}: {s}\n", .{ command, name });
+        doc.p("verdict: skipped (exit {d}): {s} is a bench {s}, not a fuzz target; nothing was checked\n", .{ @as(u8, if (is_campaign) 0 else 2), agent.shellWord(a, name), @tagName(kind) });
+        doc.section("Next commands");
+        const bench = std.fmt.allocPrint(a, "{s} bench {s} --agent", .{ agent.shellWord(a, executable_name), agent.shellWord(a, name) }) catch "";
+        doc.command("measure it", bench);
+        doc.emit();
+        std.c._exit(if (is_campaign) 0 else 2);
+    }
+    if (is_campaign) {
+        writeOut(message);
+        std.c._exit(0);
+    }
+    writeErr(message);
+    std.c._exit(2);
+}
+
 fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     var buffer: [1024]u8 = undefined;
     const len = name.asSlice().len;
     if (len > buffer.len) {
@@ -589,13 +936,13 @@ fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
 }
 
 fn printHelp() void {
-    writeOut("roc-fuzz: pure quality checks for ");
+    writeOut("roc-star: pure quality checks for ");
     printName();
     writeOut(
         \\
         \\  TARGET [run] [CORPUS] [OPTION...]  check examples and baseline, then explore
         \\  TARGET check [OPTION...]           check each declared example once
-        \\  TARGET accept [OPTION...]          explicitly accept exact allocation observations
+        \\  TARGET accept [OPTION...]          accept allocation observations as ceilings; lowers them only
         \\  TARGET explore [CORPUS] [OPTION...] explore with coverage feedback
         \\  TARGET examples                    list declared examples
         \\  TARGET show INPUT                  render a decoded representative
@@ -604,7 +951,27 @@ fn printHelp() void {
         \\  TARGET retain INPUT --name NAME --output DIR  preserve original witness
         \\  TARGET minimize INPUT OUTPUT [OPTIONS] minimize within the campaign budget
         \\  TARGET reduce-corpus INPUT OUTPUT  retain a coverage corpus
+        \\  TARGET profile [PATH...] [--time=SECONDS] [--iterations=N] [--output=DIR] [--interval-us=N] [--serve]
+        \\                                     profile CPU, allocations and coverage over examples and a corpus
+        \\  TARGET cost [PATH...] [--runs=N]   measure the cost of saved inputs (default .roc-star/worst)
+        \\  TARGET bench [WORKLOAD...] [--time=SECONDS] [--sizes=...] [--list] [--fail-on=...] [--output=DIR] [--serve]
+        \\                                     measure Bench workloads: per-case statistics, profiles, growth;
+        \\                                     exit 1 when a cost grows faster than its declared max_growth
+        \\                                     (profile, bench --serve [--port=N] [--no-open]: then serve the
+        \\                                     interactive report on 127.0.0.1; bench re-runs workloads from it)
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls
+        \\
+        \\Performance (worst-case search and budgets; a --fuzz build):
+        \\  --maximize=METRIC[,METRIC...]  explore/run: hunt for the most expensive input; METRIC is
+        \\                      instructions, allocs, alloc-bytes, peak-live-bytes, realloc-moved-bytes,
+        \\                      stack-bytes or ns, optionally METRIC-per-byte, or all
+        \\  --per-byte          also maximize each metric per input byte
+        \\  --worst-dir=DIR     where the worst input per metric is kept (default: .roc-star/worst)
+        \\  --cost-feedback=off record the worst inputs without steering the search by cost
+        \\  --max-METRIC=N, --max-METRIC-per-byte=N  fail any kept input that costs more
+        \\  --per-byte-floor=N  per-byte costs divide by at least N bytes (default: 32)
+        \\  --max-growth=METRIC:EXPONENT  explore: fail if the worst input of each size grows faster
+        \\  --keep-cost=METRIC[:PERCENT]  minimize: keep at least PERCENT (default 90) of the cost
         \\
         \\  --target=NAME       select one property from a suite
         \\  --list-targets      list independently selectable properties
@@ -620,7 +987,11 @@ fn printHelp() void {
         \\  --seed=NUMBER       exploration seed
         \\  --no-detect-leaks   disable the invocation leak check
         \\  --allow-unreached-goals  report unreached goals without failing the run
+        \\  --allow-increase    accept: also raise allocation ceilings the observations exceed
         \\  --detailed          record bounded logical traces
+        \\  --agent             print one compact Markdown report on stdout for a coding agent, for
+        \\                      check, accept, run, explore, replay, minimize, reduce-corpus, profile,
+        \\                      bench and cost (also ROC_STAR_AGENT=1); files and exit codes do not change
         \\
     );
 }
@@ -644,7 +1015,7 @@ fn pushArg(count: *usize, value: [*:0]u8) void {
 }
 
 fn pushTranslatedArg(count: *usize, buffer: []u8, native_prefix: []const u8, value: []const u8) void {
-    const translated = std.fmt.bufPrintZ(buffer, "{s}{s}", .{ native_prefix, value }) catch {
+    const translated = std.mem.printSentinel(buffer, "{s}{s}", .{ native_prefix, value }, 0) catch {
         writeErr("command-line option is too long\n");
         std.c._exit(2);
     };
@@ -658,7 +1029,7 @@ fn pushCommonFuzzArgs(count: *usize, directory: []const u8) void {
         std.c._exit(2);
     };
     const separator = if (std.mem.endsWith(u8, directory, "/")) "" else "/";
-    const artifact_prefix = std.fmt.bufPrintZ(&artifact_prefix_arg, "-artifact_prefix={s}{s}", .{ directory, separator }) catch {
+    const artifact_prefix = std.mem.printSentinel(&artifact_prefix_arg, "-artifact_prefix={s}{s}", .{ directory, separator }, 0) catch {
         writeErr("artifact directory path is too long\n");
         std.c._exit(2);
     };
@@ -686,12 +1057,13 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
     if (std.mem.eql(u8, command, "explore")) {
         var next: usize = 2;
         var has_bound = false;
+        var has_max_len = false;
         var using_default_corpus = false;
         if (next < original_count and !std.mem.startsWith(u8, std.mem.span(original[next]), "-")) {
             pushArg(&count, original[next]);
             next += 1;
         } else {
-            pushArg(&count, mutableLiteral(".roc-fuzz/corpus"));
+            pushArg(&count, mutableLiteral(".roc-star/corpus"));
             using_default_corpus = true;
         }
         while (next < original_count) : (next += 1) {
@@ -703,6 +1075,7 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
                 has_bound = true;
                 pushTranslatedArg(&count, &time_arg, "-max_total_time=", arg[7..]);
             } else if (std.mem.startsWith(u8, arg, "--max-input-size=")) {
+                has_max_len = true;
                 pushTranslatedArg(&count, &max_input_size_arg, "-max_len=", arg[17..]);
             } else if (std.mem.startsWith(u8, arg, "--memory-limit=")) {
                 pushTranslatedArg(&count, &memory_limit_arg, "-rss_limit_mb=", arg[15..]);
@@ -735,11 +1108,15 @@ fn translateFriendlyArgs(argc: *c_int, argv_ptr: *[*][*:0]u8) void {
             }
         }
         if (using_default_corpus) {
-            _ = std.c.mkdir(".roc-fuzz", 0o755);
-            _ = std.c.mkdir(".roc-fuzz/corpus", 0o755);
+            _ = std.c.mkdir(".roc-star", 0o755);
+            _ = std.c.mkdir(".roc-star/corpus", 0o755);
         }
         pushCommonFuzzArgs(&count, artifact_directory);
         if (!has_bound) pushArg(&count, mutableLiteral("-max_total_time=60"));
+        // A worst-case search with a size bound looks for the worst input of
+        // that size from the start, rather than letting libFuzzer grow the
+        // length slowly (which it delays while new inputs keep being kept).
+        if (has_max_len and perf.maximizing()) pushArg(&count, mutableLiteral("-len_control=0"));
         friendly_run_active = true;
         setTranslatedArgs(argc, argv_ptr, count);
         return;
@@ -765,8 +1142,11 @@ fn selectionError(message: []const u8) noreturn {
 
 fn listTargets(count: u64) void {
     for (0..@intCast(count)) |index| {
-        const name = abi.roc_fuzz_name(heldTarget(), @intCast(index));
+        const name = abi.roc_star_name(heldTarget(), @intCast(index));
         writeOut(name.asSlice());
+        // Only workloads carry a kind, so the names of other targets read
+        // as before.
+        if (benchKind(@intCast(index))) |kind| writeOut(if (kind == .workload) "\tbench workload" else "\tbench scenario");
         writeOut("\n");
         name.decref(&roc_host);
     }
@@ -776,7 +1156,7 @@ fn listTargets(count: u64) void {
 // The inherited name keeps the same property selected across supervisor,
 // replay, minimization and raw libFuzzer exec workers.
 fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
-    const count = abi.roc_fuzz_target_count(heldTarget());
+    const count = abi.roc_star_target_count(heldTarget());
     if (count == 0 or count > 4096) selectionError("invalid fuzz target inventory");
     var requested: ?[]const u8 = null;
     var list = false;
@@ -806,7 +1186,29 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         std.c._exit(0);
     }
     if (requested == null) {
-        if (getenv("ROC_FUZZ_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
+        if (getenv("ROC_STAR_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
+    }
+    // A suite of one property and some Bench workloads selects the property:
+    // the workloads are measured with `bench`, never checked.
+    if (requested == null and count > 1) {
+        var only: ?u64 = null;
+        var properties: usize = 0;
+        for (0..@intCast(count)) |index| {
+            if (benchKind(@intCast(index)) != null) continue;
+            properties += 1;
+            only = @intCast(index);
+        }
+        if (properties == 0 and output >= 2 and !std.mem.startsWith(u8, std.mem.span(argv.*[1]), "-")) {
+            writeOut("nothing to check: every member of this suite is a Bench workload; measure them with ");
+            writeOut(executable_name);
+            writeOut(" bench\n");
+            std.c._exit(0);
+        }
+        if (properties == 1) {
+            const name = abi.roc_star_name(heldTarget(), only.?);
+            defer name.decref(&roc_host);
+            requested = std.heap.c_allocator.dupe(u8, name.asSlice()) catch null;
+        }
     }
     if (requested == null and count > 1) {
         if (output == 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "--help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "-h"))) {
@@ -820,7 +1222,7 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (requested) |wanted| {
         var found = false;
         for (0..@intCast(count)) |index| {
-            const name = abi.roc_fuzz_name(heldTarget(), @intCast(index));
+            const name = abi.roc_star_name(heldTarget(), @intCast(index));
             defer name.decref(&roc_host);
             if (std.mem.eql(u8, wanted, name.asSlice())) {
                 if (found) selectionError("ambiguous fuzz target name");
@@ -830,26 +1232,52 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         }
         if (!found) selectionError("unknown fuzz target name");
     }
-    const name = abi.roc_fuzz_name(heldTarget(), selected_target);
+    const name = abi.roc_star_name(heldTarget(), selected_target);
     defer name.decref(&roc_host);
     if (name.asSlice().len > selected_name.len - 1) selectionError("fuzz target name is too long");
     @memcpy(selected_name[0..name.asSlice().len], name.asSlice());
     selected_name[name.asSlice().len] = 0;
     const argument = std.fmt.bufPrint(&target_argument, "--target={s}", .{name.asSlice()}) catch selectionError("fuzz target name is too long");
     quality.setTargetArgument(argument);
-    if (setenv("ROC_FUZZ_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
+    quality.setSelectorNeeded(count > 1);
+    if (setenv("ROC_STAR_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
 }
 
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
+    agent.configure(argc, argv);
+    quality.setDisplayExecutable(executable_name);
     initHost();
+    dispatchBench(argc, argv);
     selectTarget(argc, argv);
+    skipBenchTargets(argc.*, argv.*);
+    perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
+    perf.configure(argc, argv);
+    dispatchProfile(argc, argv);
+    if (perf.enabled or (argc.* >= 2 and std.mem.eql(u8, std.mem.span(argv.*[1]), "cost"))) {
+        loadGoals();
+        perf.costCommand(argc.*, argv.*);
+        perf.prepareKeepCost(argc.*, argv.*);
+        // Agent output has no progress lines: the search reports into the log.
+        if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
+    }
+    quality.setPerformanceArguments(perf.forwardedArguments());
+    // `TARGET run --help` and the like: the commands share one help.
+    const raw_command = argc.* >= 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "raw") or std.mem.startsWith(u8, std.mem.span(argv.*[1]), "__"));
+    if (!raw_command) for (2..@as(usize, @intCast(argc.*))) |i| {
+        const arg = std.mem.span(argv.*[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printHelp();
+            std.c._exit(0);
+        }
+    };
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.
     loadGoals();
     quality.healthGoalInventory(goal_tracker.count);
     registerGoalCoverage();
+    if (friendly_run_active and argc.* >= 2) perf.startSearch(std.mem.span(argv.*[1]));
     return 0;
 }
 
@@ -868,14 +1296,21 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     quality.healthObservationReady();
     const live_before = physical_live_allocs;
     const bytes_before = physical_live_bytes;
-    const status = abi.roc_fuzz_run(heldTarget(), selected_target, makeInput(input));
+    const measured = runInput(input);
+    const status = measured.status;
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
         reportLeak(physical_live_allocs -| live_before);
     }
     quality.healthFinish(status == 0);
     if (!engine.complete() or !engine.trace_rules_passed or (status == 0 and engine.region_count == 0)) {
-        writeErr("[roc-fuzz observation failure] invalid metrics, unfinished region or trace rule violation\n");
+        writeErr("[roc-star observation failure] invalid metrics, unfinished region or trace rule violation\n");
         finishRocFailure();
+    }
+    // A budget is judged, and a cost high-water mark recorded, only for a
+    // kept input, as a goal is reached only by one.
+    if (status == 0 and perf.enabled) {
+        perf.enforce(input, measured.costs);
+        perf.observe(input, measured.costs);
     }
     // Only a kept input reaches a goal. Its counters stay set until the next
     // input, which is when libFuzzer reads them.
@@ -889,9 +1324,9 @@ fn reportLeak(leaked: u64) void {
     var buffer: [128]u8 = undefined;
     const message = std.fmt.bufPrint(
         &buffer,
-        "[roc-fuzz leak] {d} allocation(s) from this input were never freed\n",
+        "[roc-star leak] {d} allocation(s) from this input were never freed\n",
         .{leaked},
-    ) catch "[roc-fuzz leak] allocations from this input were never freed\n";
+    ) catch "[roc-star leak] allocations from this input were never freed\n";
     writeErr(message);
     finishRocFailure();
 }

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import pf.Arbitrary
 
 ## Differential model checker for the Dict builtin surface, including the
@@ -314,7 +315,7 @@ check_alloc_invariants! = |count| {
 		# Alias the dict, then confirm the next insert copies instead of
 		# mutating the shared backing store.
 		alias = $ad
-		$ad = Fuzz.expect_allocs_at_least!(
+		$ad = Star.expect_allocs_at_least!(
 			1,
 			|| Dict.insert($ad, U64.to_u8_wrap(0), 255),
 		)

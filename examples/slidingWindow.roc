@@ -1,7 +1,8 @@
-app [target] { fuzz: platform "../platform/main.roc" }
+app [target] { star: platform "../platform/main.roc" }
 
-import fuzz.Fuzz
-import fuzz.Solve
+import star.Fuzz
+import star.Star
+import star.Solve
 
 ## A sliding-window link counts messages in `U64`s but puts only the low 16
 ## bits of each count on the wire. The receiver works out from two wire
@@ -16,8 +17,8 @@ outstanding = |acked, sent| sent.minus_wrap(acked)
 ## million, so the solver chooses 20 bits per count, not 64.
 Progress(n) : { acked : n, got : n, sent : n }
 
-unknowns : Solve.Vars(Progress(Solve.Uint))
-unknowns = { acked: Solve.u64_in(0, 999_999), got: Solve.u64_in(0, 999_999), sent: Solve.u64_in(0, 999_999) }.Solve
+free_variables : Solve.Vars(Progress(Solve.Uint))
+free_variables = { acked: Solve.u64_in(0, 999_999), got: Solve.u64_in(0, 999_999), sent: Solve.u64_in(0, 999_999) }.Solve
 
 in_flight : Progress(Solve.Uint) -> Solve.Claim
 in_flight = |v| Solve.all([v.acked.lte(v.got), v.got.lte(v.sent), v.sent.lte(v.acked + 8)])
@@ -32,7 +33,7 @@ crossing = |v| (v.sent % 65_536).lt(v.acked % 65_536)
 ## file is compiled. A claim prepared inside `test` would be prepared again
 ## for every input.
 ready : Try(Solve.Prepared(Progress(Solve.Uint)), Solve.Problem)
-ready = Solve.prepare_with(unknowns, in_flight, |v| [crossing(v)])
+ready = Solve.prepare_with(free_variables, in_flight, |v| [crossing(v)])
 
 ## What the fuzzer chooses: three numbers the solver steers towards, and
 ## whether to ask for a state that crosses the wrap.
@@ -57,7 +58,7 @@ state = |proposal| {
 ## `sent - acked` on the `U16`s, `outstanding` crashes on the first state that
 ## crosses the wrap.
 ##
-## Each input costs a solver query. On an Apple Silicon Mac this target runs
+## Each input costs a question to the solver. On an Apple Silicon Mac this target runs
 ## about 200 inputs a second, where a target with a generator written by hand
 ## runs thousands. That is the price of stating the rules once, as a claim.
 test! : Proposal => Fuzz.Outcome
@@ -67,7 +68,7 @@ test! = |proposal| match state(proposal) {
 			crash "the solver returned a state that breaks the rules"
 		}
 		if sent % 65_536 < acked % 65_536 {
-			Fuzz.mark!("window crosses the wrap")
+			Star.mark!("window crosses the wrap")
 		}
 		if outstanding(acked.to_u16_wrap(), sent.to_u16_wrap()).to_u64() != sent - acked {
 			crash "the receiver miscounted the messages in flight"

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Item : { key : U64, position : U64 }
 
@@ -127,7 +128,7 @@ test! = |input| {
 	}
 
 	items = build(input)
-	sorted = Fuzz.expect_allocs_at_most!(5, || List.sort_by(items, |item| item.key))
+	sorted = Star.expect_allocs_at_most!(5, || List.sort_by(items, |item| item.key))
 	check_stable_sort(items, sorted)
 	Fuzz.keep
 }

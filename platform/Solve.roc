@@ -1,9 +1,10 @@
-## Proofs and counterexamples about fixed-width integers. Describe some
-## numbers not yet chosen, state a claim about them, and ask either for values
-## that make the claim true or for a proof that it holds for every value.
+## Proofs and counterexamples about fixed-width integers. Declare some free
+## variables, numbers not yet chosen, state a claim about them, and ask either
+## for values that make the claim true or for a proof that it holds for every
+## value.
 ##
 ## ```roc
-## import fuzz.Solve
+## import star.Solve
 ##
 ## ## The usual midpoint. Is it always between its bounds?
 ## expect Solve.prove(
@@ -19,11 +20,11 @@
 ## overflows on `lo = 1, hi = 255`. Written as `v.lo + (v.hi - v.lo) // 2` the
 ## same claim is `Proved`.
 ##
-## ## Unknowns, terms and claims
+## ## Free variables, terms and claims
 ##
-## `{ lo: Solve.u8, hi: Solve.u8 }.Solve` declares two unknowns. Inside the
-## claim each one is a `Uint`: a term standing for a number not yet chosen. A
-## claim is a `Claim`: a fact about such numbers.
+## `{ lo: Solve.u8, hi: Solve.u8 }.Solve` declares two free variables. Inside
+## the claim each one is a `Uint`: a term standing for a number not yet
+## chosen. A claim is a `Claim`: a statement about such numbers for the solver.
 ##
 ## `+ - * // %` and number literals work on a `Uint` as they do on a `U8`.
 ## Comparisons are methods (`eq`, `neq`, `lt`, `lte`, `gt`, `gte`) because
@@ -43,7 +44,8 @@
 ## - `+`, `-` and `*` crash on overflow, and `//` and `%` crash on a zero
 ##   divisor, exactly as Roc's unsigned integers do. The `_wrap` forms wrap
 ##   around instead, and the `_overflows` forms ask whether the crash would
-##   happen.
+##   happen. This follows Roc: in hardware and embedded C an overflow wraps
+##   or truncates silently, so model such code with the `_wrap` forms.
 ## - A `Uint` is a row of bits, and the forms above read it as an unsigned
 ##   number. The `_signed` forms (`lt_signed`, `plus_signed`,
 ##   `plus_overflows_signed`, `to_width_signed`, ...) read the same bits as a
@@ -78,9 +80,9 @@
 ## terms that sharing exists to avoid walking. With a thousand shared terms
 ## the chance is about one in 10^13.
 ##
-## ## How long a query runs
+## ## How long a question takes
 ##
-## Every search has a budget, counted in conflicts: the dead ends the solver
+## Every question has a budget, counted in conflicts: the dead ends the solver
 ## meets and learns from. Conflicts are the solver's own unit of work. They
 ## do not depend on the machine or the build, so a question that fits a
 ## budget once fits it every time, and a budget is not a timeout.
@@ -90,8 +92,8 @@
 ##   nothing about the claim, only what was spent.
 ## - `find`, `find_near`, `prove` and `enumerate` use `default_budget`, a
 ##   million conflicts, and report running out as `Err(GaveUp(effort))`.
-## - A search that ends inside its budget is the same search whatever the
-##   budget was, so a larger budget never changes an answer.
+## - A question the solver settles inside its budget is settled the same way
+##   whatever the budget was, so a larger budget never changes an answer.
 ##
 ## Multiplication is where questions get hard: proving `a * b == b * a` takes
 ## about a thousand conflicts at 5 bits, about 900,000 at 10 bits, and more
@@ -110,9 +112,9 @@
 ## Every set of values this module returns has been run through a plain
 ## evaluator of terms before it is returned, so `Found`, `Refuted` and
 ## `Crashes` never depend on the solver being right. `Proved` and `None` do:
-## they say the solver found nothing. `GaveUp` claims nothing. roc-fuzz's own
+## they say the solver found nothing. `GaveUp` claims nothing. roc-star's own
 ## tests compare the solver with brute-force enumeration at small widths: the
-## verdicts, the order `find_near` promises, the answers under a budget, and
+## answers, the order `find_near` promises, the answers under a budget, and
 ## shared terms against the same terms written out.
 import Term
 import Engine
@@ -121,8 +123,8 @@ Solve := [].{
 
 	## A number not yet chosen, or a term built from such numbers: a row of
 	## bits of a fixed width, read as an unsigned number except by the
-	## `_signed` forms. Unknowns come from declarations like `Solve.u32`, and
-	## known numbers from literals and the `from_` functions.
+	## `_signed` forms. Free variables come from declarations like
+	## `Solve.u32`, and known numbers from literals and the `from_` functions.
 	##
 	## ```roc
 	## Solve.find(Solve.map(Solve.u8, |x| { x: x }), |v| (v.x * 3).eq(51)) == Ok(Found({ x: 17 }))
@@ -184,8 +186,8 @@ Solve := [].{
 		minus = |Uint.(a), Uint.(b)| Uint.(Arith(Minus, a, b))
 
 		## `a * b`. Crashes when the product does not fit the width. A product
-		## of two unknowns is the costly part of most questions: see "How long
-		## a query runs" at the top of this module.
+		## of two free variables is the costly part of most questions: see "How
+		## long a question takes" at the top of this module.
 		times : Uint, Uint -> Uint
 		times = |Uint.(a), Uint.(b)| Uint.(Arith(Times, a, b))
 
@@ -341,7 +343,7 @@ Solve := [].{
 		gte : Uint, Uint -> Claim
 		gte = |Uint.(a), Uint.(b)| Claim.(Compare(Lte, b, a))
 
-		## Run a term that has no unknowns left in it:
+		## Run a term that has no free variables left in it:
 		## `(Solve.Uint.from_u8(250) + 6).eval() == Err(Overflow)`.
 		eval : Uint -> Try(U64, Problem)
 		eval = |Uint.(raw)| {
@@ -352,12 +354,12 @@ Solve := [].{
 			}
 		}
 
-		## The number a solved unknown stands for. The records inside `Found`,
-		## `Refuted` and `Crashes` hold nothing but such numbers, so
+		## The number a solved free variable stands for. The records inside
+		## `Found`, `Refuted` and `Crashes` hold nothing but such numbers, so
 		## `v.x.value()` is how to take them out as `U64`s.
 		##
-		## Crashes on a term that still has unknowns in it or that overflows;
-		## use `eval` when that can happen.
+		## Crashes on a term that still has free variables in it or that
+		## overflows; use `eval` when that can happen.
 		value : Uint -> U64
 		value = |Uint.(term)| match term {
 			Const(number, _) => number
@@ -384,7 +386,7 @@ Solve := [].{
 		}
 
 		## `value`, with the number read as a signed integer of its width: a
-		## solved 8-bit unknown holding 255 is -1. Crashes like `value`.
+		## solved 8-bit free variable holding 255 is -1. Crashes like `value`.
 		value_signed : Uint -> I64
 		value_signed = |number| match eval_signed(number) {
 			Ok(signed) => signed
@@ -413,10 +415,10 @@ Solve := [].{
 		}
 	}
 
-	## A fact about numbers not yet chosen, built from comparisons such as
-	## `v.lo.lte(v.hi)` and combined with `implies`, `Solve.all` and the
-	## rest. A claim is what `find` and `prove` take, and an unknown declared
-	## with `Solve.bool` is one too.
+	## A statement for the solver about free variables, built from comparisons
+	## such as `v.lo.lte(v.hi)` and combined with `implies`, `Solve.all` and
+	## the rest. A claim is what `find` and `prove` take, and a free variable
+	## declared with `Solve.bool` is one too.
 	Claim :: Term.{
 
 		## Two claims are equal when they are the same term. A solved truth
@@ -452,7 +454,7 @@ Solve := [].{
 		shared : Claim -> Claim
 		shared = |Claim.(a)| Claim.(Term.shared(a))
 
-		## Run a claim that has no unknowns left in it:
+		## Run a claim that has no free variables left in it:
 		## `Solve.Uint.from_u8(3).lt(4).eval() == Ok(Bool.True)`.
 		eval : Claim -> Try(Bool, Problem)
 		eval = |Claim.(raw)| {
@@ -486,20 +488,20 @@ Solve := [].{
 		}
 	}
 
-	## Why a query could not be answered.
+	## Why a question could not be answered.
 	##
-	## - `GaveUp` means a query without a budget of its own spent
+	## - `GaveUp` means a question without a budget of its own spent
 	##   `default_budget` and stopped: the claim is neither proved nor
 	##   refuted, and the record says what was spent.
 	## - `Overflow` and `DivByZero` come only from running a term on values
-	##   (`check`, `eval`): Roc would crash there.
+	##   (`evaluate`, `eval`): Roc would crash there.
 	## - `WidthMismatch`, `LiteralTooLarge`, `BadWidth`, `BadRange`,
 	##   `Unbound` and `Malformed` say the terms themselves are ill-formed,
 	##   whatever the values: `v.x.lt(v.y)` with an 8-bit `x` and a 16-bit `y`
 	##   is `WidthMismatch({ left: 8, right: 16 })`.
 	## - `NoSuchExtra` means an `ask` assumed an extra claim the prepared
 	##   claim does not have.
-	## - `Solver` and `Disagreement` are bugs in roc-fuzz, not in the claim.
+	## - `Solver` and `Disagreement` are bugs in roc-star, not in the claim.
 	Problem : [
 		Overflow,
 		DivByZero,
@@ -547,19 +549,20 @@ Solve := [].{
 	if_else_claim : Claim, Claim, Claim -> Claim
 	if_else_claim = |Claim.(condition), Claim.(then), Claim.(otherwise)| Claim.(Choose(condition, then, otherwise))
 
-	# -- Declaring unknowns --------------------------------------------------
+	# -- Declaring free variables --------------------------------------------
 
-	## A description of the unknowns of a problem, giving a value of type `v`
-	## to state claims about. Combine several with the record builder:
+	## A description of the free variables of a question, giving a value of
+	## type `v` to state claims about. Combine several with the record builder:
 	##
 	## ```roc
 	## { start: Solve.u16, count: Solve.u16_in(1, 512), urgent: Solve.bool }.Solve
 	## ```
 	##
-	## The same description hands the claim a record of unknowns, and hands
-	## back the same record with numbers filled in inside `Found`, `Refuted`
-	## and `Crashes`. Unknowns are numbered in the order the fields are
-	## written, which is the order `find_near` and `check` take values in.
+	## The same description hands the claim a record of free variables, and
+	## hands back the same record with numbers filled in inside `Found`,
+	## `Refuted` and `Crashes`. Free variables are numbered in the order the
+	## fields are written, which is the order `find_near` and `evaluate` take
+	## values in.
 	Vars(v) :: (Source -> { value : v, source : Source })
 
 	## What the record builder `{ ... }.Solve` calls to combine two fields.
@@ -574,7 +577,7 @@ Solve := [].{
 	)
 
 	## Change the value a description gives, for example to a tuple or to a
-	## nominal type. A single unknown needs it to become a record:
+	## nominal type. A single free variable needs it to become a record:
 	## `Solve.map(Solve.u8, |x| { x: x })`.
 	map : Vars(a), (a -> b) -> Vars(b)
 	map = |Vars.(vars), change| Vars.(
@@ -584,7 +587,7 @@ Solve := [].{
 		},
 	)
 
-	## An unknown of `width` bits, anywhere from `lo` to `hi` inclusive.
+	## A free variable of `width` bits, anywhere from `lo` to `hi` inclusive.
 	##
 	## A narrow range in a wide type is cheap: `Solve.uint_in(64, 0, 999)`
 	## behaves like a `U64` in arithmetic but gives the solver only ten bits to
@@ -602,46 +605,47 @@ Solve := [].{
 		},
 	)
 
-	## An unknown of `width` bits, for widths Roc has no type for:
+	## A free variable of `width` bits, for widths Roc has no type for:
 	## `Solve.uint(4)` is a number from 0 to 15.
 	uint : U8 -> Vars(Uint)
 	uint = |width| uint_in(width, 0, Term.mask(width))
 
-	## An unknown that behaves like a `U8`: `{ lo: Solve.u8, hi: Solve.u8 }.Solve`.
+	## A free variable that behaves like a `U8`:
+	## `{ lo: Solve.u8, hi: Solve.u8 }.Solve`.
 	u8 : Vars(Uint)
 	u8 = uint(8)
 
-	## An unknown that behaves like a `U16`.
+	## A free variable that behaves like a `U16`.
 	u16 : Vars(Uint)
 	u16 = uint(16)
 
-	## An unknown that behaves like a `U32`.
+	## A free variable that behaves like a `U32`.
 	u32 : Vars(Uint)
 	u32 = uint(32)
 
-	## An unknown that behaves like a `U64`.
+	## A free variable that behaves like a `U64`.
 	u64 : Vars(Uint)
 	u64 = uint(64)
 
-	## An 8-bit unknown from `lo` to `hi` inclusive: `Solve.u8_in(1, 100)`.
+	## An 8-bit free variable from `lo` to `hi` inclusive: `Solve.u8_in(1, 100)`.
 	u8_in : U64, U64 -> Vars(Uint)
 	u8_in = |lo, hi| uint_in(8, lo, hi)
 
-	## A 16-bit unknown from `lo` to `hi` inclusive.
+	## A 16-bit free variable from `lo` to `hi` inclusive.
 	u16_in : U64, U64 -> Vars(Uint)
 	u16_in = |lo, hi| uint_in(16, lo, hi)
 
-	## A 32-bit unknown from `lo` to `hi` inclusive.
+	## A 32-bit free variable from `lo` to `hi` inclusive.
 	u32_in : U64, U64 -> Vars(Uint)
 	u32_in = |lo, hi| uint_in(32, lo, hi)
 
-	## A 64-bit unknown from `lo` to `hi` inclusive: `Solve.u64_in(0, 999_999)`
-	## is a counter that stays below a million and costs the solver 20 bits.
+	## A 64-bit free variable from `lo` to `hi` inclusive:
+	## `Solve.u64_in(0, 999_999)` is a counter that stays below a million and costs the solver 20 bits.
 	u64_in : U64, U64 -> Vars(Uint)
 	u64_in = |lo, hi| uint_in(64, lo, hi)
 
-	## `count` unknowns of the same kind, declared one after another, as a
-	## list: `Solve.several(Solve.u8, 8)` is eight bytes.
+	## `count` free variables of the same kind, declared one after another, as
+	## a list: `Solve.several(Solve.u8, 8)` is eight bytes.
 	several : Vars(item), U64 -> Vars(List(item))
 	several = |Vars.(one), count| Vars.(
 		|source| {
@@ -658,7 +662,7 @@ Solve := [].{
 		},
 	)
 
-	## An unknown truth value, a `Claim`: `{ urgent: Solve.bool }.Solve`.
+	## A free variable that is a truth value, a `Claim`: `{ urgent: Solve.bool }.Solve`.
 	bool : Vars(Claim)
 	bool = Vars.(
 		|source| {
@@ -672,22 +676,22 @@ Solve := [].{
 		},
 	)
 
-	# -- Queries -------------------------------------------------------------
+	# -- Asking questions ----------------------------------------------------
 
-	## What a search cost, in the solver's own counters. The counters depend
+	## What answering a question cost, in the solver's own counters. The counters depend
 	## only on the question, never on the machine or the build, so a budget
 	## that is enough once is enough every time. `conflicts` is what a budget
 	## counts.
 	Effort : { conflicts : U64, decisions : U64, propagations : U64, restarts : U64 }
 
-	## The budget of the queries that do not take one: a million conflicts,
+	## The budget of the questions that do not take one: a million conflicts,
 	## which an optimised build spends in about a minute. When the number was
-	## chosen, the hardest proof in roc-fuzz's own tests needed 22,562.
+	## chosen, the hardest proof in roc-star's own tests needed 22,562.
 	default_budget : U64
 	default_budget = 1_000_000
 
 	## A budget that never runs out, for `prove_within` and the other
-	## `_within` queries: the query returns when the solver does, which for a
+	## `_within` forms: the answer comes when the solver's does, which for a
 	## hard question may be never.
 	no_limit : U64
 	no_limit = Engine.no_limit
@@ -709,9 +713,9 @@ Solve := [].{
 	find_within : Vars(v), (v -> Claim), U64 -> Try([Found(v), None, GaveUp(Effort)], Problem)
 	find_within = |vars, claim, budget| find_near_within(vars, claim, [], budget)
 
-	## Like `find`, steered towards the proposed values: one per unknown, in
-	## the order the unknowns were declared. A fuzzer's bytes can propose and
-	## the solver repairs what does not fit.
+	## Like `find`, steered towards the proposed values: one per free
+	## variable, in the order the free variables were declared. A fuzzer's
+	## bytes can propose and the solver repairs what does not fit.
 	##
 	## ```roc
 	## Solve.find_near({ x: Solve.u16, y: Solve.u16 }.Solve, |v| v.x.lt(v.y), [1000, 2000]) == Ok(Found({ x: 1000, y: 2000 }))
@@ -720,8 +724,8 @@ Solve := [].{
 	## The answer is fixed by the claim and the proposals, by this rule. Of
 	## all the values that make the claim hold:
 	##
-	## - Earlier unknowns win. The first unknown gets the value nearest its
-	##   proposal that any solution has. The second gets the nearest value it
+	## - Earlier free variables win. The first free variable gets the value
+	##   nearest its proposal that any solution has. The second gets the nearest value it
 	##   can have beside that one, and so on through the proposals.
 	## - Within a number, high bits win. The nearest value is the one whose
 	##   highest bit that differs from the proposal is as low as possible;
@@ -733,26 +737,26 @@ Solve := [].{
 	##
 	## - Proposals that already make the claim hold come back unchanged, and
 	##   so does any leading part of them that some solution agrees with.
-	## - For an unknown whose range starts at 0, proposing 0 gives the smallest
-	##   value there is: all zeros give the smallest first unknown, then the
-	##   smallest second unknown beside it, and so on. For an unknown that
-	##   uses its whole width, proposing its largest number gives the largest.
+	## - For a free variable whose range starts at 0, proposing 0 gives the
+	##   smallest value there is: all zeros give the smallest first free
+	##   variable, then the smallest second free variable beside it, and so on.
+	##   For a free variable that uses its whole width, proposing its largest number gives the largest.
 	##   Neither holds for other ranges: there the bits of the end of the
 	##   range decide.
 	## - Each answer keeps the longest run of leading bits of its proposal
 	##   that it can. In numbers: it lies in the smallest aligned power-of-two
-	##   block around the proposal that holds a value the unknown can still
+	##   block around the proposal that holds a value the free variable can still
 	##   take.
 	## - It is not the solution at the smallest distance. With only 7 and 12
 	##   possible, a proposal of 8 gives 12, which shares its top bit, though
 	##   7 is one away.
 	##
-	## A proposal outside an unknown's range is first moved to the nearest end
-	## of the range. A truth value is proposed as 0 or anything else. Unknowns
-	## past the end of the proposals are the solver's choice, as in `find`.
+	## A proposal outside a free variable's range is first moved to the
+	## nearest end of the range. A truth value is proposed as 0 or anything
+	## else. Free variables past the end of the proposals are the solver's choice, as in `find`.
 	##
 	## The solver has to settle the proposed bits in this order, so a steered
-	## search can take many times longer than `find`, or less. Gives up after
+	## question can take many times longer than `find`, or less. Gives up after
 	## `default_budget` conflicts with `Err(GaveUp(effort))`.
 	find_near : Vars(v), (v -> Claim), List(U64) -> Try([Found(v), None], Problem)
 	find_near = |vars, claim, proposed| match find_near_within(vars, claim, proposed, default_budget)? {
@@ -772,7 +776,7 @@ Solve := [].{
 		}
 	}
 
-	## Does the claim hold for every value of its unknowns?
+	## Does the claim hold for every value of its free variables?
 	##
 	## `Proved` means it does. `Refuted` carries values that make it false,
 	## and `Crashes` values on which evaluating it overflows or divides by
@@ -858,9 +862,9 @@ Solve := [].{
 	prepare : Vars(v), (v -> Claim) -> Try(Prepared(v), Problem)
 	prepare = |vars, claim| prepare_with(vars, claim, |_| [])
 
-	## `prepare`, with further claims over the same unknowns that each query
-	## may switch on by their positions in the list. They are built into the
-	## formula once and cost a query nothing until it assumes them.
+	## `prepare`, with further claims over the same free variables that each
+	## `ask` may switch on by their positions in the list. They are built into
+	## the formula once and cost an `ask` nothing until it assumes them.
 	##
 	## ```roc
 	## Solve.prepare_with({ x: Solve.u8, y: Solve.u8 }.Solve, |v| v.x.lt(v.y), |v| [(v.x + v.y).eq(100)])
@@ -872,7 +876,7 @@ Solve := [].{
 		Ok(Prepared.({ vars, ready }))
 	}
 
-	## One query of a prepared claim: proposals to steer towards as in
+	## One question to a prepared claim, as `ask` takes it: proposals to steer towards as in
 	## `find_near`, the extra claims that must hold as well, by their
 	## positions in the list given to `prepare_with`, and a budget of
 	## conflicts.
@@ -886,8 +890,8 @@ Solve := [].{
 	## Solve.ask(prepared, { near: [60, 60], assuming: [0], within: 1000 }) == Ok(Found({ x: 48, y: 52 }))
 	## ```
 	##
-	## Every query starts from the claim as it was prepared: no query sees
-	## what another one did, so the same query always gives the same answer.
+	## Every `ask` starts from the claim as it was prepared: no `ask` sees
+	## what another one did, so the same `Query` always gives the same answer.
 	ask : Prepared(v), Query -> Try([Found(v), None, GaveUp(Effort)], Problem)
 	ask = |Prepared.(prepared), query| {
 		match Engine.respond(prepared.ready, query.near, query.assuming, query.within)? {
@@ -899,31 +903,31 @@ Solve := [].{
 
 	# -- Looking at a claim without solving it -------------------------------
 
-	## Run the claim on ordinary values, one per unknown in declaration order
-	## (0 or 1 for a truth value). This is the plain evaluator: no solver is
+	## Run the claim on ordinary values, one per free variable in declaration
+	## order (0 or 1 for a truth value). This is the plain evaluator: no solver is
 	## involved, so it is the way to test a term against real Roc code.
 	##
 	## ```roc
-	## Solve.check({ x: Solve.u8, y: Solve.u8 }.Solve, |v| (v.x + v.y).eq(44), [200, 100]) == Err(Overflow)
+	## Solve.evaluate({ x: Solve.u8, y: Solve.u8 }.Solve, |v| (v.x + v.y).eq(44), [200, 100]) == Err(Overflow)
 	## ```
 	##
 	## `Err(Overflow)` and `Err(DivByZero)` mean the claim crashes on these
 	## values. Declared ranges are not enforced here.
-	check : Vars(v), (v -> Claim), List(U64) -> Try(Bool, Problem)
-	check = |Vars.(vars), claim, values| {
+	evaluate : Vars(v), (v -> Claim), List(U64) -> Try(Bool, Problem)
+	evaluate = |Vars.(vars), claim, values| {
 		declared = vars(symbolic)
 		Claim.(raw) = claim(declared.value)
 		term = Term.elaborate(raw)?
 		Term.holds(term, values)
 	}
 
-	## How large the problem handed to the solver is: the unknowns declared,
-	## the bits the solver is free to choose, and the variables and clauses of
-	## the formula. A formula of a few thousand clauses loads in
-	## milliseconds; the number of clauses says little about how long a
-	## search takes.
-	measure : Vars(v), (v -> Claim) -> Try({ unknowns : U64, bits : U64, variables : U64, clauses : U64 }, Problem)
-	measure = |vars, claim| {
+	## How large the question handed to the solver is: the free variables
+	## declared, the bits the solver is free to choose, and the solver
+	## variables and clauses of the formula. A formula of a few thousand
+	## clauses loads in milliseconds; the number of clauses says little about
+	## how long the solver takes.
+	size : Vars(v), (v -> Claim) -> Try({ free_variables : U64, bits : U64, solver_variables : U64, clauses : U64 }, Problem)
+	size = |vars, claim| {
 		compiled = compile(vars, claim, |_| [])?
 		Ok(Engine.size(compiled))
 	}
@@ -948,14 +952,14 @@ Solve := [].{
 
 # -- Internals -------------------------------------------------------------
 
-## What a description of unknowns reads and extends: the unknowns declared so
-## far, and, when `concrete` is true, a solution to fill in instead.
+## What a description of free variables reads and extends: the free
+## variables declared so far, and, when `concrete` is true, a solution to fill in instead.
 Source : { decls : List(Engine.Decl), solved : List(U64), concrete : Bool }
 
 symbolic : Source
 symbolic = { decls: [], solved: [], concrete: Bool.False }
 
-## The record of unknowns with a solution written into it.
+## The record of free variables with a solution written into it.
 fill : Solve.Vars(v), List(U64) -> v
 fill = |Solve.Vars.(vars), values| vars({ decls: [], solved: values, concrete: Bool.True }).value
 

@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 ## Differential check for `Iter.custom` with caller-supplied size hints. A
 ## list-backed source is driven three ways -- `List.from_iter` (which
@@ -96,7 +97,7 @@ test! = |case| {
 		_ => {}
 	}
 
-	Fuzz.expect_no_leaks!(|| check!(case))
+	Star.expect_no_leaks!(|| check!(case))
 	Fuzz.keep
 }
 

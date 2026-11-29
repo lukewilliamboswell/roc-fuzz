@@ -1,7 +1,7 @@
 # Vendored x64-musl platform inputs
 
 Platform builds restore independently released libraries and build `libhost.a`
-from current source. These files are not stored in Git; roc-fuzz bundles contain the inputs so
+from current source. These files are not stored in Git; roc-star bundles contain the inputs so
 bundle users do not need Zig, musl, a C++ toolchain, or libFuzzer.
 
 Normal development runs `scripts/build_platform.roc -- --target x64musl`; this

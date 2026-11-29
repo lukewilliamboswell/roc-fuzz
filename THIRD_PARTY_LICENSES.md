@@ -1,4 +1,4 @@
-# Third-party software in roc-fuzz platform inputs
+# Third-party software in roc-star platform inputs
 
 The native files generated into release bundles contain or link the following
 third-party software. The platform bundle includes this notice.

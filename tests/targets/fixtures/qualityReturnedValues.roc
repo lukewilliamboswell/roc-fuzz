@@ -1,11 +1,12 @@
-app [target] { fuzz: platform "../../../platform/main.roc" }
+app [target] { star: platform "../../../platform/main.roc" }
 
-import fuzz.Fuzz
+import star.Fuzz
+import star.Star
 
 # A returned nominal needs no equality or codec methods to be measured.
 HeapResult := { bytes : List(U8), text : Str }
 
-assert_live_return! : Fuzz.Stats, U64 => {}
+assert_live_return! : Star.Stats, U64 => {}
 assert_live_return! = |stats, allocations| {
 	if stats.allocs != allocations or stats.reallocs != 0 or stats.deallocs != 0
 		or stats.exit_live_allocs != stats.entry_live_allocs + allocations
@@ -19,18 +20,18 @@ assert_live_return! = |stats, allocations| {
 assert_parent_and_counters! : U8 => {}
 assert_parent_and_counters! = |n| {
 	before = {
-		allocs: Fuzz.alloc_count!(),
-		reallocs: Fuzz.realloc_count!(),
-		deallocs: Fuzz.dealloc_count!(),
-		requested_bytes: Fuzz.requested_bytes!(),
-		live: Fuzz.live_alloc_count!(),
+		allocs: Star.alloc_count!(),
+		reallocs: Star.realloc_count!(),
+		deallocs: Star.dealloc_count!(),
+		requested_bytes: Star.requested_bytes!(),
+		live: Star.live_alloc_count!(),
 	}
-	parent = Fuzz.measure!(
+	parent = Star.measure!(
 		"parent visibility",
 		|| {
 			# The user Box and list both count. Their child and parent ownership
 			# wrappers are bookkeeping, including wrappers that remain live here.
-			child = Fuzz.measure!("nested user box", || Box.box(List.with_capacity(8).append(n)))
+			child = Star.measure!("nested user box", || Box.box(List.with_capacity(8).append(n)))
 			assert_live_return!(child.stats, 2)
 			if Box.unbox(child.value).first() != Ok(n) {
 				crash "nested measurement changed its returned user box"
@@ -39,11 +40,11 @@ assert_parent_and_counters! = |n| {
 		},
 	)
 	after = {
-		allocs: Fuzz.alloc_count!(),
-		reallocs: Fuzz.realloc_count!(),
-		deallocs: Fuzz.dealloc_count!(),
-		requested_bytes: Fuzz.requested_bytes!(),
-		live: Fuzz.live_alloc_count!(),
+		allocs: Star.alloc_count!(),
+		reallocs: Star.realloc_count!(),
+		deallocs: Star.dealloc_count!(),
+		requested_bytes: Star.requested_bytes!(),
+		live: Star.live_alloc_count!(),
 	}
 	if parent.stats.allocs != 2 or parent.stats.reallocs != 0 or parent.stats.deallocs != 2
 		or parent.stats.requested_bytes != parent.value
@@ -65,19 +66,19 @@ assert_parent_and_counters! = |n| {
 test! : U8 => Fuzz.Outcome
 test! = |n| {
 	# Projecting only Stats must not move the returned list's drop before finish.
-	discarded = Fuzz.measure!("discarded list", || List.with_capacity(8).append(n)).stats
+	discarded = Star.measure!("discarded list", || List.with_capacity(8).append(n)).stats
 	assert_live_return!(discarded, 1)
 
-	used = Fuzz.measure!("used list", || List.with_capacity(8).append(n))
+	used = Star.measure!("used list", || List.with_capacity(8).append(n))
 	assert_live_return!(used.stats, 1)
 	if used.value.first() != Ok(n) {
 		crash "measurement changed its returned list"
 	}
 
-	text = Fuzz.measure!("discarded string", || Str.repeat("x", 40 + U8.to_u64(n) % 8)).stats
+	text = Star.measure!("discarded string", || Str.repeat("x", 40 + U8.to_u64(n) % 8)).stats
 	assert_live_return!(text, 1)
 
-	nominal = Fuzz.measure!(
+	nominal = Star.measure!(
 		"discarded nominal",
 		|| HeapResult.{
 			bytes: List.with_capacity(8).append(n),
@@ -88,10 +89,10 @@ test! = |n| {
 
 	# A user-authored Box is part of the operation, unlike the platform's
 	# ownership fence. Its allocation and its contained list must both count.
-	boxed = Fuzz.measure!("user box", || Box.box(List.with_capacity(8).append(n))).stats
+	boxed = Star.measure!("user box", || Box.box(List.with_capacity(8).append(n))).stats
 	assert_live_return!(boxed, 2)
 
-	function = Fuzz.measure!(
+	function = Star.measure!(
 		"used function",
 		|| {
 			bytes = List.with_capacity(8).append(n)
@@ -103,7 +104,7 @@ test! = |n| {
 		crash "measurement changed its returned function"
 	}
 
-	discarded_function = Fuzz.measure!(
+	discarded_function = Star.measure!(
 		"discarded function",
 		|| {
 			bytes = List.with_capacity(8).append(n)
@@ -112,7 +113,7 @@ test! = |n| {
 	).stats
 	assert_live_return!(discarded_function, 1)
 
-	scalar = Fuzz.measure!("scalar", || n.plus_wrap(1))
+	scalar = Star.measure!("scalar", || n.plus_wrap(1))
 	if scalar.value != n.plus_wrap(1) or scalar.stats.allocs != 0
 		or scalar.stats.reallocs != 0 or scalar.stats.deallocs != 0
 		or scalar.stats.requested_bytes != 0
@@ -122,13 +123,13 @@ test! = |n| {
 			crash "finishing a scalar measurement introduced allocator traffic"
 		}
 
-	unit = Fuzz.measure!("unit", || {}).stats
+	unit = Star.measure!("unit", || {}).stats
 	if unit.allocs != 0 or unit.reallocs != 0 or unit.deallocs != 0 or unit.requested_bytes != 0 {
 		crash "finishing a zero-sized measurement introduced allocator traffic"
 	}
 
 	# Native report checks inspect this boundary when the entire result is unused.
-	_ = Fuzz.measure!("unused observation", || List.with_capacity(8).append(n))
+	_ = Star.measure!("unused observation", || List.with_capacity(8).append(n))
 	assert_parent_and_counters!(n)
 	Fuzz.keep
 }

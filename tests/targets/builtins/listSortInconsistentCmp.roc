@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 Order : [Before, Same, After]
 
@@ -36,7 +37,7 @@ test! : Input => Fuzz.Outcome
 test! = |input| {
 	items = List.map_with_index(input.values, |value, index| { key: value, position: index })
 	length = List.len(items)
-	sorted = Fuzz.expect_allocs_at_most!(
+	sorted = Star.expect_allocs_at_most!(
 		4,
 		|| List.sort_with(items, |left, right| inconsistent_compare(input.seed, left, right)),
 	)

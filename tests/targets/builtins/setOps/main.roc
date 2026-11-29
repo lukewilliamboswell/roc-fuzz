@@ -1,6 +1,7 @@
 app [target] { model: "../../../set-model/main.roc", pf: platform "../../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 import model.Model
 
 generator : Fuzz.Generator(Model.Input)
@@ -25,7 +26,7 @@ target = Fuzz.target_with!({
 			return Fuzz.reject
 		}
 
-		Fuzz.expect_allocs_at_most!(20000, || Model.run(input, |raw| raw % 32, |item| item))
+		Star.expect_allocs_at_most!(20000, || Model.run(input, |raw| raw % 32, |item| item))
 		Fuzz.keep
 	},
 	show: |input| Str.inspect(input),

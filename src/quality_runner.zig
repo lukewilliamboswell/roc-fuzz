@@ -4,13 +4,15 @@
 //! one new process. Baselines contain complete observations, never sampled costs.
 const std = @import("std");
 const builtin = @import("builtin");
+/// Public so the native fixture can switch on agent output as a target does.
+pub const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
 
-pub const worker_format = "roc-fuzz-worker/1";
-pub const baseline_format = "roc-fuzz-baseline/1";
-pub const report_format = "roc-fuzz-quality/2";
-pub const preparation_format = "roc-fuzz-examples/1";
-pub const metric_version = "roc-fuzz-allocations/1";
+pub const worker_format = "roc-star-worker/1";
+pub const baseline_format = "roc-star-baseline/1";
+pub const report_format = "roc-star-quality/2";
+pub const preparation_format = "roc-star-examples/1";
+pub const metric_version = "roc-star-allocations/1";
 pub const max_input_len = 2 * 1024 * 1024;
 /// Keep equal to the host's goal inventory capacity.
 pub const max_goals = 1024;
@@ -171,6 +173,8 @@ pub fn healthObservationReady() void {
 extern "c" fn fileno(*std.c.FILE) c_int;
 extern "c" fn fsync(c_int) c_int;
 extern "c" fn mkstemp([*:0]u8) c_int;
+const umask = std.c.umask;
+const fchmod = std.c.fchmod;
 extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
 extern "c" fn fdopen(c_int, [*:0]const u8) ?*std.c.FILE;
 extern "c" fn fflush(?*std.c.FILE) c_int;
@@ -191,13 +195,22 @@ fn writeFd(fd: c_int, bytes: []const u8) void {
 }
 
 fn fail(message: []const u8) noreturn {
-    writeFd(2, "roc-fuzz: ");
+    writeFd(2, "roc-star: ");
     writeFd(2, message);
     writeFd(2, "\n");
     std.c._exit(2);
 }
 
+/// The option `parseOptions` did not recognise, for the error message.
+var unknown_option: ?[]const u8 = null;
+
 fn failError(err: anyerror) noreturn {
+    if (err == error.UnknownQualityOption) if (unknown_option) |arg| {
+        var buffer: [1024]u8 = undefined;
+        const renamed: []const u8 = if (std.mem.startsWith(u8, arg, "--artifact-dir")) " (run, check and accept write their evidence to --report-dir=DIR)" else "";
+        fail(std.fmt.bufPrint(&buffer, "unknown option {s}{s}; TARGET --help lists the options", .{ arg, renamed }) catch "unknown option");
+    };
+    if (err == error.AllowIncreaseAppliesOnlyToAccept) fail("--allow-increase applies only to accept: check and run never change the baseline");
     fail(@errorName(err));
 }
 
@@ -210,7 +223,7 @@ fn readFile(allocator: Allocator, path: []const u8, limit: usize) ![]u8 {
     if (stat.size > limit) return error.FileTooBig;
     const bytes = try allocator.alloc(u8, @intCast(stat.size));
     errdefer allocator.free(bytes);
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadFile;
     defer _ = std.c.fclose(file);
@@ -222,7 +235,7 @@ fn readFile(allocator: Allocator, path: []const u8, limit: usize) ![]u8 {
 }
 
 fn writeFile(allocator: Allocator, path: []const u8, bytes: []const u8) !void {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = std.c.fopen(path_z.ptr, "wb") orelse return error.CannotCreateFile;
     var open = true;
@@ -242,6 +255,10 @@ pub fn atomicWrite(allocator: Allocator, path: []const u8, bytes: []const u8) !v
     const fd = mkstemp(temporary.ptr);
     if (fd < 0) return error.CannotCreateTemporaryFile;
     defer _ = std.c.unlink(temporary.ptr);
+    // mkstemp creates the file 0600; give it the mode a plain create would.
+    const mask = umask(0o022);
+    _ = umask(mask);
+    _ = fchmod(fd, 0o666 & ~mask);
     const file = fdopen(fd, "wb") orelse {
         _ = std.c.close(fd);
         return error.CannotCreateTemporaryFile;
@@ -312,12 +329,136 @@ pub fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
     };
 }
 
-pub fn entryEqual(a: BaselineEntry, b: BaselineEntry) bool {
-    if (!std.mem.eql(u8, a.host_target, b.host_target) or !std.mem.eql(u8, a.profile, b.profile) or !std.mem.eql(u8, a.metric_version, b.metric_version) or a.examples.len != b.examples.len) return false;
-    for (a.examples, b.examples) |left, right| {
-        if (!std.mem.eql(u8, left.name, right.name) or !std.mem.eql(u8, left.revision, right.revision) or !std.mem.eql(u8, left.input_sha256, right.input_sha256) or !jsonEqual(left.observations, right.observations)) return false;
+/// The statistics an accepted baseline holds as ceilings: for each, a lower
+/// value for the same input and regions means less allocator work or less
+/// memory held. `deallocs` is recorded but not compared. It follows from
+/// three that are (entry_live_allocs + allocs = exit_live_allocs + deallocs),
+/// and on its own a higher count can be an improvement: a region that frees
+/// memory it was given.
+pub const ceiling_statistics = [_][]const u8{ "allocs", "reallocs", "requested_bytes", "peak_live_bytes", "entry_live_allocs", "entry_live_bytes", "exit_live_allocs", "exit_live_bytes" };
+
+/// One statistic of one region whose observed value differs from its
+/// accepted ceiling.
+pub const StatisticChange = struct {
+    example: []const u8,
+    region: []const u8,
+    region_id: u64,
+    statistic: []const u8,
+    accepted: u64,
+    observed: u64,
+};
+
+/// An example whose accepted ceilings no longer apply, or that has none.
+pub const ExampleChange = struct {
+    example: []const u8,
+    /// `new`, `removed`, `revision`, `input`, `regions` or `metric_version`.
+    reason: []const u8,
+    detail: []const u8,
+};
+
+/// How the observations of `check`, `run` or `accept` compare with the
+/// accepted entry for this host and profile.
+pub const Comparison = struct {
+    /// Values above their ceiling: a finding for `check` and `run`, and
+    /// what `accept` refuses to raise without `--allow-increase`.
+    exceeded: []const StatisticChange = &.{},
+    /// Values below their ceiling: `accept` lowers the ceiling to them.
+    improved: []const StatisticChange = &.{},
+    /// Examples whose inventory, revision, input or regions changed, so
+    /// `accept` records them afresh.
+    changed_examples: []const ExampleChange = &.{},
+    /// The command that acts on this comparison, when one is needed.
+    next_command: ?[]const u8 = null,
+
+    pub fn status(self: Comparison) []const u8 {
+        if (self.exceeded.len != 0) return "exceeded";
+        if (self.changed_examples.len != 0) return "changed";
+        if (self.improved.len != 0) return "improved";
+        return "matched";
     }
-    return true;
+};
+
+fn regionName(region: std.json.Value) []const u8 {
+    if (region != .object) return "?";
+    const name = region.object.get("name") orelse return "?";
+    return if (name == .string) name.string else "?";
+}
+
+/// Why two region inventories are not the same, or null when every region
+/// has the same identity and both hold every compared statistic.
+fn regionDifference(allocator: Allocator, accepted: std.json.Value, observed: std.json.Value) !?[]const u8 {
+    if (accepted != .array or observed != .array) return "the observations are not a region list";
+    const a = accepted.array.items;
+    const b = observed.array.items;
+    if (a.len != b.len) return try std.fmt.allocPrint(allocator, "{d} regions, accepted {d}", .{ b.len, a.len });
+    for (a, b, 1..) |old, new, index| {
+        if (old != .object or new != .object) return "the observations are not a region list";
+        inline for (.{ "id", "parent_id", "name", "occurrence" }) |key| {
+            const left = old.object.get(key) orelse return try std.fmt.allocPrint(allocator, "accepted region {d} has no {s}", .{ index, key });
+            const right = new.object.get(key) orelse return try std.fmt.allocPrint(allocator, "region {d} has no {s}", .{ index, key });
+            if (!jsonEqual(left, right)) return try std.fmt.allocPrint(allocator, "region {d} is {s}, accepted {s}", .{ index, regionName(new), regionName(old) });
+        }
+        const old_stats = old.object.get("stats") orelse return try std.fmt.allocPrint(allocator, "accepted region {d} has no statistics", .{index});
+        const new_stats = new.object.get("stats") orelse return try std.fmt.allocPrint(allocator, "region {d} has no statistics", .{index});
+        for (ceiling_statistics) |key| {
+            if (unsignedField(old_stats, key) == null) return try std.fmt.allocPrint(allocator, "accepted region {d} has no {s}", .{ index, key });
+            if (unsignedField(new_stats, key) == null) return try std.fmt.allocPrint(allocator, "region {d} has no {s}", .{ index, key });
+        }
+    }
+    return null;
+}
+
+fn findExample(examples: []const BaselineExample, name: []const u8) ?BaselineExample {
+    for (examples) |example| if (std.mem.eql(u8, example.name, name)) return example;
+    return null;
+}
+
+/// Compare observations with an accepted entry, example by example. An
+/// example compares statistic by statistic only when its name, revision,
+/// input digest, region inventory and metric version are the accepted ones;
+/// otherwise its ceilings describe another measurement and it is listed in
+/// `changed_examples`.
+pub fn compareEntries(allocator: Allocator, accepted: BaselineEntry, observed: BaselineEntry) !Comparison {
+    var exceeded: std.ArrayList(StatisticChange) = .empty;
+    var improved: std.ArrayList(StatisticChange) = .empty;
+    var changed: std.ArrayList(ExampleChange) = .empty;
+    const same_metric = std.mem.eql(u8, accepted.metric_version, observed.metric_version);
+    for (observed.examples) |example| {
+        const old = findExample(accepted.examples, example.name) orelse {
+            try changed.append(allocator, .{ .example = example.name, .reason = "new", .detail = "not in the baseline" });
+            continue;
+        };
+        if (!same_metric) {
+            try changed.append(allocator, .{ .example = example.name, .reason = "metric_version", .detail = try std.fmt.allocPrint(allocator, "metric version {s}, accepted {s}", .{ observed.metric_version, accepted.metric_version }) });
+        } else if (!std.mem.eql(u8, old.revision, example.revision)) {
+            try changed.append(allocator, .{ .example = example.name, .reason = "revision", .detail = try std.fmt.allocPrint(allocator, "revision {s}, accepted {s}", .{ example.revision, old.revision }) });
+        } else if (!std.mem.eql(u8, old.input_sha256, example.input_sha256)) {
+            try changed.append(allocator, .{ .example = example.name, .reason = "input", .detail = "its input changed" });
+        } else if (try regionDifference(allocator, old.observations, example.observations)) |detail| {
+            try changed.append(allocator, .{ .example = example.name, .reason = "regions", .detail = detail });
+        } else for (old.observations.array.items, example.observations.array.items) |old_region, new_region| {
+            const old_stats = old_region.object.get("stats").?;
+            const new_stats = new_region.object.get("stats").?;
+            for (ceiling_statistics) |key| {
+                const ceiling = unsignedField(old_stats, key).?;
+                const value = unsignedField(new_stats, key).?;
+                if (value == ceiling) continue;
+                const change = StatisticChange{ .example = example.name, .region = regionName(new_region), .region_id = unsignedField(new_region, "id") orelse 0, .statistic = key, .accepted = ceiling, .observed = value };
+                try (if (value > ceiling) &exceeded else &improved).append(allocator, change);
+            }
+        }
+    }
+    for (accepted.examples) |old| {
+        if (findExample(observed.examples, old.name) == null) try changed.append(allocator, .{ .example = old.name, .reason = "removed", .detail = "no longer declared" });
+    }
+    return .{ .exceeded = exceeded.items, .improved = improved.items, .changed_examples = changed.items };
+}
+
+/// Every example of a first acceptance is new.
+fn newExamples(allocator: Allocator, entry: BaselineEntry) ![]const ExampleChange {
+    const changes = try allocator.alloc(ExampleChange, entry.examples.len);
+    for (changes, entry.examples) |*change, example| change.* = .{ .example = example.name, .reason = "new", .detail = "not in the baseline" };
+    return changes;
 }
 
 fn validateExamples(examples: []const Example) !void {
@@ -369,7 +510,7 @@ pub fn replaceEntry(allocator: Allocator, prior: ?Baseline, target: []const u8, 
 }
 
 fn mapHealth(allocator: Allocator, path: []const u8, create: bool) !*Health {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = std.c.fopen(path_z.ptr, if (create) "w+b" else "r+b") orelse return error.CannotOpenSharedHealth;
     defer _ = std.c.fclose(file);
@@ -442,7 +583,7 @@ fn logSize(path: []const u8) !u64 {
 fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termination: ChildResult) !?[]const u8 {
     if (termination.timed_out) return "timeout";
     if (termination.passed()) return null;
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
     defer _ = std.c.fclose(file);
@@ -459,11 +600,12 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
         const count: usize = @intCast(got);
         const bytes = buffer[0 .. kept + count];
         const markers = .{
-            .{ "[roc-fuzz invalid observation]", "invalid_observation" },
-            .{ "[roc-fuzz observation failure]", "invalid_observation" },
+            .{ "[roc-star invalid observation]", "invalid_observation" },
+            .{ "[roc-star observation failure]", "invalid_observation" },
+            .{ "[roc-star budget exceeded]", "performance_budget" },
             .{ "[roc crashed]", "roc_crash" },
             .{ "[roc expect failed]", "assertion" },
-            .{ "[roc-fuzz leak]", "leak" },
+            .{ "[roc-star leak]", "leak" },
             .{ "out-of-memory", "oom" },
             .{ "out of memory", "oom" },
             .{ "rss_limit", "oom" },
@@ -490,6 +632,25 @@ fn monotonicMilliseconds() u64 {
 }
 
 var target_argument: ?[]const u8 = null;
+var performance_arguments: []const []const u8 = &.{};
+/// The executable as the user named it, for the commands an agent report
+/// prints, and whether a suite needs `--target=NAME` to select this member.
+var display_executable: []const u8 = "TARGET";
+var selector_needed = false;
+
+pub fn setDisplayExecutable(name: []const u8) void {
+    display_executable = name;
+}
+
+pub fn setSelectorNeeded(needed: bool) void {
+    selector_needed = needed;
+}
+
+/// Budgets and worst-case search options (src/perf/search.zig), forwarded to
+/// every supervised child like the target selector.
+pub fn setPerformanceArguments(arguments: []const []const u8) void {
+    performance_arguments = arguments;
+}
 
 /// Borrow a stable selector to forward to each supervised invocation.
 pub fn setTargetArgument(argument: []const u8) void {
@@ -497,18 +658,20 @@ pub fn setTargetArgument(argument: []const u8) void {
 }
 
 fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64) !ChildResult {
-    const log_z = try allocator.dupeZ(u8, log_path);
+    const log_z = try allocator.dupeSentinel(u8, log_path, 0);
     defer allocator.free(log_z);
     const log = std.c.fopen(log_z.ptr, "ab") orelse return error.CannotCreateLog;
     defer _ = std.c.fclose(log);
     const output = std.Io.File{ .handle = fileno(log), .flags = .{ .nonblocking = false } };
     var forwarded: std.ArrayList([]const u8) = .empty;
     defer forwarded.deinit(allocator);
-    if (target_argument) |argument| {
-        try forwarded.appendSlice(allocator, &.{ argv[0], argument });
+    if (target_argument != null or performance_arguments.len != 0) {
+        try forwarded.append(allocator, argv[0]);
+        if (target_argument) |argument| try forwarded.append(allocator, argument);
+        try forwarded.appendSlice(allocator, performance_arguments);
         try forwarded.appendSlice(allocator, argv[1..]);
     }
-    const child_argv = if (target_argument != null) forwarded.items else argv;
+    const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
     var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = 0 });
     const process_group = child.id.?;
     defer {
@@ -525,7 +688,7 @@ fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8
             try stopProcessGroup(process_group);
             const bits: u32 = @bitCast(status);
             if (std.c.W.IFEXITED(bits)) return .{ .exit_code = std.c.W.EXITSTATUS(bits) };
-            if (std.c.W.IFSIGNALED(bits)) return .{ .signal = @intFromEnum(std.c.W.TERMSIG(bits)) };
+            if (std.c.W.IFSIGNALED(bits)) return .{ .signal = @backingInt(std.c.W.TERMSIG(bits)) };
             return .{ .signal = 0 };
         }
         if (pid < 0) return error.CannotWaitForChild;
@@ -544,7 +707,7 @@ fn stopProcessGroup(process_group: std.c.pid_t) !void {
     _ = std.c.kill(-process_group, .KILL);
     const started = monotonicMilliseconds();
     while (true) {
-        const alive = std.c.kill(-process_group, @enumFromInt(0));
+        const alive = std.c.kill(-process_group, @fromBackingInt(@intCast(0)));
         if (alive != 0 and std.posix.errno(alive) == .SRCH) return;
         if (monotonicMilliseconds() - started >= 5000) return error.WorkerProcessGroupDidNotTerminate;
         const pause = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
@@ -660,6 +823,8 @@ const ExplorationReport = struct {
     original_trace_input_matches: bool = false,
     breadcrumbs: ?[]const u8 = null,
     breadcrumb_complete: bool = true,
+    /// `worst/summary.json` of a worst-case search (`--maximize`).
+    worst_case_summary: ?[]const u8 = null,
 };
 const Report = struct {
     format: []const u8 = report_format,
@@ -671,6 +836,7 @@ const Report = struct {
     outcome: []const u8 = "passed",
     baseline_status: []const u8 = "not_checked",
     baseline_path: []const u8,
+    baseline_comparison: Comparison = .{},
     examples: []const ExampleReport = &.{},
     exploration: ExplorationReport = .{},
     error_message: ?[]const u8 = null,
@@ -687,7 +853,30 @@ const Configuration = struct {
     detailed_capture: bool = false,
     corpus: ?[]const u8 = null,
     exploration_options: []const []const u8 = &.{},
+    /// Budgets and worst-case search options (src/perf/search.zig), as given.
+    performance_options: []const []const u8 = &.{},
 };
+
+/// The performance options every process of this campaign inherited.
+fn performanceOptions(allocator: Allocator) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    for (performance_arguments) |option| if (!std.mem.startsWith(u8, option, "--progress-fd=")) try list.append(allocator, option);
+    return list.toOwnedSlice(allocator);
+}
+
+/// Where a worst-case search left its summary, when this campaign ran one.
+fn worstCaseSummary(allocator: Allocator, options: []const []const u8) !?[]const u8 {
+    var searching = false;
+    var directory: []const u8 = ".roc-star/worst";
+    for (options) |option| {
+        if (std.mem.startsWith(u8, option, "--maximize=") or std.mem.startsWith(u8, option, "--max-growth=")) searching = true;
+        if (valueAfter(option, "--worst-dir=")) |value| directory = value;
+    }
+    if (!searching) return null;
+    const path = try std.fs.path.join(allocator, &.{ directory, "summary.json" });
+    _ = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return null;
+    return path;
+}
 
 const PreparationReport = struct {
     status: []const u8 = "not_requested",
@@ -715,7 +904,8 @@ const Options = struct {
     detailed: bool = false,
     no_detect_leaks: bool = false,
     allow_unreached_goals: bool = false,
-    corpus: []const u8 = ".roc-fuzz/corpus",
+    allow_increase: bool = false,
+    corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
     time_seconds: ?u64 = null,
@@ -763,6 +953,8 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             try exploration_args.append(allocator, arg);
         } else if (std.mem.eql(u8, arg, "--allow-unreached-goals")) {
             options.allow_unreached_goals = true;
+        } else if (std.mem.eql(u8, arg, "--allow-increase")) {
+            options.allow_increase = true;
         } else if (valueAfter(arg, "--max-input-size=")) |value| {
             const length = try std.fmt.parseUnsigned(usize, value, 10);
             if (length == 0 or length > max_input_len) return error.InvalidMaximumInputSize;
@@ -784,8 +976,12 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             try exploration_args.append(allocator, arg);
         } else if (std.mem.eql(u8, arg, "--print-final-stats")) {
             // The exploration worker always records final counters.
-        } else if (std.mem.startsWith(u8, arg, "-")) return error.UnknownQualityOption else try positional.append(allocator, arg);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            unknown_option = arg;
+            return error.UnknownQualityOption;
+        } else try positional.append(allocator, arg);
     }
+    if (options.allow_increase and !std.mem.eql(u8, options.command, "accept")) return error.AllowIncreaseAppliesOnlyToAccept;
     if (time) |seconds| {
         options.campaign_deadline_ms = if (seconds == 0) null else try std.math.add(u64, try std.math.mul(u64, seconds, 1000), try std.math.add(u64, options.timeout_ms, 5000));
     } else if (has_runs) options.campaign_deadline_ms = null else options.campaign_deadline_ms = try std.math.add(u64, 65_000, options.timeout_ms);
@@ -831,6 +1027,7 @@ fn configuration(allocator: Allocator, options: Options) !Configuration {
         .detailed_capture = options.detailed,
         .corpus = if (exploring) options.corpus else null,
         .exploration_options = try native_options.toOwnedSlice(allocator),
+        .performance_options = try performanceOptions(allocator),
     };
 }
 
@@ -847,7 +1044,7 @@ fn pathsOverlap(allocator: Allocator, left: []const u8, right: []const u8) !bool
 }
 
 fn createReportDirectory(allocator: Allocator, override: ?[]const u8) ![]const u8 {
-    const path = override orelse try std.fmt.allocPrint(allocator, ".roc-fuzz/reports/{d}-{d}", .{ std.c.getpid(), monotonicMilliseconds() });
+    const path = override orelse try std.fmt.allocPrint(allocator, ".roc-star/reports/{d}-{d}", .{ std.c.getpid(), monotonicMilliseconds() });
     if (override != null) {
         var dir = std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -1126,6 +1323,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.breadcrumbs = breadcrumb_path;
         report.breadcrumb_complete = health.breadcrumb_sequence % 2 == 0 and health.breadcrumb_truncated == 0;
     }
+    report.worst_case_summary = try worstCaseSummary(allocator, try performanceOptions(allocator));
     return report;
 }
 
@@ -1145,6 +1343,7 @@ fn printResult(allocator: Allocator, report: Report, report_dir: []const u8) !vo
         }
         try message.print(allocator, "  {s}\n", .{goal});
     }
+    try baselineConsole(allocator, report, &message);
     // One replayed input is no campaign, so it is told what it reached.
     if (commandIs(report.goals.status, "not_graded") and report.examples.len == 1) {
         const reached = report.examples[0].goals_reached orelse &.{};
@@ -1195,13 +1394,527 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     const path = try std.fs.path.join(allocator, &.{ report_dir, "report.json" });
     try atomicWrite(allocator, path, try json(allocator, report));
     const summary_path = try std.fs.path.join(allocator, &.{ report_dir, "summary.md" });
-    const summary = try std.fmt.allocPrint(allocator, "# roc-fuzz: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, try goalSummary(allocator, report.goals) });
+    var baseline: std.ArrayList(u8) = .empty;
+    try baselineConsole(allocator, report, &baseline);
+    const baseline_section = if (baseline.items.len == 0) "" else try std.fmt.allocPrint(allocator, "\n## Allocation baseline\n\n```\n{s}```\n", .{baseline.items});
+    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, baseline_section, try goalSummary(allocator, report.goals) });
     try atomicWrite(allocator, summary_path, summary);
 }
 
 fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
     try writeReportFiles(allocator, report, report_dir);
-    if (!commandIs(report.command, "measure")) try printResult(allocator, report, report_dir);
+    if (!commandIs(report.command, "measure")) try printConsole(allocator, report, report_dir);
+}
+
+fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+    if (agent.enabled) return printAgentReport(allocator, report, report_dir);
+    return printResult(allocator, report, report_dir);
+}
+
+// ---------------------------------------------------------------------------
+// Agent output (see perf/agent.zig)
+
+/// The absolute executable, to render inputs with, and the invocation's
+/// arguments after the executable, to repeat.
+var supervisor_executable: []const u8 = "";
+var invocation: []const []const u8 = &.{};
+var current_target: []const u8 = "";
+/// The baseline options of this invocation, which an `accept` it suggests
+/// must repeat.
+var baseline_option: ?[]const u8 = null;
+var profile_option: []const u8 = "default";
+
+/// The `accept` that acts on this invocation's baseline comparison.
+fn acceptCommand(allocator: Allocator, target: []const u8, raise: bool, for_agent: bool) []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.append(allocator, "accept") catch {};
+    if (baseline_option) |path| parts.append(allocator, std.fmt.allocPrint(allocator, "--baseline={s}", .{path}) catch "") catch {};
+    if (!commandIs(profile_option, "default")) parts.append(allocator, std.fmt.allocPrint(allocator, "--profile={s}", .{profile_option}) catch "") catch {};
+    if (raise) parts.append(allocator, "--allow-increase") catch {};
+    if (for_agent) parts.append(allocator, agent.flag) catch {};
+    return agentCommand(allocator, target, parts.items);
+}
+
+/// `EXAMPLE: REGION STATISTIC OBSERVED, accepted CEILING`, or, for a ceiling
+/// `accept` moved, `EXAMPLE: REGION STATISTIC OLD -> NEW`.
+fn statisticChangeText(allocator: Allocator, change: StatisticChange, moved: bool) []const u8 {
+    if (moved) return std.fmt.allocPrint(allocator, "{s}: {s} {s} {d} -> {d}", .{ change.example, change.region, change.statistic, change.accepted, change.observed }) catch "";
+    return std.fmt.allocPrint(allocator, "{s}: {s} {s} {d}, accepted {d}", .{ change.example, change.region, change.statistic, change.observed, change.accepted }) catch "";
+}
+
+/// How many baseline values or examples the console lists; the report lists them all.
+const printed_change_limit = 8;
+
+fn printStatisticChanges(allocator: Allocator, message: *std.ArrayList(u8), changes: []const StatisticChange, moved: bool) !void {
+    for (changes, 0..) |change, index| {
+        if (index == printed_change_limit) {
+            try message.print(allocator, "  and {d} more, listed in report.json\n", .{changes.len - index});
+            break;
+        }
+        try message.print(allocator, "  {s}\n", .{statisticChangeText(allocator, change, moved)});
+    }
+}
+
+fn printExampleChanges(allocator: Allocator, message: *std.ArrayList(u8), changes: []const ExampleChange) !void {
+    for (changes, 0..) |change, index| {
+        if (index == printed_change_limit) {
+            try message.print(allocator, "  and {d} more, listed in report.json\n", .{changes.len - index});
+            break;
+        }
+        try message.print(allocator, "  {s}: {s}\n", .{ change.example, change.detail });
+    }
+}
+
+fn plural(count: usize, one: []const u8, many: []const u8) []const u8 {
+    return if (count == 1) one else many;
+}
+
+/// The console lines for the allocation baseline: what moved, and what to run.
+fn baselineConsole(allocator: Allocator, report: Report, message: *std.ArrayList(u8)) !void {
+    const comparison = report.baseline_comparison;
+    const exceeded = comparison.exceeded;
+    const improved = comparison.improved;
+    const changed = comparison.changed_examples;
+    if (commandIs(report.command, "accept")) {
+        if (commandIs(report.baseline_status, "exceeded")) {
+            try message.print(allocator, "accept refused: {d} {s} would rise above the baseline; nothing was written:\n", .{ exceeded.len, plural(exceeded.len, "value", "values") });
+            try printStatisticChanges(allocator, message, exceeded, false);
+            try message.print(allocator, "To raise them, if the increase is intended: {s}\n", .{comparison.next_command orelse ""});
+            return;
+        }
+        if (!commandIs(report.baseline_status, "accepted")) return;
+        if (improved.len != 0) try message.print(allocator, "Tightened {d} {s}:\n", .{ improved.len, plural(improved.len, "value", "values") });
+        try printStatisticChanges(allocator, message, improved, true);
+        if (exceeded.len != 0) try message.print(allocator, "Raised {d} {s} (--allow-increase):\n", .{ exceeded.len, plural(exceeded.len, "value", "values") });
+        try printStatisticChanges(allocator, message, exceeded, true);
+        if (changed.len != 0) try message.print(allocator, "Recorded ceilings for {d} {s}:\n", .{ changed.len, plural(changed.len, "example", "examples") });
+        try printExampleChanges(allocator, message, changed);
+        return;
+    }
+    if (exceeded.len != 0) {
+        try message.print(allocator, "Above the baseline ({d} {s}):\n", .{ exceeded.len, plural(exceeded.len, "value", "values") });
+        try printStatisticChanges(allocator, message, exceeded, false);
+    }
+    if (changed.len != 0) {
+        try message.print(allocator, "Needs acceptance ({d} {s}; the accepted ceilings describe another input or other regions):\n", .{ changed.len, plural(changed.len, "example", "examples") });
+        try printExampleChanges(allocator, message, changed);
+    }
+    if (improved.len != 0) {
+        try message.print(allocator, "Below the baseline ({d} {s}; this does not fail the run):\n", .{ improved.len, plural(improved.len, "value", "values") });
+        try printStatisticChanges(allocator, message, improved, false);
+    }
+    const next = comparison.next_command orelse return;
+    if (exceeded.len != 0) {
+        try message.print(allocator, "If the increase is intended, raise the baseline: {s}\n", .{next});
+    } else if (changed.len != 0) {
+        try message.print(allocator, "Record ceilings for them: {s}\n", .{next});
+    } else if (improved.len != 0) {
+        try message.print(allocator, "Tighten the baseline: {s}\n", .{next});
+    }
+}
+
+/// `EXE [--target=NAME] PART...`, every part one shell word.
+fn agentCommand(allocator: Allocator, target: []const u8, parts: []const []const u8) []const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    text.appendSlice(allocator, agent.shellWord(allocator, display_executable)) catch {};
+    if (selector_needed) text.print(allocator, " {s}", .{agent.targetWord(allocator, target)}) catch {};
+    for (parts) |part| text.print(allocator, " {s}", .{agent.shellWord(allocator, part)}) catch {};
+    return text.items;
+}
+
+/// This invocation again, in agent mode.
+fn rerunCommand(allocator: Allocator, target: []const u8) []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    for (invocation) |arg| {
+        if (std.mem.startsWith(u8, arg, "--report-dir=")) continue;
+        parts.append(allocator, arg) catch {};
+    }
+    for (performance_arguments) |arg| if (!std.mem.startsWith(u8, arg, "--progress-fd=")) parts.append(allocator, arg) catch {};
+    parts.append(allocator, agent.flag) catch {};
+    return agentCommand(allocator, target, parts.items);
+}
+
+/// The command-line budgets, which a replay must repeat to fail the same way.
+fn budgetArguments(allocator: Allocator) []const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    for (performance_arguments) |arg| {
+        if (std.mem.startsWith(u8, arg, "--max-") and !std.mem.startsWith(u8, arg, "--max-growth=")) parts.append(allocator, arg) catch {};
+        if (std.mem.startsWith(u8, arg, "--per-byte-floor=")) parts.append(allocator, arg) catch {};
+    }
+    return parts.items;
+}
+
+fn concat(allocator: Allocator, a: []const []const u8, b: []const []const u8) []const []const u8 {
+    const out = allocator.alloc([]const u8, a.len + b.len) catch return a;
+    @memcpy(out[0..a.len], a);
+    @memcpy(out[a.len..], b);
+    return out;
+}
+
+/// What a child's span of the campaign log says about how it ended.
+const LogFacts = struct {
+    /// Failure lines (crash and assertion messages, budget and leak
+    /// reports, libFuzzer errors), first seen first.
+    messages: []const []const u8 = &.{},
+    /// Where libFuzzer saved the failing input.
+    witness: ?[]const u8 = null,
+    /// The last lines, when nothing else explains the end.
+    tail: []const []const u8 = &.{},
+};
+
+fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
+    const limit: u64 = 1024 * 1024;
+    const start = span.offset + (span.length -| limit);
+    const length: usize = @intCast(@min(span.length, limit));
+    const path_z = allocator.dupeSentinel(u8, path, 0) catch return .{};
+    const file = std.c.fopen(path_z.ptr, "rb") orelse return .{};
+    defer _ = std.c.fclose(file);
+    const bytes = allocator.alloc(u8, length) catch return .{};
+    const got = std.c.pread(fileno(file), bytes.ptr, length, @intCast(start));
+    if (got <= 0) return .{};
+    const text = bytes[0..@intCast(got)];
+    const markers = [_][]const u8{
+        "[roc crashed]",                   "[roc expect failed]",
+        "[roc-star budget exceeded]",      "[roc-star leak]",
+        "[roc-star invalid observation]",  "[roc-star observation failure]",
+        "roc-star: ",                      "ERROR: libFuzzer",
+        "ALARM: working on the last Unit",
+    };
+    var messages: std.ArrayList([]const u8) = .empty;
+    var witness: ?[]const u8 = null;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        lines.append(allocator, line) catch {};
+        if (std.mem.indexOf(u8, line, "Test unit written to ")) |at| witness = line[at + "Test unit written to ".len ..];
+        for (markers) |marker| {
+            const at = std.mem.indexOf(u8, line, marker) orelse continue;
+            const message = std.mem.trimStart(u8, line[at..], "= ");
+            const seen = for (messages.items) |m| {
+                if (std.mem.eql(u8, m, message)) break true;
+            } else false;
+            if (!seen and messages.items.len < 6) messages.append(allocator, message) catch {};
+            break;
+        }
+    }
+    const tail_from = lines.items.len -| 5;
+    return .{ .messages = messages.items, .witness = witness, .tail = lines.items[tail_from..] };
+}
+
+/// The target's `show` of an input, rendered by a fresh worker with its own
+/// temporary log, so the report directory gains no file.
+fn renderShown(allocator: Allocator, input_path: []const u8) ?[]const u8 {
+    if (supervisor_executable.len == 0) return null;
+    const directory = std.fmt.allocPrintSentinel(allocator, "/tmp/roc-star-agent-XXXXXX", .{}, 0) catch return null;
+    if (mkdtemp(directory.ptr) == null) return null;
+    defer std.Io.Dir.cwd().deleteTree(io(), directory) catch {};
+    const shown_path = std.fs.path.join(allocator, &.{ directory, "shown.txt" }) catch return null;
+    const log_path = std.fs.path.join(allocator, &.{ directory, "show.log" }) catch return null;
+    const argv = [_][]const u8{ supervisor_executable, "__quality-worker", input_path, shown_path, "show" };
+    const result = runChild(allocator, &argv, log_path, 10_000) catch return null;
+    if (!result.passed()) return null;
+    return readFile(allocator, shown_path, max_json_len) catch null;
+}
+
+fn agentMessages(doc: *agent.Doc, facts: LogFacts) void {
+    if (facts.messages.len == 0) {
+        if (facts.tail.len == 0) return;
+        doc.raw("- last log lines:\n");
+        for (facts.tail) |line| doc.block("    ", line, 1, 300);
+        return;
+    }
+    for (facts.messages) |message| {
+        doc.raw("- message: ");
+        doc.block("", message, 1, 1500);
+    }
+}
+
+fn agentInput(doc: *agent.Doc, allocator: Allocator, label: []const u8, path: []const u8) void {
+    const bytes = readFile(allocator, path, max_input_len) catch {
+        doc.p("- {s}: `{s}` (unreadable)\n", .{ label, path });
+        return;
+    };
+    doc.p("- {s}: `{s}` ({d} bytes)\n", .{ label, path, bytes.len });
+    if (renderShown(allocator, path)) |shown| {
+        doc.raw("- shown input:\n");
+        doc.block("    ", shown, 12, 300);
+    }
+}
+
+fn jsonFloat(value: ?std.json.Value) ?f64 {
+    return switch (value orelse return null) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+/// One finding per metric of a worst-case search (`--maximize`), from its
+/// `summary.json`. Returns the last finding number used.
+fn agentWorstCases(doc: *agent.Doc, allocator: Allocator, target: []const u8, path: []const u8, first: usize) usize {
+    var number = first;
+    const bytes = readFile(allocator, path, max_json_len) catch return number;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{}) catch return number;
+    const entries = if (value == .object) value.object.get("entries") orelse return number else return number;
+    if (entries != .array) return number;
+    for (entries.array.items) |entry| {
+        if (entry != .object) continue;
+        const metric = if (entry.object.get("metric")) |m| (if (m == .string) m.string else "?") else "?";
+        const per_byte = if (entry.object.get("per_byte")) |p| p == .bool and p.bool else false;
+        const input = if (entry.object.get("input")) |i| (if (i == .string) i.string else "") else "";
+        number += 1;
+        doc.p("### {d}. worst-case search: {s}{s}\n", .{ number, metric, if (per_byte) " per byte" else "" });
+        doc.p("- worst: {s} {s}{s} for a {d:.0}-byte input", .{ agent.fmtCount(allocator, jsonFloat(entry.object.get("worst")) orelse 0), metric, if (per_byte) " per byte" else "", jsonFloat(entry.object.get("input_length")) orelse 0 });
+        if (jsonFloat(entry.object.get("worst_over_median"))) |ratio| doc.p(", {d:.1}x the median input", .{ratio});
+        doc.p("; witness `{s}`\n", .{input});
+        if (entry.object.get("worst_case_exponent")) |fit| if (fit == .object) {
+            doc.p("- the worst input of each size grows as size^{d:.2} (r2 {d:.2}, {d:.0} size classes)\n", .{ jsonFloat(fit.object.get("exponent")) orelse 0, jsonFloat(fit.object.get("r2")) orelse 0, jsonFloat(fit.object.get("points")) orelse 0 });
+        };
+        if (entry.object.get("growth_claim_holds")) |holds| if (holds == .bool) {
+            doc.p("- growth claim size^{d:.2}: {s}\n", .{ jsonFloat(entry.object.get("growth_claim")) orelse 0, if (holds.bool) "holds" else "FAILS" });
+        };
+        if (input.len != 0) {
+            doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input, agent.flag })});
+            const keep = std.fmt.allocPrint(allocator, "--keep-cost={s}{s}:90", .{ metric, if (per_byte) "-per-byte" else "" }) catch "--keep-cost=instructions:90";
+            doc.p("- shrink it keeping the cost: `{s}`\n", .{agentCommand(allocator, target, &.{ "minimize", input, ".roc-star/minimized-worst", keep, agent.flag })});
+        }
+    }
+    doc.p("- search summary: `{s}`\n", .{path});
+    return number;
+}
+
+fn outcomeExit(outcome: []const u8) u8 {
+    if (commandIs(outcome, "passed")) return 0;
+    if (commandIs(outcome, "infrastructure_error")) return 2;
+    return 1;
+}
+
+fn joinNames(allocator: Allocator, names: []const []const u8, limit: usize) []const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (names, 0..) |name, i| {
+        if (i == limit) {
+            text.print(allocator, ", and {d} more", .{names.len - limit}) catch {};
+            break;
+        }
+        text.print(allocator, "{s}{s}", .{ if (i == 0) "" else ", ", name }) catch {};
+    }
+    return text.items;
+}
+
+fn agentStatisticChanges(doc: *agent.Doc, indent: []const u8, changes: []const StatisticChange, moved: bool) void {
+    for (changes, 0..) |change, index| {
+        if (index == 20) {
+            doc.p("{s}- and {d} more: `baseline_comparison` in the report\n", .{ indent, changes.len - index });
+            break;
+        }
+        if (moved) {
+            doc.p("{s}- `{s}`, region `{s}`: {s} {d} -> {d}\n", .{ indent, change.example, change.region, change.statistic, change.accepted, change.observed });
+        } else doc.p("{s}- `{s}`, region `{s}`: {s} {d}, accepted {d}\n", .{ indent, change.example, change.region, change.statistic, change.observed, change.accepted });
+    }
+}
+
+/// The allocation baseline's findings: values above their ceilings, values
+/// an `accept --allow-increase` raised, and examples recorded afresh or
+/// needing it. Returns the last finding number used.
+fn agentBaseline(doc: *agent.Doc, allocator: Allocator, report: Report, first: usize) usize {
+    var number = first;
+    const comparison = report.baseline_comparison;
+    const target = report.target;
+    const accepting = commandIs(report.command, "accept");
+    const accepted = commandIs(report.baseline_status, "accepted");
+    if (comparison.exceeded.len != 0 and (accepted or commandIs(report.baseline_status, "exceeded"))) {
+        number += 1;
+        if (accepted) {
+            doc.p("### {d}. raised {d} accepted allocation {s} (--allow-increase)\n", .{ number, comparison.exceeded.len, plural(comparison.exceeded.len, "value", "values") });
+        } else doc.p("### {d}. allocations above the baseline ({d} {s})\n", .{ number, comparison.exceeded.len, plural(comparison.exceeded.len, "value", "values") });
+        agentStatisticChanges(doc, "", comparison.exceeded, accepted);
+        if (!accepted) {
+            doc.p("- baseline: `{s}`; observations: `examples[].observations` in the report\n", .{report.baseline_path});
+            for (report.examples) |example| if (commandIs(example.name, comparison.exceeded[0].example)) {
+                doc.p("- see where `{s}` allocates: `{s}`\n", .{ example.name, agentCommand(allocator, target, &.{ "profile", example.input_path, agent.flag }) });
+                break;
+            };
+            doc.p("- {s}if the increase is intended, raise the ceilings: `{s}`\n", .{ if (accepting) "nothing was written; " else "", acceptCommand(allocator, target, true, true) });
+        }
+    }
+    if (comparison.changed_examples.len != 0 and (accepted or commandIs(report.baseline_status, "changed") or commandIs(report.baseline_status, "exceeded"))) {
+        number += 1;
+        const count = comparison.changed_examples.len;
+        if (accepted) {
+            doc.p("### {d}. recorded ceilings for {d} {s}\n", .{ number, count, plural(count, "example", "examples") });
+        } else doc.p("### {d}. allocation baseline needs acceptance ({d} {s})\n", .{ number, count, plural(count, "example", "examples") });
+        for (comparison.changed_examples, 0..) |change, index| {
+            if (index == 20) {
+                doc.p("- and {d} more: `baseline_comparison` in the report\n", .{count - index});
+                break;
+            }
+            doc.p("- `{s}`: {s}\n", .{ change.example, change.detail });
+        }
+        if (!accepted) {
+            doc.raw("- the accepted ceilings describe another input or other regions, so they are not compared\n");
+            if (comparison.exceeded.len == 0) doc.p("- record ceilings for them: `{s}`\n", .{acceptCommand(allocator, target, false, true)});
+        }
+    }
+    return number;
+}
+
+fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+    var doc = agent.Doc.init(allocator);
+    const target = report.target;
+    const exit = outcomeExit(report.outcome);
+    const single_input = commandIs(report.command, "replay");
+    const exploring = !commandIs(report.exploration.status, "not_requested") and !commandIs(report.exploration.status, "skipped");
+    const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
+
+    // The findings, counted first so the verdict can name the first.
+    var failed_examples: std.ArrayList(usize) = .empty;
+    for (report.examples, 0..) |example, i| if (!commandIs(example.outcome, "passed")) try failed_examples.append(allocator, i);
+    const exploration_finding = commandIs(report.exploration.status, "finding");
+
+    doc.p("# roc-star {s}: {s}\n", .{ report.command, target });
+    doc.p("verdict: {s} (exit {d})", .{ report.outcome, exit });
+    if (commandIs(report.outcome, "passed")) {
+        if (single_input) {
+            doc.raw(": the input passed");
+        } else if (commandIs(report.command, "accept")) {
+            const comparison = report.baseline_comparison;
+            doc.p(": accepted the observations of {d} examples as the baseline: tightened {d} {s}, raised {d}, recorded ceilings for {d} {s}", .{ report.examples.len, comparison.improved.len, plural(comparison.improved.len, "value", "values"), comparison.exceeded.len, comparison.changed_examples.len, plural(comparison.changed_examples.len, "example", "examples") });
+        } else {
+            if (report.examples.len != 0) doc.p(": {d} example{s} passed", .{ report.examples.len, if (report.examples.len == 1) "" else "s" });
+            if (commandIs(report.baseline_status, "matched")) doc.raw(", at the allocation baseline");
+            if (commandIs(report.baseline_status, "improved")) doc.p(", {d} allocation {s} below the baseline", .{ report.baseline_comparison.improved.len, plural(report.baseline_comparison.improved.len, "value", "values") });
+            if (exploring) doc.p("{s}exploration ran {d} inputs ({d} kept) without a finding", .{ if (report.examples.len != 0) "; " else ": ", report.exploration.attempted, report.exploration.accepted });
+        }
+    } else if (failed_examples.items.len > 0) {
+        const first = report.examples[failed_examples.items[0]];
+        if (single_input) {
+            doc.p(": the input failed ({s})", .{first.finding_kind orelse first.outcome});
+        } else doc.p(": {d} of {d} examples failed, first {s} ({s})", .{ failed_examples.items.len, report.examples.len, first.name, first.finding_kind orelse first.outcome });
+    } else if (exploration_finding) {
+        doc.p(": exploration found a failing input ({s})", .{report.exploration.finding_kind orelse "unknown"});
+    } else if (commandIs(report.baseline_status, "exceeded")) {
+        const exceeded = report.baseline_comparison.exceeded;
+        const refused = commandIs(report.command, "accept");
+        doc.p(": {s}{d} allocation {s} {s} the baseline, such as {s}", .{ if (refused) "accept refused and wrote nothing; " else "", exceeded.len, plural(exceeded.len, "value", "values"), if (refused) "would rise above" else "above", statisticChangeText(allocator, exceeded[0], false) });
+    } else if (commandIs(report.outcome, "baseline_changed")) {
+        const changed = report.baseline_comparison.changed_examples;
+        doc.p(": {d} example{s} need{s} acceptance: the accepted ceilings describe another input or other regions", .{ changed.len, if (changed.len == 1) "" else "s", if (changed.len == 1) "s" else "" });
+    } else if (commandIs(report.outcome, "inconclusive")) {
+        if (exploring and report.exploration.accepted == 0) {
+            doc.raw(": exploration kept no input, so nothing was tested");
+        } else doc.p(": no rule broke, but {d} of {d} goals were never reached", .{ report.goals.unreached.len, report.goals.declared });
+    } else if (report.error_message) |message| {
+        doc.p(": {s}", .{message});
+    }
+    doc.raw("\n");
+    if (!single_input) {
+        doc.p("campaign: {d} example{s}; baseline {s}; exploration {s}", .{ report.examples.len, if (report.examples.len == 1) "" else "s", report.baseline_status, report.exploration.status });
+        if (exploring) doc.p(" ({d} inputs: {d} kept, {d} rejected)", .{ report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
+        if (report.goals.declared != 0) doc.p("; goals reached {d} of {d}", .{ report.goals.reached, report.goals.declared });
+        doc.raw("\n");
+    } else if (report.goals.declared != 0) {
+        const reached = if (report.examples.len == 1) report.examples[0].goals_reached orelse &.{} else &.{};
+        doc.p("goals this input reached: {d} of {d}{s}{s}\n", .{ reached.len, report.goals.declared, if (reached.len == 0) "" else ": ", joinNames(allocator, reached, 12) });
+    }
+
+    doc.section("Findings");
+    var number: usize = 0;
+    for (failed_examples.items) |index| {
+        const example = report.examples[index];
+        number += 1;
+        if (single_input) {
+            doc.p("### {d}. input: {s}", .{ number, example.outcome });
+        } else doc.p("### {d}. example {s}: {s}", .{ number, example.name, example.outcome });
+        if (example.finding_kind) |kind| doc.p(" ({s})", .{kind});
+        doc.raw("\n");
+        agentMessages(&doc, logFacts(allocator, log_path, example.log));
+        if (commandIs(example.outcome, "rejected")) doc.raw("- the target rejected the input (`Fuzz.reject` or a nonzero outcome): an example must be kept\n");
+        // A replay's input is the file it was given; the re-run repeats it.
+        const input_path = if (single_input) example.name else example.input_path;
+        if (number <= 3) agentInput(&doc, allocator, "input", input_path) else doc.p("- input: `{s}`\n", .{input_path});
+        if (!single_input) doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", example.input_path }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+        if (example.finding_kind != null and commandIs(example.finding_kind.?, "performance_budget")) doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input_path, agent.flag })});
+    }
+    if (exploration_finding) {
+        number += 1;
+        const kind = report.exploration.finding_kind orelse "unknown";
+        doc.p("### {d}. exploration: {s}\n", .{ number, kind });
+        const span = report.exploration.log orelse LogSpan{};
+        const facts = logFacts(allocator, log_path, span);
+        agentMessages(&doc, facts);
+        const witness = facts.witness orelse report.exploration.original_input;
+        if (witness) |path| {
+            agentInput(&doc, allocator, "witness", path);
+            if (facts.witness == null and !report.exploration.original_input_complete) doc.raw("- the saved input may be incomplete: the worker died while it was being recorded\n");
+            const budgets = budgetArguments(allocator);
+            doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", path }, concat(allocator, budgets, &.{agent.flag})))});
+            doc.p("- minimize: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "minimize", path, ".roc-star/minimized" }, concat(allocator, budgets, &.{agent.flag})))});
+            if (commandIs(kind, "performance_budget")) {
+                doc.p("- measure its costs: `{s}`\n", .{agentCommand(allocator, target, &.{ "cost", path, agent.flag })});
+                doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", path, agent.flag })});
+            }
+            doc.p("- keep it as an example after the fix: `{s}` (prints a `Fuzz.saved` declaration)\n", .{agentCommand(allocator, target, &.{ "retain", path, "--name=regression", "--output=.roc-star/retained" })});
+        } else doc.raw("- witness: not saved\n");
+    }
+    if (report.exploration.worst_case_summary) |summary| number = agentWorstCases(&doc, allocator, target, summary, number);
+    number = agentBaseline(&doc, allocator, report, number);
+    if (report.goals.unreached.len != 0 and !single_input) {
+        number += 1;
+        doc.p("### {d}. goals never reached ({d} of {d})\n", .{ number, report.goals.unreached.len, report.goals.declared });
+        doc.p("- unreached: {s}\n", .{joinNames(allocator, report.goals.unreached, 20)});
+        if (!report.goals.required) doc.raw("- not required here: they do not change the outcome\n");
+        doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
+    }
+    if (commandIs(report.outcome, "inconclusive") and exploring and report.exploration.accepted == 0) {
+        number += 1;
+        doc.p("### {d}. no input was kept\n", .{number});
+        doc.p("- exploration ran {d} inputs and the target rejected all of them; check what the generator produces and what the test rejects\n", .{report.exploration.attempted});
+    }
+    if (commandIs(report.outcome, "infrastructure_error")) {
+        number += 1;
+        doc.p("### {d}. infrastructure error: {s}\n", .{ number, report.error_message orelse report.preparation.error_message orelse "unknown" });
+        agentMessages(&doc, logFacts(allocator, log_path, report.preparation.log orelse LogSpan{ .offset = 0, .length = logSize(log_path) catch 0 }));
+    }
+    if (number == 0) doc.raw("none\n");
+
+    doc.section("Limits");
+    var limits: usize = 0;
+    if (commandIs(report.outcome, "passed") and exploring) {
+        doc.p("- exploration is evidence, not proof: {d} inputs found no failure\n", .{report.exploration.attempted});
+        limits += 1;
+    }
+    if (commandIs(report.command, "check") and !commandIs(report.outcome, "infrastructure_error")) {
+        doc.p("- check runs only the declared examples; `{s}` searches beyond them\n", .{agentCommand(allocator, target, &.{ "explore", agent.flag })});
+        limits += 1;
+    }
+    if (commandIs(report.baseline_status, "unbaselined")) {
+        doc.p("- no allocation baseline for this host and profile, so allocation changes are not compared; `{s}` records one\n", .{acceptCommand(allocator, target, false, true)});
+        limits += 1;
+    }
+    if (report.examples.len == 0 and !single_input and !commandIs(report.outcome, "infrastructure_error")) {
+        doc.raw("- the target declares no examples\n");
+        limits += 1;
+    }
+    if (!report.exploration.breadcrumb_complete) {
+        doc.raw("- the breadcrumbs of the failing run are incomplete\n");
+        limits += 1;
+    }
+    if (limits == 0) doc.raw("none\n");
+
+    doc.section("Next commands");
+    doc.raw("- rebuild after a change: `roc build --fuzz APP.roc --output=");
+    doc.raw(agent.shellWord(allocator, display_executable));
+    doc.raw("`\n");
+    if (commandIs(report.baseline_status, "improved")) {
+        const improved = report.baseline_comparison.improved;
+        doc.p("- tighten the allocation baseline to {d} lower {s}: `{s}`\n", .{ improved.len, plural(improved.len, "value", "values"), acceptCommand(allocator, target, false, true) });
+        agentStatisticChanges(&doc, "  ", improved, false);
+    }
+    doc.p("- re-run: `{s}`\n", .{rerunCommand(allocator, target)});
+    doc.p("- full report: `{s}/report.json` (format {s}); campaign log: `{s}`\n", .{ report_dir, report_format, log_path });
+    doc.emit();
 }
 
 fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter) !u8 {
@@ -1224,7 +1937,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
     if (commandIs(prepared.evidence.status, "failed")) {
         // The reason, such as an invalid goal inventory, is in the child's
         // output, which is all the log holds so far.
-        if (try logSize(log_path) <= 16 * 1024) printLog(log_path, allocator) catch {};
+        if (!agent.enabled and try logSize(log_path) <= 16 * 1024) printLog(log_path, allocator) catch {};
         report.outcome = "infrastructure_error";
         report.error_message = prepared.evidence.error_message;
         report.exploration = .{ .status = "skipped", .skipped_reason = "example_preparation_failed" };
@@ -1280,6 +1993,26 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             try saveReport(allocator, report, report_dir);
             return 2;
         };
+        var accepted_entry: ?BaselineEntry = null;
+        if (prior) |baseline| for (baseline.entries) |entry| {
+            if (commandIs(entry.host_target, current.host_target) and commandIs(entry.profile, current.profile)) {
+                accepted_entry = entry;
+                break;
+            }
+        };
+        baseline_option = options.baseline;
+        profile_option = options.profile;
+        if (accepted_entry) |entry| {
+            report.baseline_comparison = try compareEntries(allocator, entry, current);
+        } else if (commandIs(options.command, "accept")) report.baseline_comparison.changed_examples = try newExamples(allocator, current);
+        if (commandIs(options.command, "accept") and report.baseline_comparison.exceeded.len != 0 and !options.allow_increase) {
+            // A ceiling rises only by an explicit choice. Nothing is written.
+            report.outcome = "finding";
+            report.baseline_status = "exceeded";
+            report.baseline_comparison.next_command = acceptCommand(allocator, target, true, false);
+            try saveReport(allocator, report, report_dir);
+            return 1;
+        }
         if (commandIs(options.command, "accept")) {
             const updated = try replaceEntry(allocator, prior, target, current);
             const updated_bytes = try json(allocator, updated);
@@ -1292,7 +2025,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
                 report.error_message = @errorName(err);
                 const failed_report_path = try std.fs.path.join(allocator, &.{ report_dir, "report.json" });
                 atomicWrite(allocator, failed_report_path, try json(allocator, report)) catch {};
-                printResult(allocator, report, report_dir) catch {};
+                printConsole(allocator, report, report_dir) catch {};
                 return 2;
             };
             atomicWrite(allocator, baseline_path, updated_bytes) catch |err| {
@@ -1304,19 +2037,21 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             };
             // A console allocation failure cannot turn a committed acceptance
             // into a failed transaction. All durable outputs already exist.
-            printResult(allocator, report, report_dir) catch {};
+            printConsole(allocator, report, report_dir) catch {};
             return 0;
-        } else {
+        } else if (accepted_entry == null) {
             report.baseline_status = "unbaselined";
-            if (prior) |baseline| for (baseline.entries) |entry| {
-                if (commandIs(entry.host_target, current.host_target) and commandIs(entry.profile, current.profile)) {
-                    report.baseline_status = if (entryEqual(entry, current)) "matched" else "changed";
-                    break;
-                }
-            };
-            if (commandIs(report.baseline_status, "changed")) {
-                report.outcome = "baseline_changed";
-                report.exploration = .{ .status = "skipped", .skipped_reason = "baseline_changed" };
+            if (examples.len != 0) report.baseline_comparison.next_command = acceptCommand(allocator, target, false, false);
+        } else {
+            // Values at or below their ceilings pass. One above is a finding;
+            // an example whose input or regions changed has no ceiling yet.
+            const comparison = &report.baseline_comparison;
+            report.baseline_status = comparison.status();
+            if (!commandIs(report.baseline_status, "matched")) comparison.next_command = acceptCommand(allocator, target, comparison.exceeded.len != 0, false);
+            if (comparison.exceeded.len != 0 or comparison.changed_examples.len != 0) {
+                const exceeded = comparison.exceeded.len != 0;
+                report.outcome = if (exceeded) "finding" else "baseline_changed";
+                report.exploration = .{ .status = "skipped", .skipped_reason = if (exceeded) "baseline_exceeded" else "baseline_changed" };
                 try saveReport(allocator, report, report_dir);
                 return 1;
             }
@@ -1460,8 +2195,8 @@ fn canonicalPath(allocator: Allocator, path: []const u8) ![]const u8 {
 
 fn sameFile(allocator: Allocator, input: []const u8, output: []const u8) !bool {
     if (std.mem.eql(u8, try canonicalPath(allocator, input), try canonicalPath(allocator, output))) return true;
-    const input_z = try allocator.dupeZ(u8, input);
-    const output_z = try allocator.dupeZ(u8, output);
+    const input_z = try allocator.dupeSentinel(u8, input, 0);
+    const output_z = try allocator.dupeSentinel(u8, output, 0);
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var first = std.mem.zeroes(linux.Statx);
@@ -1504,7 +2239,7 @@ fn requireEmptyDirectory(path: []const u8) !void {
 }
 
 fn printLog(path: []const u8, allocator: Allocator) !void {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     const file = std.c.fopen(path_z.ptr, "rb") orelse return error.CannotReadLog;
     defer _ = std.c.fclose(file);
     var buffer: [64 * 1024]u8 = undefined;
@@ -1551,11 +2286,16 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
             try arguments.append(allocator, try std.fmt.allocPrint(allocator, "-runs={s}", .{value}));
         } else if (!std.mem.startsWith(u8, argument, "--time=") and !std.mem.startsWith(u8, argument, "--timeout=")) return error.UnsupportedFindingOption;
     }
+    var finding: FindingRun = .{ .command = options.command, .input = input, .output = output, .log_path = log_path, .original_len = original.len };
     if (!minimizing) {
         try std.Io.Dir.createDirPath(.cwd(), io(), output_path);
         try arguments.appendSlice(allocator, &.{ "-merge=1", output_path, input_path });
         const result = try runChild(allocator, arguments.items, log_path, deadline);
-        try printLog(log_path, allocator);
+        if (agent.enabled) {
+            finding.exit = if (result.passed()) 0 else 1;
+            finding.timed_out = result.timed_out;
+            printFindingRun(allocator, finding);
+        } else try printLog(log_path, allocator);
         return if (result.passed()) 0 else 1;
     }
     if (std.fs.path.dirname(output_path)) |parent| try std.Io.Dir.createDirPath(.cwd(), io(), parent);
@@ -1567,8 +2307,27 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     try writeFile(allocator, staged_input, original);
     try arguments.appendSlice(allocator, &.{ "-minimize_crash=1", try std.fmt.allocPrint(allocator, "-exact_artifact_path={s}", .{staged_output}), staged_input });
     const result = try runChild(allocator, arguments.items, log_path, deadline);
-    try printLog(log_path, allocator);
-    if (!result.passed()) return 1;
+    if (!agent.enabled) try printLog(log_path, allocator);
+    finding.timed_out = result.timed_out;
+    if (!result.passed()) {
+        // Each minimization step writes the smaller failing input it found
+        // to the staged output before the next step re-runs it, so a
+        // minimization stopped by the deadline still leaves a smaller
+        // witness (possibly not yet re-verified by a fresh process). Keep it.
+        if (result.timed_out) if (readFile(allocator, staged_output, max_input_len)) |partial| {
+            if (partial.len < original.len) {
+                try atomicWrite(allocator, output, partial);
+                if (agent.enabled) {
+                    finding.reduced_len = partial.len;
+                    printFindingRun(allocator, finding);
+                } else writeFd(2, try std.fmt.allocPrint(allocator, "roc-star: minimization stopped at the deadline; kept the smallest witness found so far ({d} of {d} bytes) in {s}; replay it to confirm\n", .{ partial.len, original.len, output }));
+                return 0;
+            }
+        } else |_| {};
+        finding.exit = 1;
+        if (agent.enabled) printFindingRun(allocator, finding);
+        return 1;
+    }
     const reduced = readFile(allocator, staged_output, max_input_len) catch |err| switch (err) {
         error.FileNotFound => original,
         else => return err,
@@ -1576,7 +2335,79 @@ fn findingCommand(allocator: Allocator, executable: []const u8, options: Options
     // libFuzzer may succeed without writing a smaller witness. The command's
     // output contract still holds, with the exact original storage witness.
     try atomicWrite(allocator, output, if (reduced.len < original.len) reduced else original);
+    finding.reduced_len = @min(reduced.len, original.len);
+    if (agent.enabled) printFindingRun(allocator, finding);
     return 0;
+}
+
+/// What `minimize` or `reduce-corpus` did, for its agent report.
+const FindingRun = struct {
+    command: []const u8,
+    input: []const u8,
+    output: []const u8,
+    log_path: []const u8,
+    original_len: usize,
+    /// The size of the witness written, when one was.
+    reduced_len: ?usize = null,
+    timed_out: bool = false,
+    exit: u8 = 0,
+};
+
+fn countFiles(path: []const u8) usize {
+    var dir = std.Io.Dir.cwd().openDir(io(), path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io());
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (it.next(io()) catch null) |entry| {
+        if (entry.kind == .file) n += 1;
+    }
+    return n;
+}
+
+fn printFindingRun(allocator: Allocator, run: FindingRun) void {
+    var doc = agent.Doc.init(allocator);
+    const target = current_target;
+    const facts = logFacts(allocator, run.log_path, .{ .offset = 0, .length = logSize(run.log_path) catch 0 });
+    doc.p("# roc-star {s}: {s}\n", .{ run.command, target });
+    const minimizing = commandIs(run.command, "minimize");
+    if (!minimizing) {
+        if (run.exit == 0) {
+            doc.p("verdict: merged (exit 0): {d} inputs of {s} kept in {s}\n", .{ countFiles(run.output), run.input, run.output });
+        } else doc.p("verdict: failed (exit 1){s}\n", .{if (run.timed_out) ": the merge passed its deadline" else ""});
+    } else if (run.reduced_len) |len| {
+        if (run.timed_out) {
+            doc.p("verdict: partly minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes); the deadline stopped minimization before the result was re-run\n", .{ run.input, run.original_len, run.output, len });
+        } else if (len == run.original_len) {
+            doc.p("verdict: minimized (exit 0): no smaller failing input found; {s} is a copy of {s} ({d} bytes)\n", .{ run.output, run.input, len });
+        } else doc.p("verdict: minimized (exit 0): {s} ({d} bytes) -> {s} ({d} bytes)\n", .{ run.input, run.original_len, run.output, len });
+    } else {
+        doc.p("verdict: failed (exit 1): {s}\n", .{if (run.timed_out) "the minimization passed its deadline without a smaller failing input" else "the input could not be minimized; check that it still fails"});
+    }
+
+    doc.section("Findings");
+    if (minimizing and run.reduced_len != null) {
+        doc.raw("### 1. the minimized input still fails\n");
+        // The last failure the minimizer saw is the smallest input's.
+        if (facts.messages.len > 0) {
+            doc.raw("- message: ");
+            doc.block("", facts.messages[facts.messages.len - 1], 1, 1500);
+        } else doc.raw("- message: not in the minimizer's log; the replay below prints it\n");
+        agentInput(&doc, allocator, "witness", run.output);
+        doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", run.output }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
+    } else if (run.exit != 0) {
+        doc.raw("### 1. no result\n");
+        agentMessages(&doc, facts);
+    } else doc.raw("none\n");
+
+    doc.section("Limits");
+    if (minimizing and run.reduced_len != null) {
+        doc.raw("- the minimizer keeps any failure, not necessarily the original one: compare the message with the original's\n");
+    } else doc.raw("none\n");
+
+    doc.section("Next commands");
+    doc.p("- re-run: `{s}`\n", .{rerunCommand(allocator, target)});
+    doc.p("- no JSON report for {s}; the libFuzzer log: `{s}`\n", .{ run.command, run.log_path });
+    doc.emit();
 }
 
 /// Returns false for help, advanced libFuzzer modes, and the exploration worker.
@@ -1595,6 +2426,13 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     if (commandIs(command, "__quality-worker")) worker(allocator, argc, argv, adapter);
     if (commandIs(command, "__quality-prepare")) prepareWorker(allocator, argc, argv, adapter);
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| failError(err);
+    supervisor_executable = executable;
+    current_target = target_name;
+    {
+        const args = allocator.alloc([]const u8, argc -| 1) catch |err| failError(err);
+        for (args, 1..) |*arg, i| arg.* = std.mem.span(argv[i]);
+        invocation = args;
+    }
     if (commandIs(command, "retain")) std.c._exit(retain(allocator, argc, argv, executable) catch |err| failError(err));
     if (commandIs(command, "examples")) {
         if (argc != 2) fail("examples takes no arguments");
@@ -1639,38 +2477,86 @@ test "baseline filenames use declared target and explicit override" {
     try std.testing.expectError(error.InvalidTargetNameForBaseline, baselinePath(allocator, "../target", null));
 }
 
-test "exact ratchets reject both cost directions and complete inventory drift" {
+fn testRegions(allocator: Allocator, stats: []const u8) !std.json.Value {
+    const text = try std.fmt.allocPrint(allocator, "[{{\"id\":1,\"parent_id\":0,\"name\":\"$property\",\"occurrence\":1,\"complete\":true,\"stats\":{s}}}]", .{stats});
+    return (try std.json.parseFromSlice(std.json.Value, allocator, text, .{})).value;
+}
+
+test "baselines are ceilings: lower values improve, higher ones exceed, deallocs follow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const original = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"complete\":true,\"stats\":{\"allocs\":2,\"peak_live_bytes\":32}}]", .{});
-    const increase = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"complete\":true,\"stats\":{\"allocs\":3,\"peak_live_bytes\":32}}]", .{});
-    const reduction = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"complete\":true,\"stats\":{\"allocs\":1,\"peak_live_bytes\":32}}]", .{});
-    const reordered = try std.json.parseFromSlice(std.json.Value, allocator, "[{\"stats\":{\"peak_live_bytes\":32,\"allocs\":2},\"complete\":true}]", .{});
-    const example = BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = original.value };
+    const base = "{\"allocs\":2,\"reallocs\":1,\"deallocs\":2,\"requested_bytes\":16,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":1,\"exit_live_bytes\":8,\"peak_live_bytes\":24}";
+    const example = BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = try testRegions(allocator, base) };
     const entry = BaselineEntry{ .host_target = "arm64mac", .profile = "default", .metric_version = metric_version, .examples = &.{example} };
-    try std.testing.expect(entryEqual(entry, entry));
-    var changed_examples = [_]BaselineExample{example};
-    const changed_example = &changed_examples[0];
-    changed_example.observations = increase.value;
-    var changed = entry;
-    changed.examples = &changed_examples;
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed_example.observations = reduction.value;
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed_example.observations = reordered.value;
-    try std.testing.expect(entryEqual(entry, changed));
-    changed_example.revision = "2";
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed_example.* = example;
-    changed_example.input_sha256 = "different";
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed = entry;
-    changed.metric_version = "other";
-    try std.testing.expect(!entryEqual(entry, changed));
-    changed = entry;
-    changed.examples = &.{};
-    try std.testing.expect(!entryEqual(entry, changed));
+    const same = try compareEntries(allocator, entry, entry);
+    try std.testing.expectEqualStrings("matched", same.status());
+
+    var observed_examples = [_]BaselineExample{example};
+    var observed = entry;
+    observed.examples = &observed_examples;
+    // Key order is not evidence.
+    observed_examples[0].observations = try testRegions(allocator, "{\"peak_live_bytes\":24,\"exit_live_bytes\":8,\"exit_live_allocs\":1,\"entry_live_bytes\":8,\"entry_live_allocs\":1,\"requested_bytes\":16,\"deallocs\":2,\"reallocs\":1,\"allocs\":2}");
+    try std.testing.expectEqualStrings("matched", (try compareEntries(allocator, entry, observed)).status());
+
+    observed_examples[0].observations = try testRegions(allocator, "{\"allocs\":1,\"reallocs\":1,\"deallocs\":1,\"requested_bytes\":8,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":1,\"exit_live_bytes\":8,\"peak_live_bytes\":24}");
+    const lower = try compareEntries(allocator, entry, observed);
+    try std.testing.expectEqualStrings("improved", lower.status());
+    // deallocs fell too, but it is not compared.
+    try std.testing.expectEqual(@as(usize, 2), lower.improved.len);
+    try std.testing.expectEqualStrings("allocs", lower.improved[0].statistic);
+    try std.testing.expectEqual(@as(u64, 2), lower.improved[0].accepted);
+    try std.testing.expectEqual(@as(u64, 1), lower.improved[0].observed);
+    try std.testing.expectEqualStrings("requested_bytes", lower.improved[1].statistic);
+
+    // Freeing memory the region was given raises deallocs and lowers what is
+    // live at exit: an improvement, not a regression.
+    observed_examples[0].observations = try testRegions(allocator, "{\"allocs\":2,\"reallocs\":1,\"deallocs\":3,\"requested_bytes\":16,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":0,\"exit_live_bytes\":0,\"peak_live_bytes\":24}");
+    const freed = try compareEntries(allocator, entry, observed);
+    try std.testing.expectEqualStrings("improved", freed.status());
+    try std.testing.expectEqual(@as(usize, 0), freed.exceeded.len);
+
+    observed_examples[0].observations = try testRegions(allocator, "{\"allocs\":1,\"reallocs\":1,\"deallocs\":1,\"requested_bytes\":16,\"entry_live_allocs\":1,\"entry_live_bytes\":8,\"exit_live_allocs\":1,\"exit_live_bytes\":8,\"peak_live_bytes\":32}");
+    const mixed = try compareEntries(allocator, entry, observed);
+    try std.testing.expectEqualStrings("exceeded", mixed.status());
+    try std.testing.expectEqual(@as(usize, 1), mixed.exceeded.len);
+    try std.testing.expectEqualStrings("peak_live_bytes", mixed.exceeded[0].statistic);
+    try std.testing.expectEqualStrings("$property", mixed.exceeded[0].region);
+    try std.testing.expectEqual(@as(usize, 1), mixed.improved.len);
+}
+
+test "a changed input, revision, region inventory or metric version needs acceptance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const base = "{\"allocs\":2,\"reallocs\":0,\"deallocs\":2,\"requested_bytes\":16,\"entry_live_allocs\":0,\"entry_live_bytes\":0,\"exit_live_allocs\":0,\"exit_live_bytes\":0,\"peak_live_bytes\":16}";
+    const example = BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = try testRegions(allocator, base) };
+    const entry = BaselineEntry{ .host_target = "arm64mac", .profile = "default", .metric_version = metric_version, .examples = &.{example} };
+    var observed_examples = [_]BaselineExample{example};
+    var observed = entry;
+    observed.examples = &observed_examples;
+    const cases = .{
+        .{ "revision", BaselineExample{ .name = "empty", .revision = "2", .input_sha256 = "abc", .observations = example.observations } },
+        .{ "input", BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "def", .observations = example.observations } },
+        .{ "regions", BaselineExample{ .name = "empty", .revision = "1", .input_sha256 = "abc", .observations = (try std.json.parseFromSlice(std.json.Value, allocator, "[]", .{})).value } },
+    };
+    inline for (cases) |case| {
+        observed_examples[0] = case[1];
+        const comparison = try compareEntries(allocator, entry, observed);
+        try std.testing.expectEqualStrings("changed", comparison.status());
+        try std.testing.expectEqualStrings(case[0], comparison.changed_examples[0].reason);
+    }
+    // A higher value in a changed example is no regression: its ceiling describes another input.
+    observed_examples[0] = .{ .name = "empty", .revision = "2", .input_sha256 = "abc", .observations = try testRegions(allocator, "{\"allocs\":9,\"reallocs\":0,\"deallocs\":9,\"requested_bytes\":16,\"entry_live_allocs\":0,\"entry_live_bytes\":0,\"exit_live_allocs\":0,\"exit_live_bytes\":0,\"peak_live_bytes\":16}") };
+    try std.testing.expectEqual(@as(usize, 0), (try compareEntries(allocator, entry, observed)).exceeded.len);
+    observed_examples[0] = example;
+    observed.metric_version = "other";
+    try std.testing.expectEqualStrings("metric_version", (try compareEntries(allocator, entry, observed)).changed_examples[0].reason);
+    observed = entry;
+    observed.examples = &.{};
+    try std.testing.expectEqualStrings("removed", (try compareEntries(allocator, entry, observed)).changed_examples[0].reason);
+    const added = try compareEntries(allocator, observed, entry);
+    try std.testing.expectEqualStrings("new", added.changed_examples[0].reason);
 }
 
 test "accept replaces only the relevant host and profile" {
@@ -1685,8 +2571,8 @@ test "accept replaces only the relevant host and profile" {
     const result = try replaceEntry(allocator, prior, "test", replacement);
     try std.testing.expectEqual(@as(usize, 3), result.entries.len);
     try std.testing.expectEqualStrings("new", result.entries[0].metric_version);
-    try std.testing.expect(entryEqual(b, result.entries[1]));
-    try std.testing.expect(entryEqual(c, result.entries[2]));
+    try std.testing.expectEqualStrings("x64musl", result.entries[1].host_target);
+    try std.testing.expectEqualStrings("optimised", result.entries[2].profile);
 }
 
 test "duplicate declared examples fail before execution" {

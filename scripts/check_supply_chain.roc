@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	deflate: "https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc2/CQoQh2ycoMgMbrkSnQJdsEhWjp67fYrT7hWwgQXynEBy.tar.zst",
-	roc: "nightly-2026-11-25-d5a4f1e",
+	roc: "nightly-2026-11-27-f79ae91",
 	tar: "https://github.com/lukewilliamboswell/roc-tar/releases/download/0.0.3-rc1/8egXmMy7h6TTkRzUmxWygp2GnPe4mBSNGy5Q2ZZYkppu.tar.zst",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 	zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc6/CxK9QaRb2VBQn2hKHAmSQ1zFYW2AGNC6XLuDXeHDamZY.tar.zst",
@@ -139,9 +139,9 @@ validate_actions! = |root| {
 ## a contributor and every runner build the host and its linker inputs with the
 ## compiler the recipe was written for.
 validate_zig! = |root| {
-	blueprint = Path.read_utf8!(Path.join(root, "Blueprint.roc"))?
-	wanted = "zigpkgs.\\\"${NativeDeps.current.zig_version}\\\""
-	if (blueprint.contains(wanted)) Ok({}) else Err(BlueprintMustSupplyRecipeZig(NativeDeps.current.zig_version))
+	installed = Script.trim(Str.from_utf8_lossy(Script.command("zig").capture!(["version"], root, [])?))
+	expected = NativeDeps.current.zig_version
+	if (installed == expected) Ok({}) else Err(UnexpectedZigVersion({ expected, installed }))
 }
 
 ## The producer must run whenever the recipe is touched, so its `paths` filter
@@ -199,7 +199,7 @@ pins_compiler = |source|
 	}
 
 expect pins_compiler("app [main!] {\n\tpf: platform \"../platform/main.roc\",\n\troc: \"nightly-2026-09-29-7f11a82\",\n}\n")
-expect !pins_compiler("app [target] { fuzz: platform \"../platform/main.roc\" }\nvalue = { roc: \"body\" }\n")
+expect !pins_compiler("app [target] { star: platform \"../platform/main.roc\" }\nvalue = { roc: \"body\" }\n")
 
 is_full_sha = |value| value.to_utf8().len() == 40 and value.to_utf8().all(|byte| (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))
 

@@ -3,7 +3,7 @@ description: Compile the shared archive tester with its own tooling compiler bef
 outputs:
   executable:
     description: Shared release-package executable
-    value: ${{ runner.temp }}/roc-fuzz-shared-suite
+    value: ${{ runner.temp }}/roc-star-shared-suite
 runs:
   using: composite
   steps:
@@ -22,4 +22,4 @@ runs:
         TOOLING_ROC: ${{ steps.tooling.outputs.roc }}
       run: |
         set -euo pipefail
-        "$TOOLING_ROC" build .test-cache/shared-automation/scripts/release_package.roc --output="$RUNNER_TEMP/roc-fuzz-shared-suite"
+        "$TOOLING_ROC" build .test-cache/shared-automation/scripts/release_package.roc --output="$RUNNER_TEMP/roc-star-shared-suite"

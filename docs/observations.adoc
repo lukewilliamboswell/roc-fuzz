@@ -11,8 +11,9 @@ three more things:
 * *Trace rules* constrain the order and number of named events within one
   input, such as "decode before check, and check exactly once".
 * *Allocation measurements* report allocator statistics for named regions of
-  the property. Assert on them in the property, and fix each declared example's
-  observations with an accepted baseline that CI compares exactly.
+  the property. Assert on them in the property, and hold each declared
+  example's observations under an accepted baseline: CI fails when a value
+  rises above it and reports one that falls below it.
 
 Marking an event, registering trace rules and measuring are effects, so a
 target that uses them has an effectful `test!` and is built with
@@ -36,8 +37,8 @@ target = Fuzz.target_with!({
     generator: Fuzz.bytes,
     test!: |input| {
         match parse(input) {
-            Ok(_) => Fuzz.mark!("parsed a document")
-            Err(_) => Fuzz.mark!("refused a document")
+            Ok(_) => Star.mark!("parsed a document")
+            Err(_) => Star.mark!("refused a document")
         }
         Fuzz.keep
     },
@@ -49,7 +50,7 @@ target = Fuzz.target_with!({
 before any input runs and can name the ones no input reached.
 
 An input reaches a goal when an event of that name occurs anywhere in its
-property: a `Fuzz.mark!`, or the completion of a `Fuzz.measure!` region. The
+property: a `Star.mark!`, or the completion of a `Star.measure!` region. The
 event is an ordinary one, so
 xref:observations.adoc#declare-logical-trace-rules[trace rules] apply to it in its region. Only a
 kept input counts: an input that marks a goal and then returns `Fuzz.reject`,
@@ -59,7 +60,7 @@ Names are unique, nonempty and at most 128 bytes, the limit of an event name,
 and a target declares at most 1024. A command run on a target whose inventory
 breaks these rules stops before any input with exit status `2`, and the
 message names the goal at fault. In a suite, each member declares its own goals
-before `Fuzz.suite` combines them; calling `with_goals` on the combined suite
+before `Star.suite` combines them; calling `with_goals` on the combined suite
 crashes.
 
 Goals grade a campaign; they do not steer it. During exploration the first
@@ -80,7 +81,7 @@ Each command grades the inputs it runs:
 
 [source,sh]
 ----
-./fuzz-target run .roc-fuzz/corpus --report-dir=.roc-fuzz/evidence --time=60
+./fuzz-target run .roc-star/corpus --report-dir=.roc-star/evidence --time=60
 ----
 
 The console line ends with `reached 2 of 3 goals` and names up to eight goals
@@ -115,8 +116,8 @@ the inventory, counted from zero. Make that input an example, so that every
 
 [source,sh]
 ----
-./fuzz-target replay .roc-fuzz/evidence/goals/goal-2.bin
-./fuzz-target retain .roc-fuzz/evidence/goals/goal-2.bin --name reaches-fork --output=fuzz/regressions
+./fuzz-target replay .roc-star/evidence/goals/goal-2.bin
+./fuzz-target retain .roc-star/evidence/goals/goal-2.bin --name reaches-fork --output=fuzz/regressions
 ----
 
 `replay` runs the one input and names the goals it reached; its report's
@@ -134,9 +135,9 @@ native engine:
 
 [source,roc]
 ----
-Fuzz.measure! : Str, (() => a) => { value : a, stats : Fuzz.Stats }
-Fuzz.start_measure! : Str => Fuzz.Measurement
-Fuzz.Measurement.finish! : Fuzz.Measurement => Fuzz.Stats
+Star.measure! : Str, (() => a) => { value : a, stats : Star.Stats }
+Star.start_measure! : Str => Star.Measurement
+Star.Measurement.finish! : Star.Measurement => Star.Stats
 ----
 
 Use `test!` with `Fuzz.target_with!` when adding measurements or trace marks to
@@ -145,20 +146,21 @@ prepend operation and its allocation behavior:
 
 [source,roc]
 ----
-app [target] { fuzz: platform "PLATFORM_URL" }
+app [target] { star: platform "PLATFORM_URL" }
 
-import fuzz.Fuzz
+import star.Fuzz
+import star.Star
 
 test! : List(U8) => Fuzz.Outcome
 test! = |input| {
     if input.len() > 32 { return Fuzz.reject }
-    Fuzz.trace_rules!([Before("prepend", "checked"), Count("checked", 1)])
-    measured = Fuzz.measure!("prepend", || List.prepend(input, 0))
+    Star.trace_rules!([Before("prepend", "checked"), Count("checked", 1)])
+    measured = Star.measure!("prepend", || List.prepend(input, 0))
     if measured.value.first() != Ok(0) or measured.value.drop_first(1) != input {
         crash "prepend changed the input or inserted the wrong item"
     }
     if measured.stats.reallocs != 0 { crash "prepend unexpectedly reallocated" }
-    Fuzz.mark!("checked")
+    Star.mark!("checked")
     Fuzz.keep
 }
 
@@ -180,7 +182,7 @@ effectful `test!`, a manual window uses the same engine:
 
 [source,roc]
 ----
-window = Fuzz.start_measure!("manual")
+window = Star.start_measure!("manual")
 value = List.prepend(input, 0)
 stats = window.finish!()
 if value.first() != Ok(0) or value.drop_first(1) != input {
@@ -239,14 +241,14 @@ assert on differences, never their absolute process-wide totals.
 
 [source,roc]
 ----
-Fuzz.trace_rules!([
+Star.trace_rules!([
     Before("decode", "checked"),
     Count("checked", 1),
     Forbidden("fallback"),
 ])
-measured = Fuzz.measure!("decode", || decode(input))
+measured = Star.measure!("decode", || decode(input))
 check_result(measured.value)
-Fuzz.mark!("checked")
+Star.mark!("checked")
 ----
 
 Register rules before the region's first event. Events are direct marks and
@@ -261,12 +263,12 @@ contain timestamps. Capture truncation does not turn an invalid trace into a
 passing one and does not invalidate completed allocation statistics.
 
 [#allocation-ratchets]
-== Accept an exact allocation baseline
+== Hold allocations under a baseline
 
 Allocation observations are deterministic, so each declared example's
-observations can be accepted once and compared exactly on every later check.
+observations can be accepted once and used as ceilings on every later check.
 `TARGET check` runs each declared example once in a fresh process.
-`TARGET accept` runs the same complete inventory once and atomically accepts
+`TARGET accept` runs the same complete inventory once and atomically records
 valid observations. No warm-up or statistical repetition is needed.
 
 The default file is `<declared-target-name>_baseline.json` in the working
@@ -274,12 +276,48 @@ directory: a target named `my_target` uses `my_target_baseline.json`. Override i
 with `--baseline=PATH`. Entries are separate by host target and `--profile=NAME`.
 An absent entry reports `unbaselined` and permits normal execution.
 
-Every example name, revision, exact input SHA-256, region inventory, metric
-version and statistic must match. Reductions and increases both need explicit
-acceptance. Failed or rejected examples, assertions, crashes, timeouts,
-incomplete observations and failed baseline writes preserve the existing
-accepted file. Check and acceptance never repeat examples to produce a more
-convenient result.
+=== Read the comparison
+
+Each accepted value is a ceiling for the same statistic of the same region of
+the same example. A performance budget (`Target.with_budget`) is also a
+ceiling, one you write for every input; a baseline holds the ceilings `accept`
+recorded for each declared example. `check` and `run` compare these
+statistics:
+
+* `allocs`, `reallocs` and `requested_bytes`, the allocator work;
+* `peak_live_bytes`, the memory held at once; and
+* `entry_live_allocs`, `entry_live_bytes`, `exit_live_allocs` and
+  `exit_live_bytes`, the memory alive at the region's boundaries.
+
+`deallocs` is recorded and not compared. It follows from the others
+(`entry_live_allocs + allocs = exit_live_allocs + deallocs`), and a higher
+count alone can be an improvement, such as a region that frees memory it was
+given.
+
+The comparison sets `baseline_status` in the report:
+
+`matched`:: Every value equals its ceiling.
+`improved`:: No value is above its ceiling, and some are below. The run
+  passes, and the console lists the lower values with the `accept` command that
+  tightens the baseline to them.
+`exceeded`:: A value is above its ceiling. The outcome is `finding`, `run`
+  skips exploration, and the console names the example, region and statistic
+  with the observed and accepted values.
+`changed`:: An example is new, is no longer declared, or has another
+  revision, input SHA-256 or region inventory than the accepted one, or the
+  metric version changed. Its ceilings describe another measurement, so they
+  are not compared. The outcome is `baseline_changed`, and `run` skips
+  exploration until `accept` records the example.
+
+The report's `baseline_comparison` lists every value above or below its
+ceiling, every changed example with the reason, and `next_command`, the
+`accept` that acts on the comparison. A value above its ceiling outranks the
+others: a run whose allocations rose in one region and fell in another is
+`exceeded`.
+
+Failed or rejected examples, assertions, crashes, timeouts, incomplete
+observations and failed baseline writes preserve the existing accepted file.
+Check and acceptance never repeat examples to produce a more convenient result.
 
 === Review and accept allocation observations
 
@@ -289,6 +327,20 @@ convenient result.
 ./fuzz-target accept --profile=default
 ./fuzz-target check
 ----
+
+`accept` lowers ceilings to the observed values, records new and changed
+examples, and drops examples that are no longer declared. It never raises a
+ceiling by default: when an observed value is above one, `accept` writes
+nothing, lists the values that would rise and exits with status `1`. Raise them
+explicitly once the increase is understood:
+
+[source,sh]
+----
+./fuzz-target accept --allow-increase
+----
+
+The console then lists each raised value with its old and new ceiling, beside
+the values it tightened. `--allow-increase` applies only to `accept`.
 
 Commit the accepted file after reviewing it. CI runs `check` or `run` and never
 accepts changes automatically; `TARGET measure INPUT` prints one input's named

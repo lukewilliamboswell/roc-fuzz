@@ -40,7 +40,7 @@
 ## - `Proved` rests on the solver finding nothing. `Crashes` and `Refuted` do
 ##   not: their values were run through the plain evaluator, and the crash was
 ##   reproduced in plain Roc as described under `rejects_before`.
-import fuzz.Solve
+import star.Solve
 
 FontDirectory := [].{
 
@@ -110,17 +110,17 @@ FontDirectory := [].{
 	lies_inside : Record(Solve.Uint) -> Solve.Claim
 	lies_inside = |v| Solve.all([v.offset.lte(v.len), (v.offset + v.length).lte(v.len)])
 
-	Verdict : Try([Proved, Refuted(Record(Solve.Uint)), Crashes(Record(Solve.Uint))], Solve.Problem)
+	Answer : Try([Proved, Refuted(Record(Solve.Uint)), Crashes(Record(Solve.Uint))], Solve.Problem)
 
 	## Does every reachable record the guard lets through lie inside the bytes?
-	accepted_tables_lie_inside : (Record(Solve.Uint) -> Solve.Claim) -> Verdict
+	accepted_tables_lie_inside : (Record(Solve.Uint) -> Solve.Claim) -> Answer
 	accepted_tables_lie_inside = |rejects| Solve.prove(
 		reachable,
 		|v| reached(v).implies(rejects(v).not().implies(lies_inside(v))),
 	)
 
 	## The same question with nothing assumed: any four `U64`s.
-	accepted_tables_lie_inside_always : (Record(Solve.Uint) -> Solve.Claim) -> Verdict
+	accepted_tables_lie_inside_always : (Record(Solve.Uint) -> Solve.Claim) -> Answer
 	accepted_tables_lie_inside_always = |rejects| Solve.prove(
 		{ offset: Solve.u64, length: Solve.u64, directory_length: Solve.u64, len: Solve.u64 }.Solve,
 		|v| rejects(v).not().implies(lies_inside(v)),

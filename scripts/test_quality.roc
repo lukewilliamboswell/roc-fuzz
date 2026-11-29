@@ -2,7 +2,7 @@
 app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-25-d5a4f1e",
+	roc: "nightly-2026-11-27-f79ae91",
 }
 
 import cli.Env
@@ -17,6 +17,9 @@ main! = |_args| {
 	zig.run!(["test", "src/observation.zig", "-lc"])?
 	zig.run!(["test", "src/goals.zig", "-lc"])?
 	zig.run!(["test", "src/quality_runner.zig", "-lc"])?
+	# The report server: its HTTP checks, access token and child processes.
+	zig.run!(["test", "src/perf/bench_serve.zig", "-lc"])?
+	zig.run!(["test", "src/perf/report.zig", "-lc"])?
 	Env.with_temp_dir!(
 		|temporary| {
 			fixture = Path.join(temporary, "quality-runner-fixture")

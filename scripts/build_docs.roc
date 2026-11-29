@@ -3,7 +3,7 @@ app [main!] {
 	ansi: "https://github.com/lukewilliamboswell/roc-ansi/releases/download/0.13.3/BioPdu7WjVhTB2j1HaomKMi8htxsuwqwr79GbXY5nAUf.tar.zst",
 	arg_path: "https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-25-d5a4f1e",
+	roc: "nightly-2026-11-27-f79ae91",
 	weaver: "https://github.com/lukewilliamboswell/weaver/releases/download/0.10.2/7CdYzjBAJmprmnK45oTpmH6BXt76ZASN2Ck5uZQEoWsK.tar.zst",
 }
 
@@ -35,7 +35,7 @@ main! = |raw_args| {
 		"--output-directory",
 		".docs-out",
 		"--pdf-filename",
-		"roc-fuzz.pdf",
+		"roc-star.pdf",
 		"--docs-version",
 		OsStr.from_str(options.docs_version),
 		"--site-url",
@@ -47,7 +47,7 @@ main! = |raw_args| {
 	])?
 
 	site = Path.join(root, ".docs-out/site")
-	pdf = Path.join(root, ".docs-out/roc-fuzz.pdf")
+	pdf = Path.join(root, ".docs-out/roc-star.pdf")
 	ApiDocs.validate!(Path.join(site, "api"))?
 	Script.pass!("Documentation created in ${Path.display(site)}; PDF: ${Path.display(pdf)}")
 }
@@ -56,7 +56,7 @@ cli_parser = Cli.assert_valid(
 	Cli.finish(
 		{
 			docs_version: Opt.str({ short: "", long: "docs-version", help: "Version label embedded in the manual. [default: unreleased]", default: Value("unreleased") }),
-			site_url: Opt.str({ short: "", long: "site-url", help: "Where this build is published, for links the PDF cannot resolve within itself. [default: the site's unreleased/ directory]", default: Value("https://lukewilliamboswell.github.io/roc-fuzz/unreleased/") }),
+			site_url: Opt.str({ short: "", long: "site-url", help: "Where this build is published, for links the PDF cannot resolve within itself. [default: the site's unreleased/ directory]", default: Value("https://lukewilliamboswell.github.io/roc-star/unreleased/") }),
 		}.Cli,
 		{
 			name: "build-docs",

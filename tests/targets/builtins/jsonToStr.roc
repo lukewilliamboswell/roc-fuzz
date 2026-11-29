@@ -1,6 +1,7 @@
 app [target] { pf: platform "../../../platform/main.roc" }
 
 import pf.Fuzz
+import pf.Star
 
 import pf.Arbitrary
 
@@ -14,7 +15,7 @@ main! : List(U8) => U8
 main! = |data| {
 	input = Arbitrary.new(data).arbitrary_list_u8().value |> Str.from_utf8_lossy
 	limit = 4 * input.count_utf8_bytes() + 16
-	result = Fuzz.expect_allocs_at_most!(limit, || parse_str(input))
+	result = Star.expect_allocs_at_most!(limit, || parse_str(input))
 
 	match result {
 		Ok(decoded) => {

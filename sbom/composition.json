@@ -2,14 +2,14 @@
   "profile": "blueprint-spdx-3.0-v1",
   "components": [
     {
-      "id": "roc-fuzz",
-      "name": "roc-fuzz",
+      "id": "roc-star",
+      "name": "roc-star",
       "version": "NOASSERTION",
       "producer": "Person: Luke Boswell",
       "license": "MIT",
       "license_url": "",
-      "identity": "https://github.com/lukewilliamboswell/roc-fuzz",
-      "download": "https://github.com/lukewilliamboswell/roc-fuzz",
+      "identity": "https://github.com/lukewilliamboswell/roc-star",
+      "download": "https://github.com/lukewilliamboswell/roc-star",
       "sha256": "",
       "modified": "",
       "target": "",
@@ -32,41 +32,41 @@
     {
       "id": "zig-runtime",
       "name": "Zig runtime and compiler runtime",
-      "version": "0.16.0",
+      "version": "0.17.1",
       "producer": "Organization: Zig Software Foundation",
       "license": "MIT",
       "license_url": "",
-      "identity": "pkg:generic/zig-runtime@0.16.0?download_url=https://github.com/ziglang/zig/tree/0.16.0/lib",
-      "download": "https://github.com/ziglang/zig/tree/0.16.0/lib",
-      "sha256": "",
+      "identity": "pkg:generic/zig-runtime@0.17.1?download_url=https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "download": "https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "sha256": "1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24",
       "modified": "",
       "target": "",
       "origin": "reviewed"
     },
     {
       "id": "musl",
-      "name": "musl libc as bundled by Zig 0.16.0",
-      "version": "0.16.0",
+      "name": "musl libc as bundled by Zig 0.17.1",
+      "version": "0.17.1",
       "producer": "Organization: musl libc contributors",
       "license": "MIT",
       "license_url": "",
-      "identity": "pkg:generic/zig-musl@0.16.0?download_url=https://github.com/ziglang/zig/tree/0.16.0/lib/libc/musl",
-      "download": "https://github.com/ziglang/zig/tree/0.16.0/lib/libc/musl",
-      "sha256": "",
+      "identity": "pkg:generic/zig-musl@0.17.1?download_url=https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "download": "https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "sha256": "1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24",
       "modified": "",
       "target": "",
       "origin": "reviewed"
     },
     {
       "id": "llvm-runtimes",
-      "name": "LLVM libc++, libc++abi, libunwind and compiler-rt as bundled by Zig 0.16.0",
-      "version": "0.16.0",
+      "name": "LLVM libc++, libc++abi, libunwind and compiler-rt as bundled by Zig 0.17.1",
+      "version": "0.17.1",
       "producer": "Organization: LLVM Project",
       "license": "Apache-2.0 WITH LLVM-exception",
       "license_url": "",
-      "identity": "pkg:generic/zig-llvm-runtimes@0.16.0?download_url=https://github.com/ziglang/zig/tree/0.16.0/lib",
-      "download": "https://github.com/ziglang/zig/tree/0.16.0/lib",
-      "sha256": "",
+      "identity": "pkg:generic/zig-llvm-runtimes@0.17.1?download_url=https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "download": "https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "sha256": "1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24",
       "modified": "",
       "target": "",
       "origin": "reviewed"
@@ -74,12 +74,26 @@
     {
       "id": "zig",
       "name": "Zig compiler",
-      "version": "0.16.0",
+      "version": "0.17.1",
       "producer": "Organization: Zig Software Foundation",
       "license": "MIT",
       "license_url": "",
-      "identity": "pkg:generic/zig@0.16.0",
-      "download": "https://ziglang.org/download/0.16.0/",
+      "identity": "pkg:generic/zig@0.17.1",
+      "download": "https://ziglang.org/download/0.17.1/",
+      "sha256": "",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
+      "id": "llvm-objcopy",
+      "name": "llvm-objcopy from LLVM, as the pinned nixpkgs revision provides it",
+      "version": "21.1.8",
+      "producer": "Organization: LLVM Project",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "license_url": "",
+      "identity": "pkg:generic/llvm@21.1.8?download_url=https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8",
+      "download": "https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8",
       "sha256": "",
       "modified": "",
       "target": "",
@@ -103,7 +117,7 @@
   "relationships": [
     {
       "from": "Subject",
-      "to": "roc-fuzz",
+      "to": "roc-star",
       "relation": "contains",
       "scope": "",
       "basis": "The platform's Roc modules under platform/, and the host library built from src/"
@@ -149,6 +163,13 @@
       "relation": "dependsOn",
       "scope": "build",
       "basis": "Compiles the host and every library; it does not ship"
+    },
+    {
+      "from": "Subject",
+      "to": "llvm-objcopy",
+      "relation": "dependsOn",
+      "scope": "build",
+      "basis": "Removes the debug sections from each member of libhost.a, keeping its symbol table; it adds nothing and does not ship"
     }
   ],
   "coverage": [
@@ -156,13 +177,13 @@
       "scope": "native-closure",
       "status": "incomplete",
       "reason": "Each archive member is listed by digest. Which upstream sources each library holds is stated per library above, not per object file.",
-      "contact": "https://github.com/lukewilliamboswell/roc-fuzz/security"
+      "contact": "https://github.com/lukewilliamboswell/roc-star/security"
     },
     {
       "scope": "bundling-compiler",
       "status": "incomplete",
       "reason": "roc bundle runs the latest nightly at release time; the release notes name it under Compilers. It compresses files and adds nothing of its own.",
-      "contact": "https://github.com/lukewilliamboswell/roc-fuzz/security"
+      "contact": "https://github.com/lukewilliamboswell/roc-star/security"
     }
   ],
   "inputs": [
@@ -187,14 +208,19 @@
       "reason": "Pinned compiler that runs repository scripts; it does not build the bundle"
     },
     {
-      "input": "source:zig",
+      "input": "program:zig:x86_64-linux",
       "component": "zig",
-      "reason": "Overlay that provides the Zig release that compiles the host and libraries"
+      "reason": "Pinned Zig toolchain for building the host and linker libraries"
     },
     {
-      "input": "tool:nix#zigpkgs.\"0.16.0\"",
+      "input": "program:zig:aarch64-linux",
       "component": "zig",
-      "reason": "Compiles the host and every library in the bundle"
+      "reason": "Pinned Zig toolchain for building the host and linker libraries"
+    },
+    {
+      "input": "program:zig:aarch64-darwin",
+      "component": "zig",
+      "reason": "Pinned Zig toolchain for building the host and linker libraries"
     },
     {
       "input": "tool:nix#coreutils",
@@ -215,6 +241,11 @@
       "input": "tool:nix#jq",
       "component": "",
       "reason": "jq is a development and release tool; nothing it provides ships"
+    },
+    {
+      "input": "tool:nix#llvm",
+      "component": "llvm-objcopy",
+      "reason": "llvm-objcopy strips the host's debug information when it is built; nothing it provides ships"
     },
     {
       "input": "program:roc-docs:x86_64-linux",
