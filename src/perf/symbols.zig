@@ -148,6 +148,12 @@ pub const Symbolizer = struct {
             if (n > 0) return out[0..n];
         }
         if (findSym(self.syms, addr)) |s| {
+            // Without debug info, unnamed code may be Roc's as well as the
+            // host's: give its address instead.
+            if (!self.hasDebugInfo() and std.mem.startsWith(u8, s.name, "<host code")) {
+                out[0] = .{ .name = self.hexName(addr), .module = "", .line = 0, .kind = .unknown, .inlined = false };
+                return out[0..1];
+            }
             out[0] = .{ .name = s.name, .module = "", .line = 0, .kind = s.kind, .inlined = false };
             return out[0..1];
         }
@@ -443,13 +449,13 @@ fn buildSymEntries(a: Allocator, raw: []RawSym, extra_starts: []const u64, code:
                 try out.append(a, .{
                     .start = end,
                     .end = next,
-                    .name = try std.fmt.allocPrint(a, "<unnamed 0x{x} after {s}>", .{ end, prev_name }),
+                    .name = try std.fmt.allocPrint(a, "<host code after {s}: no symbol>", .{prev_name}),
                     .kind = prev_kind,
                 });
             }
         } else {
             const name = if (prev_name.len != 0)
-                try std.fmt.allocPrint(a, "<unnamed 0x{x} after {s}>", .{ start, prev_name })
+                try std.fmt.allocPrint(a, "<host code after {s}: no symbol>", .{prev_name})
             else
                 try std.fmt.allocPrint(a, "<unnamed 0x{x}>", .{start});
             try out.append(a, .{ .start = start, .end = next, .name = name, .kind = prev_kind });
