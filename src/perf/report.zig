@@ -1,14 +1,11 @@
-//! Profile report: a self-contained HTML viewer, folded stacks for other
-//! tools, and a terminal summary. Everything reads the "roc-star-profile/0"
-//! JSON model, so the report never depends on how the profile was captured.
+//! The text views of a profile: the terminal summary, the `--agent`
+//! Markdown report, and folded stacks for other flame graph tools. Each
+//! reads the "roc-star-profile/0" JSON model, so none depends on how the
+//! profile was captured. The interactive view is the report app (assets.zig).
 
 const std = @import("std");
 const agent = @import("agent.zig");
 const Allocator = std.mem.Allocator;
-
-const template = @embedFile("report.html");
-const profile_marker = "/*__PROFILE_JSON__*/null";
-const baseline_marker = "/*__BASELINE_JSON__*/null";
 
 extern "c" fn fflush(?*std.c.FILE) c_int;
 
@@ -52,58 +49,13 @@ fn recordWritten(path: []const u8) void {
     written_count += 1;
 }
 
-/// Write `<output_dir>/profile.html` and folded stacks for every non-empty
-/// profile (`profile.folded` for cpu, `profile.<name>.folded` for the rest).
+/// Write folded stacks for every non-empty profile of `profile_json` into
+/// `output_dir` (`profile.folded` for cpu, `profile.<name>.folded` for the
+/// rest), and remember them for `printSummary`.
 pub fn write(gpa: Allocator, output_dir: []const u8, profile_json: []const u8) !void {
-    return writeImpl(gpa, output_dir, profile_json, null);
-}
-
-/// Same as `write`, with a baseline profile embedded so the viewer adds its
-/// comparison tab.
-pub fn writeDiff(gpa: Allocator, output_dir: []const u8, profile_json: []const u8, baseline_json: []const u8) !void {
-    return writeImpl(gpa, output_dir, profile_json, baseline_json);
-}
-
-fn writeImpl(gpa: Allocator, output_dir: []const u8, profile_json: []const u8, baseline_json: ?[]const u8) !void {
     written_count = 0;
     try std.Io.Dir.createDirPath(.cwd(), io(), output_dir);
-    const html = try renderHtml(gpa, profile_json, baseline_json);
-    defer gpa.free(html);
-    const html_path = try std.fs.path.join(gpa, &.{ output_dir, "profile.html" });
-    defer gpa.free(html_path);
-    try writeFile(gpa, html_path, html);
-    recordWritten(html_path);
     try writeFolded(gpa, output_dir, profile_json);
-}
-
-/// Substitute the profile (and optional baseline) into the viewer template.
-pub fn renderHtml(gpa: Allocator, profile_json: []const u8, baseline_json: ?[]const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, template.len + profile_json.len + (if (baseline_json) |b| b.len else 0) + 1024);
-    const p = std.mem.indexOf(u8, template, profile_marker) orelse return error.TemplateMarkerMissing;
-    const b = std.mem.indexOf(u8, template, baseline_marker) orelse return error.TemplateMarkerMissing;
-    std.debug.assert(p < b);
-    try out.appendSlice(gpa, template[0..p]);
-    try appendScriptSafe(gpa, &out, profile_json);
-    try out.appendSlice(gpa, template[p + profile_marker.len .. b]);
-    if (baseline_json) |bj| try appendScriptSafe(gpa, &out, bj) else try out.appendSlice(gpa, "null");
-    try out.appendSlice(gpa, template[b + baseline_marker.len ..]);
-    return out.toOwnedSlice(gpa);
-}
-
-/// JSON inside a <script> element must never contain `</script` or `<!--`.
-/// `<` can only occur inside JSON strings, where `\u003c` means the same.
-fn appendScriptSafe(gpa: Allocator, out: *std.ArrayList(u8), json: []const u8) !void {
-    var start: usize = 0;
-    for (json, 0..) |c, i| {
-        if (c == '<') {
-            try out.appendSlice(gpa, json[start..i]);
-            try out.appendSlice(gpa, "\\u003c");
-            start = i + 1;
-        }
-    }
-    try out.appendSlice(gpa, json[start..]);
 }
 
 // ---------------------------------------------------------------- model
@@ -753,17 +705,14 @@ fn summarize(arena: Allocator, out: *Out, st: Style, json: []const u8) !void {
 
     if (written_count > 0) {
         const first = written_storage[0][0..written_len[0]];
-        out.print("\n{s}Report{s}  {s}  {s}open in a browser{s}\n", .{ st.bold(), st.reset(), first, st.dim(), st.reset() });
-        if (written_count > 1) {
-            const dir = std.fs.path.dirname(first) orelse ".";
-            out.print("  {s}folded stacks for flamegraph.pl / inferno / speedscope:{s} {s}/", .{ st.dim(), st.reset(), dir });
-            for (1..written_count) |i| {
-                const path = written_storage[i][0..written_len[i]];
-                if (i > 1) out.raw(", ");
-                out.raw(std.fs.path.basename(path));
-            }
-            out.raw("\n");
+        const dir = std.fs.path.dirname(first) orelse ".";
+        out.print("\n{s}folded stacks for flamegraph.pl / inferno / speedscope:{s} {s}/", .{ st.dim(), st.reset(), dir });
+        for (0..written_count) |i| {
+            const path = written_storage[i][0..written_len[i]];
+            if (i > 0) out.raw(", ");
+            out.raw(std.fs.path.basename(path));
         }
+        out.raw("\n");
     }
 }
 
@@ -1091,17 +1040,6 @@ fn printSites(arena: Allocator, out: *Out, st: Style, model: *const Model, p: *c
 }
 
 // ---------------------------------------------------------------- tests
-
-test "renderHtml substitutes the profile and keeps script content inert" {
-    const gpa = std.testing.allocator;
-    const html = try renderHtml(gpa, "{\"target\":\"</script><!--x\"}", null);
-    defer gpa.free(html);
-    try std.testing.expect(std.mem.indexOf(u8, html, profile_marker) == null);
-    try std.testing.expect(std.mem.indexOf(u8, html, baseline_marker) == null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "\\u003c/script>\\u003c!--x") != null);
-    const scripts = std.mem.count(u8, html, "</script>");
-    try std.testing.expectEqual(std.mem.count(u8, template, "</script>"), scripts);
-}
 
 test "folded stacks join frame names root first and sum duplicates" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -1,0 +1,16 @@
+(test "A run that fails says so with its output, and the page keeps working"
+  (setup (initial-location "/#token=00ff"))
+  (steps
+    (stub-http "profile" :url "/api/profile" :status 200 :body "{\"schema\":\"roc-star-bench/0\",\"target\":\"t\",\"workloads\":[{\"name\":\"s\",\"kind\":\"scenario\",\"cases\":[{\"label\":\"doc\",\"size\":null,\"runs\":9,\"metrics\":{\"ns\":{\"median\":5}}}]}]}")
+    (run-effect 1)
+    (stub-http "info" :url "/api/info" :status 200 :body "{\"live\":true,\"kind\":\"bench\",\"target\":\"t\"}")
+    (run-effect 2)
+    (stub-http "runs" :url "/api/bench/runs" :status 200 :body "{\"runs\":[{\"id\":2,\"workload\":\"s\",\"sizes\":[],\"state\":\"failed\",\"message\":\"the target was killed by signal 11\",\"elapsed_ms\":300,\"log\":\"roc-star: crashed in s / doc\"}]}")
+    (run-effect 3)
+    (expect-visible (text "Failed: s at its declared sizes after 0.3 s: the target was killed by signal 11"))
+    (click (text "Output"))
+    (expect-text (test-id "run-log") "roc-star: crashed in s / doc")
+    (click (text "s"))
+    (expect-visible (test-id "run-again"))
+    (expect-absent (test-id "run-larger") :never-drawn)
+  ))

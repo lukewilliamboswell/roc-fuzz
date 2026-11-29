@@ -1,4 +1,4 @@
-//! `TARGET bench [WORKLOAD...] [--time=SECONDS] [--output=DIR] [--serve]`
+//! `TARGET bench [WORKLOAD...] [--time=SECONDS] [--output=DIR] [--serve [--port=N] [--no-open]]`
 //!
 //! Runs the executable's `Bench` workloads in this process, without
 //! libFuzzer or the quality supervisor. A workload is a target whose goal
@@ -42,6 +42,7 @@ const stats = @import("bench_stats.zig");
 const symbols = @import("symbols.zig");
 const agent = @import("agent.zig");
 const unwind = @import("unwind.zig");
+const bench_serve = @import("bench_serve.zig");
 
 const nowNs = profile_command.nowNs;
 const io = profile_command.io;
@@ -179,6 +180,7 @@ pub const Options = struct {
     allocs: bool = true,
     output: []const u8 = ".roc-star/bench",
     serve: bool = false,
+    port: ?u16 = null,
     open_browser: bool = true,
     unwind: profile_command.UnwindChoice = .auto,
     source_dirs: std.ArrayList([]const u8) = .empty,
@@ -273,6 +275,8 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             o.serve = true;
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             o.open_browser = false;
+        } else if (std.mem.startsWith(u8, arg, "--port=")) {
+            o.port = std.fmt.parseInt(u16, arg[7..], 10) catch fail("invalid --port: {s}", .{arg[7..]});
         } else if (std.mem.startsWith(u8, arg, "--target=")) {
             try o.names.append(allocator, arg[9..]);
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -306,7 +310,8 @@ fn printHelp() void {
         \\  --in-process          run every case in this process (for a debugger; a crash ends the bench)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
         \\  --output=DIR          where bench.json, bench.app.html and folded/ go (default .roc-star/bench)
-        \\  --serve               open bench.app.html in a browser afterwards (--no-open: just say where it is)
+        \\  --serve               then serve the interactive report on 127.0.0.1 and open it: re-run a workload,
+        \\                        try other sizes, see what changed (--port=N, --no-open: print the URL; Ctrl-C stops)
         \\  --source-dir=DIR      also look for the app's .roc files here (default: 4 levels below . and the executable's directory)
         \\  --agent               print one compact Markdown report for a coding agent (also ROC_STAR_AGENT=1)
         \\
@@ -808,7 +813,7 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         _ = std.c.dup2(err[1], 2);
         _ = close(err[1]);
         // The counters must count this process, not the parent.
-        counters.reopenAfterFork();
+        counters.afterFork();
         runPasses(gpa, raw, w, c, o);
         const words = encodeCase(gpa, raw, c);
         writeFd(data[1], std.mem.sliceAsBytes(words));
@@ -2925,6 +2930,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
                 var b: [512]u8 = undefined;
                 writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} ({d} case{s})\n", .{ w.name, w.cases.len, if (w.cases.len == 1) "" else "s" }) catch "");
             }
+            bench_serve.progress("case\t{d}\t{d}\t{s}", .{ @as(usize, @intCast(c - w.cases.ptr)), w.cases.len, c.label });
             runCase(arena, gpa, &raw, w, c, &o);
         }
     }
@@ -3040,20 +3046,40 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if (failed > 0) out.p("{d} case{s} FAILED and {s} not measured; see the FAILED rows above\n", .{ failed, if (failed == 1) "" else "s", if (failed == 1) "was" else "were" });
     writeFd(1, out.buf.items);
     table.deinit();
-    if (o.serve and app_written) {
-        if (o.open_browser) openInBrowser(arena, app_path) else print("open {s} in a browser\n", .{app_path});
-    }
+    if (o.serve) serveReport(arena, argc, argv, workloads.items, json, &o);
     std.c._exit(if (failed > 0) 1 else 0);
 }
 
-const print = profile_command.print;
-
-fn openInBrowser(arena: std.mem.Allocator, path: []const u8) void {
-    const argv = [_][]const u8{ "/usr/bin/open", path };
-    var child = std.process.spawn(io(), .{ .argv = &argv, .stdin = .ignore }) catch |err| {
-        print("cannot open {s}: {s}\n", .{ path, @errorName(err) });
-        return;
-    };
-    _ = child.wait(io()) catch {};
-    _ = arena;
+/// `--serve`: hand this run's report to the report server, with what it
+/// needs to run a workload again the same way.
+fn serveReport(arena: std.mem.Allocator, argc: usize, argv: [*][*:0]u8, workloads: []const Workload, json: []const u8, o: *const Options) noreturn {
+    var flags: std.ArrayList([]const u8) = .empty;
+    const own = [_][]const u8{ "--serve", "--no-open", "--agent", "--port=", "--output=", "--target=", "--sizes=", "--max-size=", "--scale=" };
+    for (2..argc) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (!std.mem.startsWith(u8, arg, "-")) continue;
+        const skip = for (own) |prefix| {
+            if (std.mem.eql(u8, arg, prefix) or (prefix[prefix.len - 1] == '=' and std.mem.startsWith(u8, arg, prefix))) break true;
+        } else false;
+        if (!skip) flags.append(arena, arg) catch {};
+    }
+    var list: std.ArrayList(bench_serve.Workload) = .empty;
+    for (workloads) |w| {
+        var sizes: std.ArrayList(u64) = .empty;
+        for (w.cases) |c| if (c.size) |n| sizes.append(arena, n) catch {};
+        list.append(arena, .{ .name = w.name, .sized = w.kind == .workload, .sizes = sizes.items }) catch {};
+    }
+    bench_serve.run(.{
+        .executable = session.executable,
+        .target = std.fs.path.basename(session.executable),
+        .instrumented = session.instrumented,
+        .json = json,
+        .output = o.output,
+        .workloads = list.items,
+        .flags = flags.items,
+        .port = o.port,
+        .open_browser = o.open_browser,
+    });
 }
+
+const print = profile_command.print;

@@ -36,7 +36,7 @@ done
 (cd "$here/app" && "$ROC" check main.roc)
 
 if [ "$test" = yes ]; then
-	for m in Scan Profile Flame Fmt Stats Draw Detail Bench BenchDraw BenchView; do
+	for m in Scan Profile Flame Fmt Stats Draw Detail Bench BenchDraw BenchView Live; do
 		"$ROC" test "$here/app/$m.roc"
 	done
 	case "$(uname -s)-$(uname -m)" in

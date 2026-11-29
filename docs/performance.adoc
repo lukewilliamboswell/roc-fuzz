@@ -12,7 +12,9 @@ a workload that stresses it on purpose and measure that.
   input such as a saved failure.
 
 Both report retired instructions, time and allocations, attribute them to Roc
-functions and source lines, and write a report you can open in a browser.
+functions and source lines, and give the results in two views: an interactive
+report for you, in a browser, and `--agent`, a Markdown report for a coding
+agent. Without either, they print a summary on the console.
 
 == Write a workload
 
@@ -235,7 +237,7 @@ with `--output`:
 `bench.app.html`:: The report as one file that opens from disk. Its first page
 has a card for each workload with its leading finding. A workload's page shows
 cost against size, the functions ordered by growth, a flame graph for each
-case, and the statistics of the runs. `--serve` opens it when the bench ends.
+case, and the statistics of the runs.
 `bench.json`:: Every case, run, profile and stack, in format `roc-star-bench/0`.
 `folded/`:: Folded stacks for each case, for other flame graph tools, named
 `WORKLOAD.CASE.PROFILE.folded` with every byte other than a letter, digit, `-`
@@ -248,6 +250,32 @@ A flame graph shows which functions the samples were in, and through which
 callers. Width is share of samples; the x-axis is not time. Use it after a
 finding to see what the named function was doing: wide boxes under it are the
 callees that cost the most.
+
+=== Probe a finding from the report
+
+`--serve` keeps the executable running after the bench and opens the same
+report, served by the executable itself, where you can measure again:
+
+[source,sh]
+----
+./queue-bench bench --serve
+----
+
+On a workload's page, *Run again* measures it at the same sizes, *Add a larger
+size* adds one twice the largest, *Double every size* moves the whole sweep up,
+and the size list takes any sizes you type. The page shows which case is being
+measured and lets you cancel. When a run ends, every view of that workload
+updates, and *Change since the previous run* compares the sizes both runs
+measured.
+
+Each run is a new process of the executable with the options of the first run,
+so a case that crashes or hangs fails that run, with its output, and the
+server keeps going. Runs write their reports under `serve-runs/` in the output
+directory. `--port=N` chooses the port and `--no-open` prints the URL instead
+of opening it. Ctrl-C stops the server and any run in progress.
+
+The server listens on 127.0.0.1 only, and answers only a page opened with the
+URL it prints: the URL carries a random access token for this run.
 
 The report shows source lines when it can find the `.roc` files. It searches
 below the working directory and the executable's directory; name another place
@@ -276,11 +304,14 @@ reports:
 * how cost scales with input size across the inputs;
 * on a `--fuzz` build, which edges, lines and functions the inputs reached.
 
-It writes `profile.app.html`, `profile.json` in format `roc-star-profile/0`,
-folded stacks, and `profile.html`, a smaller viewer of the same data, under
-`.roc-star/profile` or `--output`. `--serve` keeps the
-executable running as a local server for the report, where you can profile one
-input again; stop it with Ctrl-C.
+It writes `profile.app.html`, the report as one file, `profile.json` in format
+`roc-star-profile/0`, and folded stacks, under `.roc-star/profile` or
+`--output`. `--serve` keeps the executable running and opens the report served
+by it, the same way as for `bench`: there you can see an input decoded and
+profile it again on its own. Each re-profile runs in a child process.
+
+To search for inputs that cost more than the ones you have, use the
+cost-guided search on a `--fuzz` build, `TARGET explore --maximize=METRIC`.
 
 Use `profile` to see where a particular input spends its time, such as the
 witness of a performance budget or the slowest input of a corpus. A corpus as a

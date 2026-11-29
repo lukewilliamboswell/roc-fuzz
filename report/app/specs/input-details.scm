@@ -2,7 +2,7 @@
   (steps
     (stub-http "profile" :url "/api/profile" :status 200 :body "{\"schema\":\"roc-star-profile/0\",\"target\":\"json-round-trip\",\"debug_info\":true,\"frames\":[{\"name\":\"main\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"},{\"name\":\"test!\",\"module\":\"app\",\"line\":2,\"kind\":\"roc\"}],\"stacks\":[[0,1]],\"profiles\":{\"cpu\":{\"unit\":\"samples\",\"total\":4,\"weights\":[[0,4]]}},\"inputs\":[{\"name\":\"corpus/a\",\"size\":3,\"accepted\":true,\"ns\":480},{\"name\":\"corpus/b\",\"size\":9,\"accepted\":false,\"ns\":900}]}")
     (run-effect 1)
-    (stub-http "info" :url "/api/info" :status 200 :body "{\"live\":true,\"target\":\"json-round-trip\",\"search_metrics\":[\"ns\"],\"reprofile_seconds\":1.5}")
+    (stub-http "info" :url "/api/info" :status 200 :body "{\"live\":true,\"target\":\"json-round-trip\",\"reprofile_seconds\":1.5}")
     (run-effect 2)
     (expect-visible (text "json-round-trip — roc-star profile"))
     (click (test-id "tab-inputs"))

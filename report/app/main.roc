@@ -15,6 +15,7 @@ import Detail
 import Bench
 import BenchView
 import BenchDraw
+import Live
 
 main : Engine.Program
 main = ReportApp.program

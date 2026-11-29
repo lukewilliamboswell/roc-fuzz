@@ -45,7 +45,28 @@ BenchDraw := [].{
 
 	Series : { name : Str, ys : List(F64), cls : Str }
 
-	Chart : { points : List(BenchDraw.Point), exponent : [NoFit, Fitted(F64)], lines : List(BenchDraw.Series), metric : Str, width : U64, height : U64 }
+	## `Model` is the host's `fixed + scale * g(n)`, drawn as a curve with
+	## its fixed part; `Fitted(k)` a log-log line of slope k.
+	Chart : { points : List(BenchDraw.Point), exponent : [NoFit, Fitted(F64), Model({ fixed : F64, scale : F64, shape : Str, power : F64 })], lines : List(BenchDraw.Series), metric : Str, width : U64, height : U64 }
+
+	## g(n) of a named shape (`power` when it has no name).
+	shape_at : Str, F64, F64 -> F64
+	shape_at = |shape, power, n|
+		if shape == "constant" {
+			0
+		} else if shape == "log n" {
+			Stats.ln(n)
+		} else if shape == "linear" {
+			n
+		} else if shape == "n log n" {
+			n * Stats.ln(n)
+		} else if shape == "quadratic" {
+			n * n
+		} else if shape == "cubic" {
+			n * n * n
+		} else {
+			Stats.exp(power * Stats.ln(n))
+		}
 
 	## Cost against size on log-log axes: a dot per case at its median with
 	## a whisker from its fastest to slowest run, the fitted power law
@@ -104,6 +125,25 @@ BenchDraw := [].{
 				} else {
 					""
 				}
+			Model(f) => {
+				# The curve at 48 sizes across the plot, and the fixed part.
+				steps = List.repeat(0.U64, 49).map_with_index(|_, i| i)
+				at = |i| x0 + (x1 - x0) * i.to_f64() / 48
+				coords = steps.keep_oks(
+					|i| {
+						v = f.fixed + f.scale * BenchDraw.shape_at(f.shape, f.power, Stats.exp(at(i)))
+						if (v > 0) Ok("${BenchDraw.px(sx(at(i)))},${BenchDraw.px(sy(Stats.ln(v)))}") else Err(Missing)
+					},
+				)
+				fixed =
+					if f.fixed > 0 {
+						fy = Stats.ln(f.fixed)
+						"${seg("fixed", x0, fy, x1, fy)}<text class=\"ref-label\" x=\"${BenchDraw.px(ml + 4)}\" y=\"${BenchDraw.px(sy(fy) - 4)}\">fixed</text>"
+					} else {
+						""
+					}
+				"<polyline class=\"fit\" points=\"${Str.join_with(coords, " ")}\"/>${fixed}"
+			}
 			NoFit => ""
 		}
 		lines = c.lines.map(
