@@ -539,14 +539,15 @@ file would only replay it. Repository formatting is checked separately, not agai
 an older release's frozen source.
 
 Every property callback has an automatic allocation observation. Source examples
-run independently of the coverage corpus and can be accepted into an exact
-baseline. Explicit named regions use `Star.measure!` or manual measurement
+run independently of the coverage corpus and can be accepted into a baseline
+of allocation ceilings. Explicit named regions use `Star.measure!` or manual measurement
 windows; ordinary Roc assertions inspect their statistics. Existing builtin
 regressions also use allocation assertion helpers around specific operations.
-The `quality` stage exercises the real executable's unbaselined, acceptance and
-exact-match workflow for targets with declared examples. The native suite tests
-crashes, deadlines, rejected inputs, baseline drift in both directions, original
-shared evidence and atomic write failures.
+The `quality` stage exercises the real executable's unbaselined, acceptance,
+matched, improved and tightening workflow for targets with declared examples.
+The native suite tests crashes, deadlines, rejected inputs, values above and
+below their ceilings, refused and explicit raises, changed example inventories,
+inputs and regions, original shared evidence and atomic write failures.
 
 Assert on a difference between two counter reads, never on a raw value:
 the counter is process-wide and libFuzzer reuses one process across

@@ -37,6 +37,23 @@ const Suite = struct {
         return report.value;
     }
 
+    /// A campaign command's console output (stderr) or, with `--agent`, its
+    /// report (stdout).
+    fn console(self: Suite, label: []const u8, arguments: []const []const u8, mode: []const u8, expected_exit: u8) ![]const u8 {
+        var environ = try self.environ.clone(self.allocator);
+        try environ.put("ROCSTAR_FIXTURE_CASE", mode);
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(self.allocator, self.fixture);
+        try argv.appendSlice(self.allocator, arguments);
+        try argv.append(self.allocator, try std.fmt.allocPrint(self.allocator, "--report-dir={s}", .{try self.path(label)}));
+        const result = try std.process.run(self.allocator, self.io, .{ .argv = argv.items, .cwd = .{ .path = self.root }, .environ_map = &environ, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+        if (result.term != .exited or result.term.exited != expected_exit) {
+            std.debug.print("{s}: unexpected termination {any}; stdout={s}; stderr={s}\n", .{ label, result.term, result.stdout, result.stderr });
+            return error.UnexpectedExitStatus;
+        }
+        return if (result.stdout.len != 0) result.stdout else result.stderr;
+    }
+
     fn expectBaselineUnchanged(self: Suite, prior: []const u8) !void {
         try std.testing.expectEqualStrings(prior, try self.read("fixture_target_baseline.json"));
     }
@@ -131,15 +148,102 @@ pub fn main(init: std.process.Init) !void {
         try suite.expectBaselineUnchanged(baseline);
     }
 
-    for ([_][]const u8{ "increase", "reduction", "revision", "input" }) |mode| {
-        const label = try std.fmt.allocPrint(allocator, "drift-{s}", .{mode});
-        const drift = try suite.run(label, &.{ "run", "--runs=5" }, mode, 1);
+    // The accepted values are ceilings. A value above one is a finding that
+    // stops the campaign before exploration.
+    for ([_][]const u8{ "check", "run" }) |command| {
+        const label = try std.fmt.allocPrint(allocator, "exceeded-{s}", .{command});
+        const exceeded = try suite.run(label, &.{ command, "--runs=5" }, "increase", 1);
+        try expectString(exceeded, "outcome", "finding");
+        try expectString(exceeded, "baseline_status", "exceeded");
+        const comparison = try field(exceeded, "baseline_comparison");
+        const above = (try field(comparison, "exceeded")).array.items;
+        try std.testing.expectEqual(@as(usize, 2), above.len);
+        try expectString(above[0], "example", "first");
+        try expectString(above[0], "region", "$property");
+        try expectString(above[0], "statistic", "allocs");
+        try std.testing.expectEqual(@as(i64, 2), (try field(above[0], "accepted")).integer);
+        try std.testing.expectEqual(@as(i64, 3), (try field(above[0], "observed")).integer);
+        try expectString(comparison, "next_command", "TARGET accept --allow-increase");
+        if (std.mem.eql(u8, command, "run")) try expectString(try field(exceeded, "exploration"), "skipped_reason", "baseline_exceeded");
+        try suite.expectBaselineUnchanged(baseline);
+    }
+    const exceeded_console = try suite.console("exceeded-console", &.{"check"}, "increase", 1);
+    try expectContains(exceeded_console, "fixture_target: finding; baseline exceeded;");
+    try expectContains(exceeded_console, "Above the baseline (2 values):\n  first: $property allocs 3, accepted 2\n  second: $property allocs 3, accepted 2\n");
+    try expectContains(exceeded_console, "If the increase is intended, raise the baseline: TARGET accept --allow-increase\n");
+    // A value below its ceiling is an improvement: it passes, exploration runs,
+    // and the report names the accept that tightens the baseline.
+    for ([_][]const u8{ "check", "run" }) |command| {
+        const label = try std.fmt.allocPrint(allocator, "improved-{s}", .{command});
+        const improved = try suite.run(label, &.{ command, "--runs=5" }, "reduction", 0);
+        try expectString(improved, "outcome", "passed");
+        try expectString(improved, "baseline_status", "improved");
+        const comparison = try field(improved, "baseline_comparison");
+        const below = (try field(comparison, "improved")).array.items;
+        try std.testing.expectEqual(@as(usize, 2), below.len);
+        try expectString(below[0], "statistic", "allocs");
+        try std.testing.expectEqual(@as(i64, 1), (try field(below[0], "observed")).integer);
+        try expectString(comparison, "next_command", "TARGET accept");
+        if (std.mem.eql(u8, command, "run")) try expectString(try field(improved, "exploration"), "status", "passed");
+        try suite.expectBaselineUnchanged(baseline);
+    }
+    const improved_console = try suite.console("improved-console", &.{"check"}, "reduction", 0);
+    try expectContains(improved_console, "Below the baseline (2 values; this does not fail the run):\n  first: $property allocs 1, accepted 2\n  second: $property allocs 1, accepted 2\nTighten the baseline: TARGET accept\n");
+    const improved_agent = try suite.console("improved-agent", &.{ "check", "--agent" }, "reduction", 0);
+    try expectContains(improved_agent, "verdict: passed (exit 0): 2 examples passed, 2 allocation values below the baseline");
+    try expectContains(improved_agent, "- tighten the allocation baseline to 2 lower values: `TARGET accept --agent`\n  - `first`, region `$property`: allocs 1, accepted 2\n");
+    // A lower value never hides a higher one.
+    const traded = try suite.run("peak-trade", &.{"check"}, "peak-trade", 1);
+    try expectString(traded, "baseline_status", "exceeded");
+    try expectString((try field(try field(traded, "baseline_comparison"), "exceeded")).array.items[0], "statistic", "peak_live_bytes");
+    // Ceilings for another input, revision or region inventory say nothing
+    // about this one: the example needs fresh acceptance, and the campaign
+    // stops before exploration.
+    for ([_][3][]const u8{ .{ "revision", "revision", "first" }, .{ "input", "input", "first" }, .{ "regions", "regions", "first" }, .{ "added", "new", "third" } }) |case| {
+        const label = try std.fmt.allocPrint(allocator, "changed-{s}", .{case[0]});
+        const drift = try suite.run(label, &.{ "run", "--runs=5" }, case[0], 1);
+        try expectString(drift, "outcome", "baseline_changed");
         try expectString(drift, "baseline_status", "changed");
+        const changed = (try field(try field(drift, "baseline_comparison"), "changed_examples")).array.items;
+        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, case[0], "regions")) 2 else 1), changed.len);
+        try expectString(changed[0], "reason", case[1]);
+        try expectString(changed[0], "example", case[2]);
         const exploration = try field(drift, "exploration");
         try expectString(exploration, "status", "skipped");
         try expectString(exploration, "skipped_reason", "baseline_changed");
         try suite.expectBaselineUnchanged(baseline);
     }
+    const changed_agent = try suite.console("changed-agent", &.{ "check", "--agent" }, "revision", 1);
+    try expectContains(changed_agent, "verdict: baseline_changed (exit 1): 1 example needs acceptance");
+    try expectContains(changed_agent, "- `first`: revision 2, accepted 1\n");
+    try expectContains(changed_agent, "- record ceilings for them: `TARGET accept --agent`\n");
+
+    // `accept` lowers ceilings and records changed examples by itself, and
+    // refuses to raise one without --allow-increase.
+    const refused = try suite.run("accept-refused", &.{"accept"}, "increase", 1);
+    try expectString(refused, "outcome", "finding");
+    try expectString(refused, "baseline_status", "exceeded");
+    try suite.expectBaselineUnchanged(baseline);
+    const refused_console = try suite.console("accept-refused-console", &.{"accept"}, "increase", 1);
+    try expectContains(refused_console, "accept refused: 2 values would rise above the baseline; nothing was written:\n  first: $property allocs 3, accepted 2\n");
+    try expectContains(refused_console, "To raise them, if the increase is intended: TARGET accept --allow-increase\n");
+    const refused_agent = try suite.console("accept-refused-agent", &.{ "accept", "--agent" }, "increase", 1);
+    try expectContains(refused_agent, "verdict: finding (exit 1): accept refused and wrote nothing; 2 allocation values would rise above the baseline, such as first: $property allocs 3, accepted 2");
+    try expectContains(refused_agent, "raise the ceilings: `TARGET accept --allow-increase --agent`");
+    try suite.expectBaselineUnchanged(baseline);
+    try suite.command(&.{ "check", "--allow-increase" }, "", 2);
+    const raised = try suite.console("accept-raised", &.{ "accept", "--allow-increase" }, "increase", 0);
+    try expectContains(raised, "Raised 2 values (--allow-increase):\n  first: $property allocs 2 -> 3\n");
+    const after_raise = try suite.run("after-raise", &.{"check"}, "", 0);
+    try expectString(after_raise, "baseline_status", "improved");
+    const tightened = try suite.console("accept-tightened", &.{"accept"}, "", 0);
+    try expectContains(tightened, "Tightened 2 values:\n  first: $property allocs 3 -> 2\n");
+    try suite.expectBaselineUnchanged(baseline);
+    const recorded = try suite.run("accept-revision", &.{"accept"}, "revision", 0);
+    try expectString(recorded, "baseline_status", "accepted");
+    try expectString((try field(try field(recorded, "baseline_comparison"), "changed_examples")).array.items[0], "reason", "revision");
+    _ = try suite.run("accept-restored", &.{"accept"}, "", 0);
+    try suite.expectBaselineUnchanged(baseline);
 
     for ([_][]const u8{ "reject", "invalid", "trace", "unfinished", "crash", "timeout", "assertion", "roc-crash", "leak", "oom" }) |mode| {
         const label = try std.fmt.allocPrint(allocator, "failed-accept-{s}", .{mode});
@@ -337,6 +441,14 @@ pub fn main(init: std.process.Init) !void {
     try expectSchemaShape(try field(definitions, "exploration"), try field(goals_run, "exploration"));
     try expectSchemaShape(try field(definitions, "goals"), run_goals);
     for ((try field(goals_run, "examples")).array.items) |example| try expectSchemaShape(try field(definitions, "example"), example);
+    for ([_][]const u8{ "improved-check", "exceeded-check", "changed-revision" }) |label| {
+        const compared = (try std.json.parseFromSlice(std.json.Value, allocator, try suite.read(try std.fmt.allocPrint(allocator, "{s}/report.json", .{label})), .{})).value;
+        const comparison = try field(compared, "baseline_comparison");
+        try expectSchemaShape(schema, compared);
+        try expectSchemaShape(try field(definitions, "baselineComparison"), comparison);
+        for ([_][]const u8{ "exceeded", "improved" }) |key| for ((try field(comparison, key)).array.items) |change| try expectSchemaShape(try field(definitions, "statisticChange"), change);
+        for ((try field(comparison, "changed_examples")).array.items) |change| try expectSchemaShape(try field(definitions, "exampleChange"), change);
+    }
     for ((try field(run_goals, "inventory")).array.items) |goal| {
         try expectSchemaShape(try field(definitions, "goal"), goal);
         try expectSchemaShape(try field(definitions, "goalWitness"), try field(goal, "first"));
@@ -419,6 +531,12 @@ pub fn main(init: std.process.Init) !void {
     if (std.c.symlink(source_path.ptr, alias_path.ptr) != 0) return error.CannotCreateAliasFixture;
     try suite.command(&.{ "reduce-corpus", ".roc-star/corpus", "corpus-alias/descendant", "--time=1" }, "", 2);
     std.debug.print("quality runner integration: all checks passed\n", .{});
+}
+
+fn expectContains(text: []const u8, expected: []const u8) !void {
+    if (std.mem.indexOf(u8, text, expected) != null) return;
+    std.debug.print("expected output to contain:\n{s}\nbut it was:\n{s}\n", .{ expected, text });
+    return error.MissingOutput;
 }
 
 fn expectArgument(arguments: []const []const u8, expected: []const u8) !void {

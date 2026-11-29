@@ -32,10 +32,11 @@ fn examples(allocator: Allocator) ![]const quality.Example {
         const delay = std.c.timespec{ .sec = 20, .nsec = 0 };
         _ = std.c.nanosleep(&delay, null);
     }
-    const output = try allocator.alloc(quality.Example, if (modeIs("empty")) 0 else 2);
+    const output = try allocator.alloc(quality.Example, if (modeIs("empty")) 0 else if (modeIs("added")) 3 else 2);
     if (output.len == 0) return output;
     output[0] = .{ .name = "first", .revision = if (modeIs("revision")) "2" else "1", .bytes = if (modeIs("input")) "changed" else "one" };
     output[1] = .{ .name = "second", .revision = "1", .bytes = "two" };
+    if (output.len == 3) output[2] = .{ .name = "third", .revision = "1", .bytes = "three" };
     return output;
 }
 
@@ -70,7 +71,24 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         const delay = std.c.timespec{ .sec = 20, .nsec = 0 };
         _ = std.c.nanosleep(&delay, null);
     }
-    const cost: usize = if (modeIs("increase")) 3 else if (modeIs("reduction")) 1 else 2;
+    // Allocation cases: `increase` and `reduction` move the property's
+    // allocations, `peak-trade` lowers them and raises the peak, and
+    // `regions` adds a measured region.
+    const cost: u64 = if (modeIs("increase")) 3 else if (modeIs("reduction") or modeIs("peak-trade")) 1 else 2;
+    const peak: u64 = if (modeIs("peak-trade")) 32 else 24;
+    const regions = [_]Region{ .{
+        .id = 1,
+        .parent_id = 0,
+        .name = "$property",
+        .complete = !modeIs("unfinished"),
+        .stats = .{ .allocs = cost, .deallocs = cost, .peak_live_bytes = peak },
+    }, .{
+        .id = 2,
+        .parent_id = 1,
+        .name = "decode",
+        .complete = true,
+        .stats = .{ .allocs = 0, .deallocs = 0, .peak_live_bytes = 8 },
+    } };
     const accepted = !modeIs("reject") and !modeIs("goals-reject");
     quality.healthFinish(accepted);
     return .{
@@ -80,26 +98,28 @@ fn runOne(allocator: Allocator, input: []const u8, capture: quality.Capture) !qu
         .metric_valid = !modeIs("invalid"),
         .trace_rules_passed = !modeIs("trace"),
         .capture_complete = !modeIs("truncated"),
-        .observations_json = try std.json.Stringify.valueAlloc(allocator, &.{.{
-            .id = @as(u64, 1),
-            .parent_id = @as(u64, 0),
-            .name = "$property",
-            .occurrence = @as(u64, 1),
-            .complete = !modeIs("unfinished"),
-            .stats = .{
-                .allocs = cost,
-                .reallocs = @as(u64, 0),
-                .deallocs = cost,
-                .requested_bytes = @as(u64, 16),
-                .entry_live_allocs = @as(u64, 1),
-                .entry_live_bytes = @as(u64, 8),
-                .exit_live_allocs = @as(u64, 1),
-                .exit_live_bytes = @as(u64, 8),
-                .peak_live_bytes = @as(u64, 24),
-            },
-        }}, .{}),
+        .observations_json = try std.json.Stringify.valueAlloc(allocator, regions[0..if (modeIs("regions")) 2 else 1], .{}),
     };
 }
+
+const Region = struct {
+    id: u64,
+    parent_id: u64,
+    name: []const u8,
+    occurrence: u64 = 1,
+    complete: bool,
+    stats: struct {
+        allocs: u64,
+        reallocs: u64 = 0,
+        deallocs: u64,
+        requested_bytes: u64 = 16,
+        entry_live_allocs: u64 = 1,
+        entry_live_bytes: u64 = 8,
+        exit_live_allocs: u64 = 1,
+        exit_live_bytes: u64 = 8,
+        peak_live_bytes: u64,
+    },
+};
 
 fn show(allocator: Allocator, input: []const u8) ![]const u8 {
     if (modeIs("show-crash")) std.c.abort();
@@ -124,7 +144,10 @@ pub fn main(init: std.process.Init) !void {
     const argv = try allocator.alloc([*:0]u8, args.len);
     for (args, argv) |argument, *slot| slot.* = (try allocator.dupeSentinel(u8, argument, 0)).ptr;
     const adapter = quality.Adapter{ .prepare_examples = examples, .prepare_goals = goals, .run_one = runOne, .show = show, .original_snapshot = snapshot };
-    if (quality.dispatch(argv.len, argv.ptr, "fixture_target", adapter)) return;
+    var argc: c_int = @intCast(argv.len);
+    var argv_ptr: [*][*:0]u8 = argv.ptr;
+    quality.agent.configure(&argc, &argv_ptr);
+    if (quality.dispatch(@intCast(argc), argv_ptr, "fixture_target", adapter)) return;
     if (args.len >= 2 and std.mem.eql(u8, args[1], "raw")) {
         const encoded = try std.json.Stringify.valueAlloc(allocator, args, .{});
         _ = std.c.write(2, encoded.ptr, encoded.len);

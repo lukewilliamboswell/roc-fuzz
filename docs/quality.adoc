@@ -15,9 +15,11 @@ roc build --fuzz fuzz/main.roc --output=fuzz-target
   --platform-sha256="$ROC_STAR_SHA256"
 ----
 
-`run` checks the complete declared example inventory and exact accepted baseline
-before exploring. A failed example or baseline change skips exploration and
-records the reason in the same report. Each declared example executes once in a
+`run` checks the complete declared example inventory against the accepted
+baseline's allocation ceilings before exploring. A failed example, a value
+above its ceiling or an example the baseline no longer describes skips
+exploration and records the reason in the same report; values below their
+ceilings pass and are reported as improvements. Each declared example executes once in a
 fresh child process. Exploration reuses one instrumented child for efficiency.
 The parent writes reports even when a child crashes or exceeds its deadline.
 Example preparation also runs in a supervised child: a crashing or nonterminating
@@ -31,7 +33,8 @@ xref:observations.adoc#allocation-ratchets[accepted baseline] entry reports
 executions is `inconclusive` and exits unsuccessfully, and so is a campaign that
 leaves a xref:observations.adoc#grade-goals[declared goal] unreached. Commit
 accepted baselines after review; CI runs `check` or `run` and never accepts
-changes automatically.
+changes automatically. When allocations fall, for example with a new compiler,
+CI keeps passing and the report names the `accept` that tightens the baseline.
 
 == Read the evidence
 
@@ -78,7 +81,8 @@ original run:
 the original bytes and prints a `Fuzz.saved` source declaration plus the decoded
 representative. Keep the binary witness when storage shape matters.
 
-Exit status `0` means success, `1` means a finding, baseline change or inconclusive
+Exit status `0` means success, `1` means a finding (including an allocation
+above its ceiling), an example that needs fresh acceptance or an inconclusive
 campaign, and `2` means an infrastructure/configuration failure. Native child
 termination remains separate in the report.
 

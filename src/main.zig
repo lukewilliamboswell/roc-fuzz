@@ -864,7 +864,7 @@ fn printHelp() void {
         \\
         \\  TARGET [run] [CORPUS] [OPTION...]  check examples and baseline, then explore
         \\  TARGET check [OPTION...]           check each declared example once
-        \\  TARGET accept [OPTION...]          explicitly accept exact allocation observations
+        \\  TARGET accept [OPTION...]          accept allocation observations as ceilings; lowers them only
         \\  TARGET explore [CORPUS] [OPTION...] explore with coverage feedback
         \\  TARGET examples                    list declared examples
         \\  TARGET show INPUT                  render a decoded representative
@@ -908,6 +908,7 @@ fn printHelp() void {
         \\  --seed=NUMBER       exploration seed
         \\  --no-detect-leaks   disable the invocation leak check
         \\  --allow-unreached-goals  report unreached goals without failing the run
+        \\  --allow-increase    accept: also raise allocation ceilings the observations exceed
         \\  --detailed          record bounded logical traces
         \\  --agent             print one compact Markdown report on stdout for a coding agent, for
         \\                      check, accept, run, explore, replay, minimize, reduce-corpus, profile,

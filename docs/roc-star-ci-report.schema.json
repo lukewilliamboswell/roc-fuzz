@@ -63,6 +63,8 @@
         "not_checked",
         "unbaselined",
         "matched",
+        "improved",
+        "exceeded",
         "changed",
         "accepted",
         "invalid",
@@ -71,6 +73,9 @@
     },
     "baseline_path": {
       "type": "string"
+    },
+    "baseline_comparison": {
+      "$ref": "#/$defs/baselineComparison"
     },
     "examples": {
       "type": "array",
@@ -104,6 +109,113 @@
     }
   },
   "$defs": {
+    "baselineComparison": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exceeded",
+        "improved",
+        "changed_examples",
+        "next_command"
+      ],
+      "properties": {
+        "exceeded": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/statisticChange"
+          }
+        },
+        "improved": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/statisticChange"
+          }
+        },
+        "changed_examples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/exampleChange"
+          }
+        },
+        "next_command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "statisticChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "example",
+        "region",
+        "region_id",
+        "statistic",
+        "accepted",
+        "observed"
+      ],
+      "properties": {
+        "example": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "region_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "statistic": {
+          "enum": [
+            "allocs",
+            "reallocs",
+            "requested_bytes",
+            "peak_live_bytes",
+            "entry_live_allocs",
+            "entry_live_bytes",
+            "exit_live_allocs",
+            "exit_live_bytes"
+          ]
+        },
+        "accepted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "exampleChange": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "example",
+        "reason",
+        "detail"
+      ],
+      "properties": {
+        "example": {
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "new",
+            "removed",
+            "revision",
+            "input",
+            "regions",
+            "metric_version"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
     "termination": {
       "type": "object",
       "additionalProperties": false,

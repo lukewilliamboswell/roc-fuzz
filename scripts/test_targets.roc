@@ -584,6 +584,35 @@ quality_step! = |item, work, stated| {
 		if report.baseline_status != "matched" {
 			return Err(StepFailed("baseline was not matched"))
 		}
+		ratchet!(executable, directory, wanted.outcome)?
+	}
+	Ok({})
+}
+
+## Accepted observations are ceilings. Raising every accepted peak (a leading
+## 9 makes any number larger) turns the same observations into improvements:
+## they pass, and `accept` tightens the file back to what it was.
+ratchet! = |executable, directory, outcome| {
+	first = executable.output!(["accept", "--baseline=ratchet.json", "--report-dir=ratchet-accept"], directory)?
+	if first.status != Exited(0) {
+		return Err(StepFailed("accept failed\n${tail(first)}"))
+	}
+	baseline = Path.join(directory, "ratchet.json")
+	accepted = Path.read_utf8!(baseline)?
+	key = "\"peak_live_bytes\":"
+	Path.write_utf8!(baseline, Str.join_with(accepted.split_on(key), "${key}9"))?
+	improved = executable.output!(["check", "--baseline=ratchet.json", "--report-dir=improved"], directory)?
+	if improved.status != Exited(outcome_code(outcome)) {
+		return Err(StepFailed("observations below their ceilings did not pass\n${tail(improved)}"))
+	}
+	report : { baseline_status : Str, baseline_comparison : { improved : List({ statistic : Str }), next_command : Str } }
+	report = Json.parse(Path.read_utf8!(Path.join(directory, "improved/report.json"))?)?
+	if report.baseline_status != "improved" or report.baseline_comparison.improved.is_empty() or !report.baseline_comparison.improved.all(|change| change.statistic == "peak_live_bytes") or !report.baseline_comparison.next_command.contains("accept --baseline=ratchet.json") {
+		return Err(StepFailed("observations below their ceilings were not reported as improvements"))
+	}
+	tightened = executable.output!(["accept", "--baseline=ratchet.json", "--report-dir=tightened"], directory)?
+	if tightened.status != Exited(0) or Path.read_utf8!(baseline)? != accepted {
+		return Err(StepFailed("accept did not tighten the ceilings to the observations\n${tail(tightened)}"))
 	}
 	Ok({})
 }

@@ -33,8 +33,8 @@ roc-star exists to help Roc programmers deliver quality software.
   minimized and kept as a source regression.
 - **Goals, trace rules and allocation measurements**, from the `Star` module
   that every kind of target shares, check what a passing campaign reached and
-  how the code behaved, with exact allocation baselines that change only by
-  explicit acceptance.
+  how the code behaved, with allocation baselines that act as ratchets: a
+  rise fails CI, a fall passes and can be accepted to tighten the baseline.
 - **`Model`** describes a stateful component as a state machine, searches a small
   world exhaustively under `roc test`, and fuzzes the same machine over a large
   one.
