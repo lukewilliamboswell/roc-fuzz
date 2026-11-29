@@ -29,9 +29,12 @@ import Target
 ## --debug`) for undistorted numbers. `check`, `explore` and the other
 ## correctness commands skip workloads.
 ##
-## `setup` is not measured, and builds a fresh input for every run, so `run`
-## may consume or update its input in place. `run`'s result is handed to the
-## runner, so the work that produces it cannot be optimised away.
+## `setup` is not measured and builds a fresh input for every run. The
+## runner keeps that input alive until the measurement of `run` ends, so
+## releasing it is not counted, and `run` shares it: a `run` that updates its
+## input in place copies it first, so build what it updates inside `run`.
+## `run`'s result is handed to the runner and released after the
+## measurement, so the work that produces it cannot be optimised away.
 Bench := [].{
 
 	## A workload measured at each of `sizes`. `setup` builds the input for
@@ -60,8 +63,7 @@ Bench := [].{
 			},
 			run!: |encoded| {
 				n = U64.from_str(Str.from_utf8(encoded) ?? "0") ?? 0
-				input = setup!(n)
-				measured!(|| run!(input))
+				measured!(setup!(n), run!)
 			},
 			show: |encoded| "size ${Str.from_utf8_lossy(encoded)}",
 		}).with_goals([workload_kind])
@@ -84,10 +86,7 @@ Bench := [].{
 			name: config.name,
 			example_count: || 1,
 			example: |_| { name: "scenario", revision: "1", bytes: [] },
-			run!: |_| {
-				input = setup!()
-				measured!(|| run!(input))
-			},
+			run!: |_| measured!(setup!(), run!),
 			show: |_| "scenario",
 		}).with_goals([scenario_kind])
 	}
@@ -103,8 +102,12 @@ workload_kind = "roc-star-bench:workload"
 scenario_kind : Str
 scenario_kind = "roc-star-bench:scenario"
 
-measured! : (() => b) => U8
-measured! = |body!| {
-	_ = Star.measure!("roc-star-bench:run", body!)
+# The region returns the input next to the result, so the input is still
+# alive when the measurement stops: releasing it after `run` is the runner's
+# work, not the operation's. Holding it also means `run` shares it, so an
+# update in place copies it first.
+measured! : a, (a => b) => U8
+measured! = |input, run!| {
+	_ = Star.measure!("roc-star-bench:run", || { result: run!(input), input })
 	0
 }
