@@ -273,6 +273,35 @@ Bench := [].{
 		{ ..m, stacks, workloads }
 	}
 
+	## `fresh`'s workloads in place of `base`'s of the same name (appended
+	## when new), with `fresh`'s frames and stacks appended and its indices
+	## moved to match; and the workloads that were replaced, as they were.
+	## A live report merges each re-run's document into the one it shows.
+	merge : Bench.Model, Bench.Model -> { model : Bench.Model, replaced : List(Bench.Workload) }
+	merge = |base, fresh| {
+		nf = base.frames.len()
+		ns = base.stacks.len()
+		moved = fresh.workloads.map(
+			|w| {
+				..w,
+				cases: w.cases.map(|c| { ..c, profiles: c.profiles.map(|p| { ..p, weights: p.weights.map(|x| { ..x, stack: x.stack + ns }) }) }),
+				functions: w.functions.map(|f| { ..f, frame: f.frame + nf }),
+			},
+		)
+		replaced = base.workloads.keep_if(|w| fresh.workloads.any(|x| x.name == w.name))
+		kept = base.workloads.map(|w| moved.find_first(|x| x.name == w.name) ?? w)
+		added = moved.keep_if(|x| !base.workloads.any(|w| w.name == x.name))
+		sources = base.sources.concat(fresh.sources.keep_if(|s| !base.sources.any(|b| b.mod_name == s.mod_name)))
+		model = {
+			..base,
+			frames: base.frames.concat(fresh.frames),
+			stacks: base.stacks.concat(fresh.stacks.map(|s| s.map(|f| f + nf))),
+			sources,
+			workloads: kept.concat(added),
+		}
+		{ model, replaced }
+	}
+
 	## The statistics of a named metric of a case, if it has them.
 	stat : Bench.Case, Str -> Try(Bench.Stat, [Missing])
 	stat = |c, key| match c.metrics.find_first(|x| x.key == key) {
@@ -381,3 +410,21 @@ expect {
 expect Bench.decode("{\"schema\":\"roc-star-bench/0\"}".to_utf8()).map_ok(|m| m.workloads.len()) == Ok(0)
 
 expect Bench.decode("{\"schema\":".to_utf8()).is_err()
+
+## A re-run of `w` replaces it, and its indices follow the appended frames.
+expect {
+	base = Bench.decode(sample.to_utf8()) ?? Bench.empty
+	fresh_doc = "{\"schema\":\"roc-star-bench/0\",\"frames\":[{\"name\":\"other\",\"module\":\"app\",\"line\":1,\"kind\":\"roc\"}],\"stacks\":[[0]],\"workloads\":[{\"name\":\"w\",\"kind\":\"workload\",\"cases\":[{\"label\":\"16\",\"size\":16,\"profiles\":{\"cpu\":{\"total\":2,\"weights\":[[0,2]]}}}],\"functions\":[{\"frame\":0,\"share_largest\":1}]}]}"
+	fresh = Bench.decode(fresh_doc.to_utf8()) ?? Bench.empty
+	r = Bench.merge(base, fresh)
+	w = r.model.workloads.first() ?? Bench.empty_workload
+	c = w.cases.first() ?? Bench.empty_case
+	cpu = c.profiles.first() ?? { key: "", unit: "", total: 0, interval_ns: 0, weights: [] }
+	r.model.frames.len() == 3
+	and r.model.stacks.get(3) == Ok([2])
+	and r.model.workloads.len() == 2
+	and c.size == 16
+	and cpu.weights.map(|x| x.stack) == [3]
+	and w.functions.map(|f| f.frame) == [2]
+	and r.replaced.map(|x| x.cases.len()) == [2]
+}

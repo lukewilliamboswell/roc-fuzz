@@ -1,28 +1,22 @@
 import Profile
 import Scan
 
-## What the running target answers about one input (`GET /api/input`) and
-## about a worst-case search (`POST /api/search`, `GET /api/search`), and
-## how the report holds those answers. Pure: the effect sites that ask are
-## in `ReportApp`.
+## What the running target answers about itself (`GET /api/info`) and
+## about one input (`GET /api/input`), and how the report holds those
+## answers. Pure: the effect sites that ask are in `ReportApp`.
 Detail := [].{
 
 	Shown : { name : Str, size : U64, show : Str, hex : Str, metrics : List(Profile.Metric), note : Str }
 
 	State : [Idle, Fetching(Str), Shown(Detail.Shown), Failed(Str, Str)]
 
-	Best : { name : Str, size : U64, value : F64 }
-
-	Progress : { id : Str, metric : Str, elapsed_ms : U64, seconds : U64, executions : U64, best : List(Detail.Best), done : Bool, rejected : U64, max_size : U64, saved_to : Str, note : Str }
-
-	## What the running target says about itself (`GET /api/info`).
-	Info : { target : Str, searcher_note : Str, search_metrics : List(Str), reprofile_seconds : F64 }
+	## What the running target says about itself (`GET /api/info`): `kind`
+	## is `profile` or `bench`, the command it serves.
+	Info : { target : Str, kind : Str, reprofile_seconds : F64 }
 
 	## Whether a target is answering: a saved report (or a stopped target)
 	## answers 503 or not at all, and the page then hides what needs it.
 	Live : [Checking, Live(Detail.Info), Offline(Str)]
-
-	Search : [NoSearch, Starting(Str), Running(Detail.Progress), SearchFailed(Str)]
 
 	## The name of the input the panel is about, or "".
 	showing : Detail.State -> Str
@@ -86,71 +80,21 @@ Detail := [].{
 		Str.from_utf8_lossy($out)
 	}
 
-	best_field : Detail.Best, Str, List(U8), U64 -> Try({ value : Detail.Best, at : U64 }, Scan.Problem)
-	best_field = |b, key, src, at|
-		if key == "name" {
-			Scan.str(src, at).map_ok(|r| { value: { ..b, name: r.value }, at: r.at })
-		} else if key == "size" {
-			Scan.uint(src, at).map_ok(|r| { value: { ..b, size: r.value }, at: r.at })
-		} else if key == "value" {
-			Scan.num(src, at).map_ok(|r| { value: { ..b, value: r.value }, at: r.at })
-		} else {
-			Scan.skip(src, at).map_ok(|end| { value: b, at: end })
-		}
-
-	progress_field : Detail.Progress, Str, List(U8), U64 -> Try({ value : Detail.Progress, at : U64 }, Scan.Problem)
-	progress_field = |p, key, src, at|
-		if key == "id" {
-			Scan.raw(src, at).map_ok(|r| { value: { ..p, id: r.value }, at: r.at })
-		} else if key == "metric" {
-			Scan.str(src, at).map_ok(|r| { value: { ..p, metric: r.value }, at: r.at })
-		} else if key == "elapsed_ms" {
-			Scan.uint(src, at).map_ok(|r| { value: { ..p, elapsed_ms: r.value }, at: r.at })
-		} else if key == "seconds" {
-			Scan.uint(src, at).map_ok(|r| { value: { ..p, seconds: r.value }, at: r.at })
-		} else if key == "executions" {
-			Scan.uint(src, at).map_ok(|r| { value: { ..p, executions: r.value }, at: r.at })
-		} else if key == "done" {
-			Scan.bool(src, at).map_ok(|r| { value: { ..p, done: r.value }, at: r.at })
-		} else if key == "rejected" {
-			Scan.uint(src, at).map_ok(|r| { value: { ..p, rejected: r.value }, at: r.at })
-		} else if key == "max_size" {
-			Scan.uint(src, at).map_ok(|r| { value: { ..p, max_size: r.value }, at: r.at })
-		} else if key == "saved_to" {
-			Scan.str(src, at).map_ok(|r| { value: { ..p, saved_to: r.value }, at: r.at })
-		} else if key == "note" {
-			Scan.str(src, at).map_ok(|r| { value: { ..p, note: r.value }, at: r.at })
-		} else if key == "best" {
-			Scan.array(src, at, [], |xs, s, i| Scan.object(s, i, { name: "", size: 0, value: 0 }, Detail.best_field).map_ok(|r| { value: xs.append(r.value), at: r.at }))
-			.map_ok(|r| { value: { ..p, best: r.value }, at: r.at })
-		} else {
-			Scan.skip(src, at).map_ok(|end| { value: p, at: end })
-		}
-
-	## A search's progress: `{ id, metric, elapsed_ms, seconds, executions, best: [..], done }`.
-	decode_progress : Str -> Try(Detail.Progress, Str)
-	decode_progress = |body| match Scan.object(body.to_utf8(), 0, { id: "", metric: "", elapsed_ms: 0, seconds: 0, executions: 0, best: [], done: False, rejected: 0, max_size: 0, saved_to: "", note: "" }, Detail.progress_field) {
-		Ok(r) => Ok(r.value)
-		Err(Bad(at, why)) => Err("The search answer is not valid JSON at byte ${at.to_str()}: ${why}.")
-	}
-
 	info_field : Detail.Info, Str, List(U8), U64 -> Try({ value : Detail.Info, at : U64 }, Scan.Problem)
 	info_field = |x, key, src, at|
 		if key == "target" {
 			Scan.str(src, at).map_ok(|r| { value: { ..x, target: r.value }, at: r.at })
-		} else if key == "searcher_note" {
-			Scan.str(src, at).map_ok(|r| { value: { ..x, searcher_note: r.value }, at: r.at })
-		} else if key == "search_metrics" {
-			Scan.strs(src, at).map_ok(|r| { value: { ..x, search_metrics: r.value }, at: r.at })
+		} else if key == "kind" {
+			Scan.str(src, at).map_ok(|r| { value: { ..x, kind: r.value }, at: r.at })
 		} else if key == "reprofile_seconds" {
 			Scan.num(src, at).map_ok(|r| { value: { ..x, reprofile_seconds: r.value }, at: r.at })
 		} else {
 			Scan.skip(src, at).map_ok(|end| { value: x, at: end })
 		}
 
-	## `{ "live": true, "target", "searcher_note", "search_metrics": [..], .. }`.
+	## `{ "live": true, "kind", "target", "reprofile_seconds", .. }`.
 	decode_info : Str -> Try(Detail.Info, Str)
-	decode_info = |body| match Scan.object(body.to_utf8(), 0, { target: "", searcher_note: "", search_metrics: [], reprofile_seconds: 0 }, Detail.info_field) {
+	decode_info = |body| match Scan.object(body.to_utf8(), 0, { target: "", kind: "profile", reprofile_seconds: 0 }, Detail.info_field) {
 		Ok(r) => Ok(r.value)
 		Err(Bad(at, why)) => Err("The target's info is not valid JSON at byte ${at.to_str()}: ${why}.")
 	}
@@ -161,11 +105,10 @@ Detail := [].{
 		_ => False
 	}
 
-	## Whether the search can rank by `metric` (the searcher names its
-	## metrics; a saved report has none).
-	searchable : Detail.Live, Str -> Bool
-	searchable = |l, metric| match l {
-		Live(i) => i.search_metrics.contains(metric)
+	## A target serving `bench --serve` answers.
+	is_bench : Detail.Live -> Bool
+	is_bench = |l| match l {
+		Live(i) => i.kind == "bench"
 		_ => False
 	}
 
@@ -187,17 +130,9 @@ expect {
 }
 
 expect {
-	p = Detail.decode_progress("{\"id\":7,\"metric\":\"ns\",\"elapsed_ms\":1500,\"seconds\":10,\"executions\":12000,\"done\":false,\"best\":[{\"name\":\"search/1\",\"size\":40,\"value\":9000}]}")
-	match p {
-		Ok(x) => x.id == "7" and x.best.len() == 1 and !x.done
-		Err(_) => False
-	}
-}
-
-expect {
-	i = Detail.decode_info("{\"live\":true,\"target\":\"queue\",\"search_metrics\":[\"instructions\",\"ns\"],\"reprofile_seconds\":1.5}")
+	i = Detail.decode_info("{\"live\":true,\"kind\":\"bench\",\"target\":\"queue\",\"reprofile_seconds\":1.5}")
 	match i {
-		Ok(x) => x.target == "queue" and x.search_metrics == ["instructions", "ns"] and Detail.searchable(Live(x), "ns") and !Detail.searchable(Offline("x"), "ns")
+		Ok(x) => x.target == "queue" and Detail.is_bench(Live(x)) and !Detail.is_bench(Offline("x")) and Detail.is_live(Live(x))
 		Err(_) => False
 	}
 }

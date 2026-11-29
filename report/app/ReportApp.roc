@@ -11,11 +11,15 @@ import Draw
 import Fmt
 import Stats
 import Detail
+import Live
 
-## The roc-star profile report. The page is served by the fuzz target
-## itself (`TARGET profile --serve`), or by `report/dev/serve.py` during
-## development: it loads the profile model from `GET /api/profile` and asks
-## the running target for more (`GET /api/input`, `POST /api/profile`).
+## The roc-star report of a profile or a bench run. The page is served by
+## the target itself (`TARGET profile --serve`, `TARGET bench --serve`), by
+## `report/dev/serve.py` during development, or from a saved single file:
+## it loads the document from `GET /api/profile` and asks the running
+## target for more (`GET /api/input`, `POST /api/profile`, and for a bench
+## the runs of `POST /api/bench/runs`). Every call carries the access token
+## from the page's URL (`#token=...`).
 ##
 ## What the page has loaded and what the reader chose are cells of the
 ## store. The call tree and the laid-out boxes are `derive`d from them, so
@@ -67,9 +71,8 @@ ReportApp := [Report].{
 			reprofiles: Engine.cell(Engine.outbox({})),
 			polls: Engine.cell(Engine.outbox({})),
 			reprofile_status: Engine.cell(""),
-			searches: Engine.cell(Engine.outbox({})),
-			search: Engine.cell(NoSearch),
-			search_seconds: Engine.cell(10.U64),
+			## The access token the page was opened with (`#token=...`).
+			token: Engine.cell(""),
 			## Whether a target answers (`GET /api/info`): a saved report
 			## answers 503, and the page hides what needs the target.
 			live: Engine.cell(Checking),
@@ -83,13 +86,47 @@ ReportApp := [Report].{
 			focus: Engine.cell(""),
 			copies: Engine.cell(Engine.outbox({})),
 			copy_status: Engine.cell(""),
+			## A live bench: the document the target started with, the
+			## re-runs fetched so far (merged into `doc`), the runs the
+			## target reports, which results were asked for, and whether one
+			## is on its way (they are fetched one at a time, in order).
+			bench_base: Engine.cell(NoBase),
+			reruns: Engine.cell([]),
+			runs: Engine.cell([]),
+			asked: Engine.cell([]),
+			fetching: Engine.cell(False),
+			run_polls: Engine.cell(Engine.outbox({})),
+			run_posts: Engine.cell(Engine.outbox({})),
+			cancels: Engine.cell(Engine.outbox({})),
+			result_asks: Engine.cell(Engine.outbox({})),
+			## The size list editor of the open workload, and what the
+			## target said to the last request.
+			size_text: Engine.cell(""),
+			run_note: Engine.cell(""),
+			show_log: Engine.cell(0.U64),
 		}.Engine.Cells,
 	)
 
 	cell_set = ReportApp.store.cells()
 
 	program : Engine.Program
-	program = Engine.program_store({ storage_keys: [], max_inflight: 32 }, |_boot| ReportApp.store, |_boot| ReportApp.view({}))
+	program = Engine.program_store({ storage_keys: [], max_inflight: 32 }, |boot| ReportApp.store.with_initial(ReportApp.cell_set.token, Live.token_of(boot.url)), |_boot| ReportApp.view({}))
+
+	## A call to the running target's API, with the page's token.
+	get = |token, url| Engine.http_body({ url, headers: [(Live.token_header, token)], cache: NoStore })
+
+	post = |token, url, body| Engine.http_body({ method: "POST", url, headers: [("content-type", "application/json"), (Live.token_header, token)], body, cache: NoStore })
+
+	## Why a call failed, for the page: the status codes the target uses
+	## say more than the number (the browser hands the app no error body).
+	api_failed : Str, Engine.HttpError -> Str
+	api_failed = |what, e| match e {
+		Status(401) => "${what} was refused: this page has no valid access token. Open the URL the target printed; it ends in #token=…"
+		Status(403) => "${what} was refused: the target answers only pages it served itself (127.0.0.1 or localhost)."
+		Status(409) => "${what}: the target is busy with another one; try again when it has finished."
+		Status(502) => "${what} failed in the target's child process; the target's console has its output."
+		_ => "${what} failed: ${ReportApp.http_error(e)}"
+	}
 
 	row_px : U64
 	row_px = 26
@@ -150,7 +187,7 @@ ReportApp := [Report].{
 	answered : Try(Str, Engine.HttpError) -> List(Engine.Write(_))
 	answered = |res| match res {
 		Ok(body) => ReportApp.decoded(body.to_utf8())
-		Err(e) => [ReportApp.cell_set.doc.set(Failed("GET /api/profile failed: ${ReportApp.http_error(e)}"))]
+		Err(e) => [ReportApp.cell_set.doc.set(Failed(ReportApp.api_failed("Loading the report", e)))]
 	}
 
 	## A document is a bench report or a profile by its `schema`.
@@ -158,7 +195,7 @@ ReportApp := [Report].{
 	decoded = |bytes|
 		if ReportApp.schema_is(bytes, "roc-star-bench/") {
 			match Bench.decode(bytes) {
-				Ok(m) => ReportApp.bench_loaded(BenchView.prepare(m))
+				Ok(m) => ReportApp.bench_loaded(BenchView.prepare(m)).append(ReportApp.cell_set.bench_base.set(Base(m)))
 				Err(why) => [ReportApp.cell_set.doc.set(Failed(why))]
 			}
 		} else {
@@ -212,8 +249,9 @@ ReportApp := [Report].{
 					Ok(i) => Live(i)
 					Err(why) => Offline(why)
 				}
-			Err(Status(503)) => Offline("This is a saved report. Decoded inputs, re-profiling and the worst-case search need the running target: TARGET profile CORPUS --serve.")
-			Err(e) => Offline("The target is not answering (${ReportApp.http_error(e)}): decoded inputs, re-profiling and search are unavailable.")
+			Err(Status(503)) => Offline("This is a saved report. Decoded inputs and re-profiling need the running target: TARGET profile CORPUS --serve.")
+			Err(Status(401)) => Offline("This page has no valid access token, so the target does not answer it: open the URL the target printed (it ends in #token=…).")
+			Err(e) => Offline("The target is not answering (${ReportApp.http_error(e)}): decoded inputs and re-profiling are unavailable.")
 		}
 		[ReportApp.cell_set.live.set(l)]
 	}
@@ -272,13 +310,13 @@ ReportApp := [Report].{
 			"report",
 			[
 				Engine.watch(
-					Engine.const({}),
-					|_| [Engine.http_body({ url: "/api/profile", cache: NoStore })],
+					cells.token.signal(),
+					|t| [ReportApp.get(t, "/api/profile")],
 					Engine.react(|_, res| ReportApp.answered(res)),
 				),
 				Engine.watch(
-					Engine.const({}),
-					|_| [Engine.http_body({ url: "/api/info", cache: NoStore })],
+					cells.token.signal(),
+					|t| [ReportApp.get(t, "/api/info")],
 					Engine.react(|_, res| ReportApp.got_info(res)),
 				),
 				Engine.switch(
@@ -793,7 +831,7 @@ ReportApp := [Report].{
 			"panel",
 			[
 				ReportApp.scaling_panel(doc),
-				ReportApp.search_bar({}),
+				Html.p("To search for costlier inputs than these, run the cost-guided search on a --fuzz build: TARGET explore --maximize=METRIC (see the performance manual).", "muted search"),
 				Html.div(
 					"toolbar",
 					[
@@ -1015,9 +1053,6 @@ ReportApp := [Report].{
 	input_url : Url
 	input_url = "/api/input"
 
-	search_url : Url
-	search_url = "/api/search"
-
 	got_input : { doc : ReportApp.Loaded, live : Detail.Live }, Str, Try(Str, Engine.HttpError) -> List(Engine.Write(_))
 	got_input = |held, name, res| {
 		d = match res {
@@ -1028,7 +1063,7 @@ ReportApp := [Report].{
 				}
 			Err(e) =>
 				if Detail.is_live(held.live) {
-					Failed(name, "GET /api/input failed: ${ReportApp.http_error(e)}")
+					Failed(name, ReportApp.api_failed("Asking the target about this input", e))
 				} else {
 					ReportApp.saved_input(ReportApp.model_of(held.doc), name)
 				}
@@ -1060,33 +1095,7 @@ ReportApp := [Report].{
 				}
 				Err(why) => [ReportApp.cell_set.reprofile_status.set(why)]
 			}
-		Err(e) => [ReportApp.cell_set.reprofile_status.set("POST /api/profile failed: ${ReportApp.http_error(e)}")]
-	}
-
-	searched : Try(Str, Engine.HttpError) -> List(Engine.Write(_))
-	searched = |res| {
-		s = match res {
-			Ok(body) =>
-				match Detail.decode_progress(body) {
-					Ok(p) => Running(p)
-					Err(why) => SearchFailed(why)
-				}
-			Err(e) => SearchFailed("The search request failed: ${ReportApp.http_error(e)}")
-		}
-		[ReportApp.cell_set.search.set(s)]
-	}
-
-	search_running : Detail.Search -> Bool
-	search_running = |s| match s {
-		Starting(_) => True
-		Running(p) => !p.done
-		_ => False
-	}
-
-	search_id : Detail.Search -> Str
-	search_id = |s| match s {
-		Running(p) => p.id
-		_ => ""
+		Err(e) => [ReportApp.cell_set.reprofile_status.set(ReportApp.api_failed("The re-profile", e))]
 	}
 
 	## The effect sites, which live as long as the page.
@@ -1097,34 +1106,17 @@ ReportApp := [Report].{
 		Html.div(
 			"sites",
 			[
-				Engine.on_post(
+				Engine.on_post_by(
 					cells.picks.signal(),
-					|name| [Engine.http_body({ url: ReportApp.input_url.append_query_param("name", name).request_target(), cache: NoStore })],
+					cells.token.signal(),
+					|t, name| [ReportApp.get(t, ReportApp.input_url.append_query_param("name", name).request_target())],
 					Engine.react_by({ doc: cells.doc.signal(), live: cells.live.signal() }.Engine.Signal, ReportApp.got_input),
 				),
-				Engine.on_post(
+				Engine.on_post_by(
 					cells.reprofiles.signal(),
-					|names| [Engine.http_body({ method: "POST", url: "/api/profile", headers: [("content-type", "application/json")], body: "{\"inputs\":[${Str.join_with(names.map(Detail.quote), ",")}]}", cache: NoStore })],
+					cells.token.signal(),
+					|t, names| [ReportApp.post(t, "/api/profile", "{\"inputs\":[${Str.join_with(names.map(Detail.quote), ",")}]}")],
 					Engine.react_by({ doc: cells.doc.signal(), full: cells.full.signal() }.Engine.Signal, ReportApp.reprofiled),
-				),
-				Engine.on_post(
-					cells.searches.signal(),
-					|q| [Engine.http_body({ method: "POST", url: "/api/search", headers: [("content-type", "application/json")], body: "{\"metric\":${Detail.quote(q.metric)},\"seconds\":${q.seconds.to_str()}}", cache: NoStore })],
-					Engine.react(|_, res| ReportApp.searched(res)),
-				),
-				Engine.on_post(
-					cells.polls.signal(),
-					|id| [Engine.http_body({ url: ReportApp.search_url.append_query_param("id", id).request_target(), cache: NoStore })],
-					Engine.react(|_, res| ReportApp.searched(res)),
-				),
-				Engine.when(
-					cells.search.signal().map(ReportApp.search_running),
-					|| Engine.watch(
-						Engine.const({}),
-						|_| [Engine.interval(400)],
-						Engine.react_by(cells.search.signal(), |s, _, _| if (ReportApp.search_id(s).is_empty()) [] else [cells.polls.update(|o| o.post(ReportApp.search_id(s)))]),
-					),
-					|| Engine.text(""),
 				),
 				ReportApp.detail_panel({}),
 			],
@@ -1197,89 +1189,6 @@ ReportApp := [Report].{
 		_ => ""
 	}
 
-	## The worst-case search controls, for the inputs tab; a saved report
-	## shows why there are none.
-	search_bar : {} -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, _)]
-	search_bar = |{}| {
-		cells = ReportApp.cell_set
-		Engine.when(
-			cells.live.signal().map(Detail.is_live),
-			|| ReportApp.search_controls({}),
-			|| Html.p_s(Engine.const("Worst-case search needs the running target."), [Engine.class("muted search"), Engine.test_id("search-offline")]),
-		)
-	}
-
-	search_controls : {} -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, _)]
-	search_controls = |{}| {
-		cells = ReportApp.cell_set
-		setup = { q: cells.input_query.signal(), secs: cells.search_seconds.signal(), live: cells.live.signal(), s: cells.search.signal() }.Engine.Signal
-		secs_chip = |n| Html.button_s(
-			Engine.const("${n.to_str()} s"),
-			[Engine.class_s(cells.search_seconds.signal().map(|v| if (v == n) "chip active" else "chip"))],
-			Engine.does([cells.search_seconds.set(n)]),
-		)
-		Html.div(
-			"search",
-			[
-				Html.div(
-					"toolbar",
-					[
-						Html.button_s(
-							setup.map(|r| "Search ${r.secs.to_str()} s for a worst case by ${r.q.metric}"),
-							[Engine.test_id("search"), Html.disabled(setup.map(|r| ReportApp.search_running(r.s) or !Detail.searchable(r.live, r.q.metric)))],
-							Engine.handle_by(setup, |r, _| [cells.search.set(Starting(r.q.metric)), cells.searches.update(|o| o.post({ metric: r.q.metric, seconds: r.secs }))]),
-						),
-						secs_chip(5.U64),
-						secs_chip(10.U64),
-						secs_chip(60.U64),
-						Html.span_s(setup.map(ReportApp.search_hint), [Engine.class("muted")]),
-					],
-				),
-				Html.p_s(cells.search.signal().map(ReportApp.search_text), [Engine.class("muted"), Engine.test_id("search-status")]),
-				Html.div(
-					"toolbar",
-					[
-						Engine.each(
-							cells.search.signal().map(
-								|s| match s {
-									Running(p) => p.best.map(|b| { name: b.name, text: "${Fmt.short_name(b.name)} (${Fmt.unit(b.size.to_f64(), "bytes")}): ${Fmt.unit(b.value, Fmt.field_unit(p.metric))}" })
-									_ => []
-								},
-							),
-							|b| b.name,
-							|row| Html.button_s(row.field(|b| b.text), [Engine.class("chip mono"), Engine.test_id("search-find")], Engine.handle_by(row.item(), |b, _| ReportApp.picked(b.name))),
-						),
-					],
-				),
-			],
-		)
-	}
-
-	search_hint : { q : ReportApp.InputQuery, secs : U64, live : Detail.Live, s : Detail.Search } -> Str
-	search_hint = |r| match r.live {
-		Live(i) =>
-			if i.search_metrics.contains(r.q.metric) {
-				"Sort the table by another column to search by it."
-			} else {
-				"The searcher ranks by ${Str.join_with(i.search_metrics, ", ")}: sort the table by one of those."
-			}
-		_ => ""
-	}
-
-	search_text : Detail.Search -> Str
-	search_text = |s| match s {
-		NoSearch => "Ask the running target to mutate the corpus towards the costliest input."
-		Starting(m) => "Starting a search by ${m}…"
-		Running(p) => {
-			head = "${if (p.done) "Done" else "Searching"}: ${Fmt.grouped(p.executions)} executions (${Fmt.grouped(p.rejected)} rejected) in ${Fmt.fixed(p.elapsed_ms.to_f64() / 1000, 1)} of ${p.seconds.to_str()} s, inputs up to ${Fmt.unit(p.max_size.to_f64(), "bytes")}."
-			found = if (p.best.is_empty()) " No input beat the corpus yet." else " New worst inputs, saved to ${p.saved_to}:"
-			"${head}${found} ${p.note}"
-		}
-		SearchFailed(why) => why
-	}
-
 	# ------------------------------------------------------------ bench report
 
 	bench_of : ReportApp.Loaded -> BenchView.Prepared
@@ -1318,6 +1227,8 @@ ReportApp := [Report].{
 			cells.zoom.set(0),
 			cells.hover.set(NoHover),
 			cells.copy_status.set(""),
+			cells.size_text.set(Live.sizes_text(w.cases.keep_if(|c| c.sized).map(|c| c.size))),
+			cells.run_note.set(""),
 		]
 	}
 
@@ -1337,6 +1248,8 @@ ReportApp := [Report].{
 			"page bench",
 			[
 				ReportApp.bench_header(p),
+				ReportApp.run_bar({}),
+				ReportApp.bench_sites({}),
 				Engine.switch(
 					cells.bench_at.signal().map(
 						|a| match a {
@@ -1383,7 +1296,301 @@ ReportApp := [Report].{
 				|| Html.p("No debug info: functions show as addresses and have no source locations. Rebuild the target with --debug.", "banner warn"),
 				|| Engine.text(""),
 			),
+			Engine.switch(
+				ReportApp.cell_set.live.signal().map(|l| if (Detail.is_bench(l)) "live" else if (l == Checking) "checking" else "saved"),
+				["live", "checking", "saved"],
+				|k|
+					if k == "live" {
+						Html.p_s(Engine.const("Live: the target is serving this report. Re-run a workload or try other sizes from its page; the views update when the run ends."), [Engine.class("banner live"), Engine.test_id("bench-live")])
+					} else if k == "saved" {
+						Html.p_s(Engine.const("A saved report. To re-run workloads and try other sizes from this page, serve it from the target: TARGET bench --serve."), [Engine.class("muted"), Engine.test_id("bench-offline")])
+					} else {
+						Engine.text("")
+					},
+			),
 		],
+	)
+
+	# ------------------------------------------------------------ live bench
+
+	is_bench_live : Detail.Live -> Bool
+	is_bench_live = |l| Detail.is_bench(l)
+
+	## The target's list of runs: shown, and the first finished run whose
+	## result the page has not asked for is fetched (one at a time).
+	got_runs : { asked : List(U64), fetching : Bool }, Try(Str, Engine.HttpError) -> List(Engine.Write(_))
+	got_runs = |held, res| {
+		cells = ReportApp.cell_set
+		match res {
+			Ok(body) =>
+				match Live.decode_runs(body) {
+					Ok(runs) => [cells.runs.set(runs)].concat(if (held.fetching) [] else ReportApp.fetch_next(runs, held.asked))
+					Err(why) => [cells.run_note.set(why)]
+				}
+			Err(e) => [cells.run_note.set(ReportApp.api_failed("Asking the target for its runs", e))]
+		}
+	}
+
+	fetch_next : List(Live.Run), List(U64) -> List(Engine.Write(_))
+	fetch_next = |runs, asked| {
+		cells = ReportApp.cell_set
+		match Live.to_fetch(runs, asked).first() {
+			Ok(id) => [cells.asked.update(|a| a.append(id)), cells.fetching.set(True), cells.result_asks.update(|o| o.post(id))]
+			Err(_) => [cells.fetching.set(False)]
+		}
+	}
+
+	## A finished run's document: merged into the report, every view
+	## updates, and the next result is fetched.
+	got_result : { base : [NoBase, Base(Bench.Model)], reruns : List(BenchView.Rerun), runs : List(Live.Run), asked : List(U64) }, U64, Try(Str, Engine.HttpError) -> List(Engine.Write(_))
+	got_result = |held, id, res| {
+		cells = ReportApp.cell_set
+		next = ReportApp.fetch_next(held.runs, held.asked)
+		match res {
+			Ok(body) =>
+				match Bench.decode(body.to_utf8()) {
+					Ok(m) => {
+						reruns = held.reruns.append({ id, model: m })
+						shown = match held.base {
+							Base(b) => [cells.doc.set(ReadyBench(BenchView.prepare_live(b, reruns)))]
+							NoBase => []
+						}
+						[cells.reruns.set(reruns)].concat(shown).concat(next)
+					}
+					Err(why) => [cells.run_note.set("Run ${id.to_str()}: ${why}")].concat(next)
+				}
+			Err(e) => [cells.run_note.set(ReportApp.api_failed("Fetching the result of run ${id.to_str()}", e))].concat(next)
+		}
+	}
+
+	## The answer to starting or cancelling a run is the list of runs.
+	run_answer : { asked : List(U64), fetching : Bool }, Str, Try(Str, Engine.HttpError) -> List(Engine.Write(_))
+	run_answer = |held, what, res| match res {
+		Ok(_) => ReportApp.got_runs(held, res).append(ReportApp.cell_set.run_note.set(""))
+		Err(Status(400)) => [ReportApp.cell_set.run_note.set("${what} was refused: the target could not use that request (check the sizes).")]
+		Err(Status(404)) => [ReportApp.cell_set.run_note.set("${what}: the target does not know that workload or run.")]
+		Err(e) => [ReportApp.cell_set.run_note.set(ReportApp.api_failed(what, e))]
+	}
+
+	## The live bench's effect sites: the first look at the runs, polling
+	## while one is queued or running, and the requests the buttons post.
+	bench_sites : {} -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, _)]
+	bench_sites = |{}| {
+		cells = ReportApp.cell_set
+		held = { asked: cells.asked.signal(), fetching: cells.fetching.signal() }.Engine.Signal
+		Html.div(
+			"sites",
+			[
+				Engine.watch(
+					{ live: cells.live.signal().map(ReportApp.is_bench_live), token: cells.token.signal() }.Engine.Signal,
+					|r| if (r.live) [ReportApp.get(r.token, "/api/bench/runs")] else [],
+					Engine.react_by(held, |h, _, res| ReportApp.got_runs(h, res)),
+				),
+				Engine.when(
+					cells.runs.signal().map(Live.any_active),
+					|| Engine.watch(
+						Engine.const({}),
+						|_| [Engine.interval(500)],
+						Engine.react(|_, _| [cells.run_polls.update(|o| o.post({}))]),
+					),
+					|| Engine.text(""),
+				),
+				Engine.on_post_by(
+					cells.run_polls.signal(),
+					cells.token.signal(),
+					|t, _| [ReportApp.get(t, "/api/bench/runs")],
+					Engine.react_by(held, |h, _, res| ReportApp.got_runs(h, res)),
+				),
+				Engine.on_post_by(
+					cells.run_posts.signal(),
+					cells.token.signal(),
+					|t, q| [ReportApp.post(t, "/api/bench/runs", Live.run_body(q.workload, q.sizes))],
+					Engine.react_by(held, |h, _, res| ReportApp.run_answer(h, "Starting the run", res)),
+				),
+				Engine.on_post_by(
+					cells.cancels.signal(),
+					cells.token.signal(),
+					|t, id| [ReportApp.post(t, "/api/bench/cancel", "{\"id\":${id.to_str()}}")],
+					Engine.react_by(held, |h, _, res| ReportApp.run_answer(h, "Cancelling the run", res)),
+				),
+				Engine.on_post_by(
+					cells.result_asks.signal(),
+					cells.token.signal(),
+					|t, id| [ReportApp.get(t, "/api/bench/result?id=${id.to_str()}")],
+					Engine.react_by(
+						{ base: cells.bench_base.signal(), reruns: cells.reruns.signal(), runs: cells.runs.signal(), asked: cells.asked.signal() }.Engine.Signal,
+						|h, id, res| ReportApp.got_result(h, id, res),
+					),
+				),
+			],
+		)
+	}
+
+	## Ask the target to run a workload (no sizes: its declared ones).
+	start_run : Str, List(U64) -> List(Engine.Write(_))
+	start_run = |workload, sizes| [ReportApp.cell_set.run_posts.update(|o| o.post({ workload, sizes })), ReportApp.cell_set.run_note.set("Asking the target to run ${workload}…")]
+
+	## The runs this page started, newest first: what each is doing, a bar
+	## while it measures, Cancel while it can be, and the output of a run
+	## that failed.
+	run_bar : {} -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, _)]
+	run_bar = |{}| {
+		cells = ReportApp.cell_set
+		Engine.when(
+			cells.runs.signal().map(|rs| !rs.is_empty()),
+			|| Html.section(
+				"Runs from this page",
+				"runs-bar",
+				[
+					Engine.each(
+						cells.runs.signal().map(|rs| Live.newest_first(rs).take_first(5)),
+						|r| r.id.to_str(),
+						|row| {
+							r = row.item()
+							Html.div_attrs(
+								[Engine.class_s(r.map(|x| "run-row run-${x.state}")), Engine.test_id_s(r.map(|x| "run-${x.id.to_str()}"))],
+								[
+									Html.div(
+										"run-line",
+										[
+											Html.span_s(r.map(|x| x.state), [Engine.class_s(r.map(|x| "badge state-${x.state}"))]),
+											Html.span_s(r.map(Live.run_text), [Engine.class("run-text")]),
+											Engine.when(
+												r.map(Live.is_active),
+												|| Html.button("Cancel", [Engine.class("small"), Engine.test_id("cancel-run")], Engine.handle_by(r, |x, _| [cells.cancels.update(|o| o.post(x.id))])),
+												|| Engine.text(""),
+											),
+											Engine.when(
+												r.map(|x| !x.log.is_empty() and !Live.is_active(x)),
+												|| Html.button_s(
+													r.map2(cells.show_log.signal(), |x, s| if (s == x.id) "Hide output" else "Output"),
+													[Engine.class("small")],
+													Engine.handle_by({ r, s: cells.show_log.signal() }.Engine.Signal, |q, _| [cells.show_log.set(if (q.s == q.r.id) 0 else q.r.id)]),
+												),
+												|| Engine.text(""),
+											),
+										],
+									),
+									Engine.when(
+										r.map(Live.is_active),
+										|| Html.div_attrs([Engine.class("progress")], [Html.span_s(Engine.const(""), [Engine.attr_s("style", r.map(|x| "width:${Live.percent(x).to_str()}%"))])]),
+										|| Engine.text(""),
+									),
+									Engine.when(
+										r.map2(cells.show_log.signal(), |x, s| s == x.id),
+										|| Html.pre_s(r.map(|x| x.log), [Engine.class("run-log"), Engine.test_id("run-log")]),
+										|| Engine.text(""),
+									),
+								],
+							)
+						},
+					),
+					Html.p_s(cells.run_note.signal(), [Engine.class("muted"), Engine.test_id("run-note")]),
+				],
+			),
+			|| Html.p_s(cells.run_note.signal(), [Engine.class("muted"), Engine.test_id("run-note")]),
+		)
+	}
+
+	## On a workload's page: run it again, at more or other sizes. A saved
+	## report says how to get these controls.
+	probe_section : Signal(ctx, ReportApp.Sel) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, _)]
+	probe_section = |s| {
+		cells = ReportApp.cell_set
+		Engine.switch(
+			cells.live.signal().map(|l| if (Detail.is_bench(l)) "live" else "saved"),
+			["live", "saved"],
+			|k|
+				if k == "live" {
+					ReportApp.probe_controls(s)
+				} else {
+					Html.p_s(Engine.const("Re-running this workload and trying other sizes need the running target: TARGET bench --serve."), [Engine.class("muted probe-off"), Engine.test_id("probe-offline")])
+				},
+		)
+	}
+
+	probe_controls : Signal(ctx, ReportApp.Sel) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, _)]
+	probe_controls = |s| {
+		cells = ReportApp.cell_set
+		sizes = s.map(|x| x.w.cases.keep_if(|c| c.sized).map(|c| c.size))
+		mine = { s, runs: cells.runs.signal() }.Engine.Signal.map(|r| r.runs.keep_if(|x| x.workload == r.s.w.name))
+		busy = mine.map(Live.any_active)
+		parsed = cells.size_text.signal().map(Live.parse_sizes)
+		Html.section(
+			"Probe this workload",
+			"block probe",
+			[
+				Engine.element("h3", [], [Engine.text("Probe this workload")]),
+				Html.p("Each run is a fresh process of the target, so a case that crashes or hangs fails on its own. The views on this page update when the run ends, with what changed since the previous run.", "muted"),
+				Html.div(
+					"toolbar",
+					[
+						Html.button_s(Engine.const("Run again"), [Engine.test_id("run-again"), Html.disabled(busy)], Engine.handle_by(s, |x, _| ReportApp.start_run(x.w.name, if (Bench.is_sized(x.w)) x.w.cases.keep_if(|c| c.sized).map(|c| c.size) else []))),
+						Engine.when(
+							s.map(|x| Bench.is_sized(x.w)),
+							|| Html.div(
+								"toolbar inline",
+								[
+									Html.button_s(sizes.map(|z| "Add a larger size (${Fmt.compact((Live.largest(z) * 2).to_f64())})"), [Engine.test_id("run-larger"), Html.disabled(busy)], Engine.handle_by({ s, z: sizes }.Engine.Signal, |q, _| ReportApp.start_run(q.s.w.name, Live.with_larger(q.z)))),
+									Html.button_s(sizes.map(|z| "Double every size (to ${Fmt.compact((Live.largest(z) * 2).to_f64())})"), [Engine.test_id("run-doubled"), Html.disabled(busy)], Engine.handle_by({ s, z: sizes }.Engine.Signal, |q, _| ReportApp.start_run(q.s.w.name, Live.doubled(q.z)))),
+								],
+							),
+							|| Engine.text(""),
+						),
+					],
+				),
+				Engine.when(
+					s.map(|x| Bench.is_sized(x.w)),
+					|| Html.div(
+						"toolbar sizes",
+						[
+							Engine.element("label", [Engine.class("label")], [Engine.text("Sizes")]),
+							Html.text_input(Engine.const("Sizes to run"), "text", cells.size_text.signal(), [Engine.class("size-input mono"), Engine.test_id("size-input")], Engine.handle(|text| [cells.size_text.set(text)])),
+							Html.button_s(
+								parsed.map(|r| match r {
+									Ok(z) => "Run ${z.len().to_str()} size${if (z.len() == 1) "" else "s"}"
+									Err(_) => "Run these sizes"
+								}),
+								[Engine.test_id("run-sizes"), Html.disabled({ busy, parsed }.Engine.Signal.map(|r| r.busy or r.parsed.is_err()))],
+								Engine.handle_by({ s, parsed }.Engine.Signal, |q, _| match q.parsed {
+									Ok(z) => ReportApp.start_run(q.s.w.name, z)
+									Err(_) => []
+								}),
+							),
+							Html.span_s(parsed.map(|r| match r {
+								Ok(_) => "Comma-separated; 4k and 2M work too."
+								Err(why) => why
+							}), [Engine.class("muted")]),
+						],
+					),
+					|| Engine.text(""),
+				),
+			],
+		)
+	}
+
+	## What the last re-run of a workload changed.
+	change_section : Signal(ctx, ReportApp.Sel) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, _)]
+	change_section = |s| Engine.when(
+		s.map(|x| !x.card.change.is_empty()),
+		|| Html.section(
+			"Change since the previous run",
+			"block change",
+			[
+				Engine.element("h3", [], [Engine.text_s(s.map(|x| "Change since the previous run (run ${x.card.run.to_str()})"))]),
+				Engine.element(
+					"ul",
+					[Engine.class("findings"), Engine.test_id("bench-change")],
+					[Engine.each(s.map(|x| x.card.change.map_with_index(|f, i| "${i.to_str()}\t${f}")), |f| f, |row| Engine.element("li", [], [Engine.text_s(row.key().map(ReportApp.after_tab))]))],
+				),
+			],
+		),
+		|| Engine.text(""),
 	)
 
 	# ------------------------------------------------------------ bench summary
@@ -1419,6 +1626,11 @@ ReportApp := [Report].{
 											],
 										),
 										Html.p_s(c.map(|x| if (x.finding.is_empty()) "No finding: see the detail." else x.finding), [Engine.class("finding")]),
+										Engine.when(
+											c.map(|x| x.run > 0),
+											|| Html.p_s(c.map(|x| "Re-run ${x.run.to_str()}: ${x.change.first() ?? "measured again"}"), [Engine.class("rerun-note"), Engine.test_id("card-change")]),
+											|| Engine.text(""),
+										),
 										Html.div(
 											"facts",
 											[
@@ -1527,6 +1739,8 @@ ReportApp := [Report].{
 							),
 						],
 					),
+					ReportApp.change_section(s),
+					ReportApp.probe_section(s),
 					Engine.switch(
 						s.map(|x| if (x.card.sized) "sized" else "scenario"),
 						["sized", "scenario"],

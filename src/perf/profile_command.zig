@@ -30,7 +30,7 @@ const model = @import("model.zig");
 const report = @import("report.zig");
 const unwind = @import("unwind.zig");
 const assets = @import("assets.zig");
-const serve = @import("serve.zig");
+const serve = @import("profile_serve.zig");
 const agent = @import("agent.zig");
 
 pub const Counters = struct { allocs: u64, requested_bytes: u64 };
@@ -927,7 +927,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     print("  cpu: {d} runs, {d} samples in Roc, {d} outside\n", .{ sum.cpu_runs, sum.samples, sum.outside });
     print("  allocations: {d} allocations, {d} bytes, peak live {d} bytes ({s} host counters)\n", .{ sum.allocs, sum.bytes, sum.peak, if (sum.matches) "matches" else "differs from" });
     print("  wrote {s}\n", .{path});
-    if (app_written) print("  wrote {s}\n", .{app_path}) else if (!assets.embedded) print("  report app not embedded in this platform build: no {s} (see report/build.sh --embed)\n", .{app_path});
+    if (app_written) print("  report: {s} (open it in a browser; --serve for the live one)\n", .{app_path}) else if (!assets.embedded) print("  report app not embedded in this platform build: no {s} (see report/build.sh --embed)\n", .{app_path});
     if (options.serve) serve.run(.{
         .session = s,
         .options = &options,
@@ -939,59 +939,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
 }
 
 // ---------------------------------------------------------------------------
-// Single-input cost measurement, for the serve command's search.
-
-pub const Metric = enum { instructions, ns, allocs, alloc_bytes, peak_live_bytes, stack_bytes };
-
-pub fn metricAvailable(s: *const Session, metric: Metric) bool {
-    return switch (metric) {
-        .instructions => counters.available,
-        .stack_bytes => s.instrumented,
-        else => true,
-    };
-}
-
-pub const Measured = struct { accepted: bool, value: u64 };
-
-/// One input's cost by `metric`: the minimum over a few runs for the timed
-/// metrics, a single run for the exact ones.
-pub fn measure(item: Item, metric: Metric) Measured {
-    switch (metric) {
-        .instructions, .ns => {
-            var best: u64 = std.math.maxInt(u64);
-            var accepted = true;
-            const repeats: usize = if (metric == .ns) 3 else 2;
-            for (0..repeats) |_| {
-                const r = runOnce(item, metric == .instructions);
-                accepted = r.status == 0;
-                best = @min(best, if (metric == .ns) r.ns else r.hw.instructions);
-            }
-            return .{ .accepted = accepted, .value = best };
-        },
-        .allocs, .alloc_bytes => {
-            const c0 = host.counters();
-            const r = runOnce(item, false);
-            const c1 = host.counters();
-            return .{ .accepted = r.status == 0, .value = if (metric == .allocs) c1.allocs - c0.allocs else c1.requested_bytes - c0.requested_bytes };
-        },
-        .peak_live_bytes => {
-            alloc_profile.beginLight(std.heap.c_allocator);
-            alloc_profile.light = true;
-            alloc_profile.active = true;
-            const r = runOnce(item, false);
-            alloc_profile.active = false;
-            alloc_profile.light = false;
-            return .{ .accepted = r.status == 0, .value = alloc_profile.input_peak };
-        },
-        .stack_bytes => {
-            capture.resetLowestStack();
-            const r = runOnce(item, false);
-            const lowest = capture.lowestStack();
-            const v: u64 = if (lowest == std.math.maxInt(usize) or lowest > capture.boundary_fp) 0 else capture.boundary_fp - lowest;
-            return .{ .accepted = r.status == 0, .value = v };
-        },
-    }
-}
+// For the report server (serve.zig).
 
 /// The target's `show` of an input, or null when the platform gave none.
 pub fn show(arena: std.mem.Allocator, bytes: []const u8) ?[]const u8 {

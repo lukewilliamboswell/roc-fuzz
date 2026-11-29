@@ -184,6 +184,29 @@
       .src-line .ln { color: var(--muted); text-align: right; padding-right: 8px; user-select: none; }
       .src-line .heat { color: var(--accent); text-align: right; padding-right: 10px; font-weight: 600; }
       .src-line.def { background: var(--accent-soft); } .src-line.hot { background: var(--sel); }
+      /* live bench: runs, probing, changes */
+      .banner.live { background: var(--accent-soft); color: var(--ink); }
+      .runs-bar { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; margin: 8px 0; }
+      .run-row { padding: 4px 0; border-bottom: 1px solid var(--line); }
+      .run-row:last-of-type { border-bottom: none; }
+      .run-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .run-text { flex: 1 1 18rem; min-width: 0; overflow-wrap: anywhere; }
+      .badge.state-running, .badge.state-queued { background: var(--info-bg); color: var(--info); }
+      .badge.state-done { color: var(--ok); }
+      .badge.state-failed { background: var(--warn-bg); color: var(--bad); }
+      .badge.state-cancelled { color: var(--muted); }
+      .run-failed .run-text { color: var(--bad); }
+      .progress { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 4px 0 2px; }
+      .progress span { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+      pre.run-log { margin: 4px 0; padding: 8px; background: var(--bg); border-radius: 6px; font: 12px/1.4 var(--mono); white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; }
+      .toolbar.inline { margin: 0; }
+      .size-input { flex: 1 1 16rem; min-width: 8rem; max-width: 32rem; font: 13px var(--mono); color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+      .size-input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+      .probe-off { margin: 8px 0; }
+      .rerun-note { margin: 4px 0 0; font-size: 13px; color: var(--accent); overflow-wrap: anywhere; }
+      .block.change { border-left: 4px solid var(--accent); }
+      .case-failed { color: var(--bad); }
+      .caveat { color: var(--warnc); font-size: 12px; }
     </style>
   </head>
   <body>

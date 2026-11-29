@@ -50,15 +50,109 @@ BenchView := [].{
 		metrics : List(Str),
 		## The workload as plain text (`workload_text`).
 		text : Str,
+		## The page's last re-run of this workload (0: none), and what it
+		## changed against the version before it.
+		run : U64,
+		change : List(Str),
 	}
 
 	Prepared : { model : Bench.Model, flame : Profile.Model, cards : List(BenchView.Card), text : Str }
 
 	empty_card : BenchView.Card
-	empty_card = { idx: 0, name: "", kind: "", sized: False, cases_text: "", largest: 0, headline: "", verdict: "", severity: "none", stability: "", finding: "", findings: [], spark: "", rows: [], metrics: [], text: "" }
+	empty_card = { idx: 0, name: "", kind: "", sized: False, cases_text: "", largest: 0, headline: "", verdict: "", severity: "none", stability: "", finding: "", findings: [], spark: "", rows: [], metrics: [], text: "", run: 0, change: [] }
 
 	empty : BenchView.Prepared
 	empty = { model: Bench.empty, flame: Profile.empty, cards: [], text: "" }
+
+	## A re-run the page fetched: its id and its document.
+	Rerun : { id : U64, model : Bench.Model }
+
+	## The startup document with every re-run merged in, in the order they
+	## ran; each re-run workload's card says what changed since the version
+	## it replaced.
+	prepare_live : Bench.Model, List(BenchView.Rerun) -> BenchView.Prepared
+	prepare_live = |base, reruns| {
+		ordered = reruns.sort_with(|a, b| if (a.id < b.id) Before else if (a.id > b.id) After else Same)
+		start : { model : Bench.Model, before : List({ name : Str, run : U64, w : Bench.Workload }) }
+		start = { model: base, before: [] }
+		done = ordered.fold(
+			start,
+			|acc, r| {
+				m = Bench.merge(acc.model, r.model)
+				names = r.model.workloads.map(|w| w.name)
+				kept = acc.before.keep_if(|b| !names.contains(b.name))
+				fresh = names.map(|n| { name: n, run: r.id, w: m.replaced.find_first(|w| w.name == n) ?? Bench.empty_workload })
+				{ model: m.model, before: kept.concat(fresh) }
+			},
+		)
+		p = BenchView.prepare(done.model)
+		cards = p.cards.map(
+			|c| match done.before.find_first(|b| b.name == c.name) {
+				Ok(b) => {
+					after = done.model.workloads.get(c.idx) ?? Bench.empty_workload
+					{ ..c, run: b.run, change: BenchView.change_lines(b.w, after) }
+				}
+				Err(_) => c
+			},
+		)
+		{ ..p, cards }
+	}
+
+	## "24.8x less", "1.3x more" or "same" (within 1%).
+	ratio_words : F64, F64 -> Str
+	ratio_words = |before, after|
+		if before <= 0 or after <= 0 {
+			"–"
+		} else if (after - before).abs() <= 0.01 * before {
+			"same"
+		} else if after < before {
+			"${BenchView.times(before / after)} less"
+		} else {
+			"${BenchView.times(after / before)} more"
+		}
+
+	times : F64 -> Str
+	times = |r| "${Fmt.fixed(r, if (r >= 10) 0 else 1)}x"
+
+	## What a re-run changed: per size both runs measured, the headline
+	## metrics before and after; the sizes only one of them has; the growth
+	## exponents before and after.
+	change_lines : Bench.Workload, Bench.Workload -> List(Str)
+	change_lines = |before, after| {
+		keys = ["instructions", "ns", "alloc_bytes"]
+		same_case = |a, b| if (a.sized and b.sized) a.size == b.size else a.label == b.label
+		per_case = after.cases.keep_oks(
+			|c| match before.cases.find_first(|b| same_case(b, c)) {
+				Ok(b) => {
+					parts = keys.keep_oks(
+						|k| match (Bench.stat(b, k), Bench.stat(c, k)) {
+							(Ok(x), Ok(y)) => Ok("${Bench.metric_label(k)} ${Fmt.metric_value(x.median, k)} → ${Fmt.metric_value(y.median, k)} (${BenchView.ratio_words(x.median, y.median)})")
+							_ => Err(Missing)
+						},
+					)
+					if (parts.is_empty()) Err(Missing) else Ok("${BenchView.case_label(c)}: ${Str.join_with(parts, "; ")}")
+				}
+				Err(_) => Err(Missing)
+			},
+		)
+		new_sizes = after.cases.keep_if(|c| !before.cases.any(|b| same_case(b, c))).map(BenchView.case_label)
+		dropped = before.cases.keep_if(|b| !after.cases.any(|c| same_case(b, c))).map(BenchView.case_label)
+		added = if (new_sizes.is_empty()) [] else ["new: ${Str.join_with(new_sizes, ", ")}"]
+		gone = if (dropped.is_empty()) [] else ["not re-run: ${Str.join_with(dropped, ", ")}"]
+		growth =
+			if Bench.is_sized(after) and Bench.is_sized(before) {
+				gs = keys.keep_oks(
+					|k| match (BenchView.growth_of(before, k), BenchView.growth_of(after, k)) {
+						(Ok(x), Ok(y)) => Ok("${Bench.metric_label(k)} ${BenchView.power(x.exponent)} → ${BenchView.power(y.exponent)}")
+						_ => Err(Missing)
+					},
+				)
+				if (gs.is_empty()) [] else ["growth: ${Str.join_with(gs, "; ")}"]
+			} else {
+				[]
+			}
+		per_case.concat(added).concat(gone).concat(growth)
+	}
 
 	# ------------------------------------------------------------ words
 
@@ -356,6 +450,8 @@ BenchView := [].{
 			rows,
 			metrics: Bench.metric_keys(w),
 			text: "",
+			run: 0,
+			change: [],
 		}
 		{ ..c0, text: BenchView.workload_text(c0, w) }
 	}
@@ -663,3 +759,16 @@ expect {
 }
 
 expect prepared.text.contains("slow (app:2)  99.5%  n^2.1 quadratic")
+
+## A re-run at a new size: the shared sizes are compared, the others named.
+expect {
+	base = Bench.decode(fixture_doc.to_utf8()) ?? Bench.empty
+	rerun = "{\"schema\":\"roc-star-bench/0\",\"frames\":[{\"name\":\"main\",\"module\":\"main\",\"line\":1,\"kind\":\"platform\"}],\"stacks\":[[0]],\"workloads\":[{\"name\":\"w\",\"kind\":\"workload\",\"cases\":[{\"label\":\"size 1000\",\"size\":1000,\"runs\":10,\"metrics\":{\"instructions\":{\"median\":10000},\"ns\":{\"median\":100000}}},{\"label\":\"size 2000\",\"size\":2000,\"metrics\":{\"instructions\":{\"median\":20000}}}]}]}"
+	p = BenchView.prepare_live(base, [{ id: 4, model: Bench.decode(rerun.to_utf8()) ?? Bench.empty }])
+	c = p.cards.first() ?? BenchView.empty_card
+	c.run == 4
+	and c.change.first() == Ok("size 1000: instructions 1.00M → 10.0k (100x less); time 10.00 ms → 100.0 µs (100x less)")
+	and c.change.contains("new: size 2000")
+	and c.change.contains("not re-run: size 10, size 100")
+	and (p.cards.get(1) ?? BenchView.empty_card).run == 0
+}
