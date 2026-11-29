@@ -59,7 +59,7 @@ Choose sizes that span at least a factor of four, ideally doubling. The growth
 figures come from fitting cost against these numbers, so a size should be the
 quantity the cost depends on: items in a list, bytes of a document, rows of a
 table. To try other sizes without a rebuild, pass them on the command line
-(see <<Run a bench>>).
+(see <<run-a-bench>>).
 
 The growth is fitted against the size you give, not against the input's
 bytes. When the input grows faster than the size, as nested indentation does
@@ -80,6 +80,7 @@ and the other correctness commands skip a workload and say so.
 `TARGET --list-targets` marks each one as a `bench workload` or
 `bench scenario`.
 
+[#run-a-bench]
 == Run a bench
 
 Build without `--fuzz`, and with `--debug` so that costs can be attributed to
