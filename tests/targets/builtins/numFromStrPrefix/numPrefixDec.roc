@@ -12,9 +12,6 @@ import Prefix
 ## value must equal the exact value. The split, maximality, Str/List(U8)
 ## agreement, zero-allocation, round-trip, and leak properties are the same
 ## as for integers.
-generator : Fuzz.Generator(Prefix.Case)
-generator = Prefix.case_generator
-
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
 	Star.expect_no_leaks!(|| Prefix.check_dec!(case))
@@ -24,7 +21,9 @@ test! = |case| {
 target = Fuzz.target_with!({
 	examples: [],
 	name: "numPrefixDec",
-	generator,
+	# Not a top-level alias: nightly-2026-11-27-f79ae91 panics when an app
+	# constant re-exports an imported record-builder generator.
+	generator: Prefix.case_generator,
 	test!,
 	show: Prefix.show_case,
 })
