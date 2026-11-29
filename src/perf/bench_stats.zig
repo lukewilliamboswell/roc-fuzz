@@ -1,6 +1,6 @@
 //! Statistics for `TARGET bench`: a per-metric summary of the runs of one
 //! case (as `poop` reports them), and growth fits of a cost against size
-//! with a plain-words complexity class.
+//! that separate a fixed cost from the part that grows and name its shape.
 
 const std = @import("std");
 
@@ -98,15 +98,91 @@ pub const Class = enum {
             .exponential_or_worse => "worse than cubic",
         };
     }
+
+    /// The class a power of n on its own falls in.
+    pub fn ofPower(k: f64) Class {
+        if (k < 0.15) return .constant;
+        if (k < 0.9) return .sub_linear;
+        if (k < 1.1) return .linear;
+        if (k < 1.8) return .super_linear;
+        if (k < 2.4) return .quadratic;
+        if (k < 3.4) return .cubic;
+        return .exponential_or_worse;
+    }
 };
 
+/// A cost against size, fitted as `fixed + scale * g(n)`: a fixed cost that
+/// does not depend on the size plus a part that grows. The shape `g` is the
+/// simplest of 1, log n, n, n log n, n^2, n^3 that fits as well as the best
+/// free power n^k within the noise, so a fixed cost plus a linear part reads
+/// as linear and not as a smaller power of n.
 pub const Growth = struct {
-    /// Slope of log(cost) against log(size).
+    /// Slope of log(cost) against log(size) over the measured sizes: what the
+    /// cost does across this range, fixed part included.
     exponent: f64,
+    /// Of that log-log line.
     r2: f64,
-    class: Class,
     points: usize,
+    /// The cost that does not grow with size (>= 0).
+    fixed: f64,
+    /// The growing part is `scale * g(n)` for the chosen `shape`.
+    scale: f64,
+    /// The fitted shape (`low` when the data cannot single one out).
+    shape: Class,
+    /// The exponent k of the best `fixed + c * n^k`, and the range of k that
+    /// fits about as well (two standard errors).
+    power: f64,
+    power_low: f64,
+    power_high: f64,
+    /// The simplest and the most complex named shape that fit within the
+    /// noise; equal when the data tells them apart.
+    low: Class,
+    high: Class,
+    /// `low`, for code that wants one class.
+    class: Class,
+    /// The largest size fitted, and the fixed cost's share of the cost there.
+    max_size: f64,
+    fixed_share: f64,
+
+    /// "linear", "between linear and n log n", or "n^1.42" when no named
+    /// shape fits.
+    pub fn label(g: Growth, buf: []u8) []const u8 {
+        if (g.low == g.high) {
+            if (named(g.low)) return g.low.words();
+            return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
+        }
+        return std.fmt.bufPrint(buf, "between {s} and {s}", .{ g.low.words(), g.high.words() }) catch g.low.words();
+    }
+
+    /// Whether the growing part is a shape worse than linear beyond doubt.
+    pub fn superLinear(g: Growth) bool {
+        return @backingInt(g.low) > @backingInt(Class.linear) and g.power_low > 1.05;
+    }
+
+    /// The growing part at size `n`.
+    pub fn growingAt(g: Growth, n: f64) f64 {
+        return g.scale * shapeValue(g.shape, g.power, n);
+    }
 };
+
+fn named(c: Class) bool {
+    return switch (c) {
+        .constant, .logarithmic, .linear, .n_log_n, .quadratic, .cubic => true,
+        else => false,
+    };
+}
+
+fn shapeValue(c: Class, k: f64, n: f64) f64 {
+    return switch (c) {
+        .constant => 0,
+        .logarithmic => @log(n),
+        .linear => n,
+        .n_log_n => n * @log(n),
+        .quadratic => n * n,
+        .cubic => n * n * n,
+        else => std.math.pow(f64, n, k),
+    };
+}
 
 const Ls = struct { slope: f64, r2: f64 };
 
@@ -134,55 +210,241 @@ fn leastSquares(xs: []const f64, ys: []const f64) ?Ls {
     return .{ .slope = slope, .r2 = r2 };
 }
 
-/// Fit cost = c * size^k over the points whose size and cost are positive.
-/// Needs three points spanning a factor of four in size. The class is the
-/// reference shape (1, log n, n, n log n, n^2, n^3) whose ratio to the cost
-/// is flattest across the sizes, when one is flat to within n^0.12;
-/// otherwise the exponent decides.
+/// Relative noise assumed for every point on top of the measured one, so a
+/// verdict does not turn on a wobble of a fraction of a percent. Costs that
+/// fit no shape this closely (caches, growth steps of buffers) widen the
+/// tolerance through the best fit's reduced chi-square instead.
+pub const noise_floor = 0.002;
+
+/// How much worse than the best fit (in chi-square) a shape may fit and
+/// still be accepted: about two standard errors.
+const tolerance = 4.0;
+
+const Points = struct {
+    n: []const f64,
+    y: []const f64,
+    /// Weight of each point: 1 / (relative noise * cost)^2.
+    w: []const f64,
+};
+
+const Affine = struct { fixed: f64, scale: f64, chi2: f64 };
+
+/// Weighted least squares of `y = a + b * g` with a >= 0 and b >= 0.
+fn fitAffine(p: Points, g: []const f64) Affine {
+    var sw: f64 = 0;
+    var sg: f64 = 0;
+    var sy: f64 = 0;
+    var sgg: f64 = 0;
+    var sgy: f64 = 0;
+    for (p.y, p.w, g) |y, w, x| {
+        sw += w;
+        sg += w * x;
+        sy += w * y;
+        sgg += w * x * x;
+        sgy += w * x * y;
+    }
+    var a: f64 = 0;
+    var b: f64 = 0;
+    const det = sw * sgg - sg * sg;
+    if (det > 1e-300 * @max(sw * sgg, 1e-300)) {
+        a = (sgg * sy - sg * sgy) / det;
+        b = (sw * sgy - sg * sy) / det;
+    }
+    if (!(det > 0) or a < 0 or b < 0) {
+        // On the boundary: the better of no fixed cost and no growth.
+        const b0 = if (sgg > 0) @max(sgy / sgg, 0) else 0;
+        const a0 = if (sw > 0) @max(sy / sw, 0) else 0;
+        const only_growth = chi2Of(p, g, 0, b0);
+        const only_fixed = chi2Of(p, g, a0, 0);
+        return if (only_growth <= only_fixed) .{ .fixed = 0, .scale = b0, .chi2 = only_growth } else .{ .fixed = a0, .scale = 0, .chi2 = only_fixed };
+    }
+    return .{ .fixed = a, .scale = b, .chi2 = chi2Of(p, g, a, b) };
+}
+
+fn chi2Of(p: Points, g: []const f64, a: f64, b: f64) f64 {
+    var sum: f64 = 0;
+    for (p.y, p.w, g) |y, w, x| {
+        const r = y - a - b * x;
+        sum += w * r * r;
+    }
+    return sum;
+}
+
+const max_points = 64;
+
+/// Fit cost against size, assuming `noise_floor` relative noise per point.
 pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
-    var xs: [64]f64 = undefined;
-    var ys: [64]f64 = undefined;
-    var lns: [64]f64 = undefined;
+    return fitWithNoise(sizes, costs, null);
+}
+
+/// Fit cost against size. `noise` is each point's relative standard error
+/// (the spread of its runs, or the sampling error of a profile share), to
+/// which `noise_floor` is added. Needs three points with positive size
+/// spanning a factor of four; a point with no cost is left out.
+pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
+    const full = fitOnce(sizes, costs, noise) orelse return null;
+    // The smallest size is where a cost that is linear past a start-up
+    // effect looks most like a faster shape. When the fit without it names
+    // other shapes, the sizes do not settle the shape: give both.
+    var smallest: ?usize = null;
+    for (sizes, costs, 0..) |sz, c, i| {
+        if (sz <= 1 or c <= 0) continue;
+        if (smallest == null or sz < sizes[smallest.?]) smallest = i;
+    }
+    if (full.points < 4 or sizes.len > max_points) return full;
+    var ts: [max_points]f64 = undefined;
+    var tc: [max_points]f64 = undefined;
+    var tn: [max_points]f64 = undefined;
+    var m: usize = 0;
+    for (sizes, costs, 0..) |sz, c, i| {
+        if (i == smallest.?) continue;
+        ts[m] = sz;
+        tc[m] = c;
+        tn[m] = if (noise) |nz| nz[i] else 0;
+        m += 1;
+    }
+    const trimmed = fitOnce(ts[0..m], tc[0..m], tn[0..m]) orelse return full;
+    if (trimmed.low == full.low and trimmed.high == full.high) return full;
+    var merged = if (@intFromEnum(trimmed.low) < @intFromEnum(full.low)) trimmed else full;
+    merged.low = @enumFromInt(@min(@intFromEnum(trimmed.low), @intFromEnum(full.low)));
+    merged.high = @enumFromInt(@max(@intFromEnum(trimmed.high), @intFromEnum(full.high)));
+    merged.class = merged.low;
+    merged.power_low = @min(trimmed.power_low, full.power_low);
+    merged.power_high = @max(trimmed.power_high, full.power_high);
+    merged.exponent = full.exponent;
+    merged.r2 = full.r2;
+    merged.points = full.points;
+    return merged;
+}
+
+fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
+    var ns: [max_points]f64 = undefined;
+    var ys: [max_points]f64 = undefined;
+    var ws: [max_points]f64 = undefined;
+    var lx: [max_points]f64 = undefined;
+    var ly: [max_points]f64 = undefined;
     var k: usize = 0;
     var min_size: f64 = std.math.inf(f64);
     var max_size: f64 = 0;
-    for (sizes, costs) |s, c| {
-        if (s <= 1 or c <= 0 or k == xs.len) continue;
-        xs[k] = @log(s);
-        ys[k] = @log(c);
-        lns[k] = s;
+    var max_cost: f64 = 0;
+    for (sizes, costs, 0..) |s, c, i| {
+        if (s <= 1 or c <= 0 or !std.math.isFinite(c) or k == max_points) continue;
+        const rel = noise_floor + (if (noise) |nz| @max(nz[i], 0) else 0);
+        ns[k] = s;
+        ys[k] = c;
+        ws[k] = 1 / (rel * rel * c * c);
+        lx[k] = @log(s);
+        ly[k] = @log(c);
         k += 1;
         min_size = @min(min_size, s);
-        max_size = @max(max_size, s);
+        if (s >= max_size) {
+            max_size = s;
+            max_cost = c;
+        }
     }
     if (k < 3 or max_size < 4 * min_size) return null;
-    const base = leastSquares(xs[0..k], ys[0..k]) orelse return null;
-    const shapes = [_]struct { class: Class, power: f64, log: bool }{
-        .{ .class = .constant, .power = 0, .log = false },
-        .{ .class = .logarithmic, .power = 0, .log = true },
-        .{ .class = .linear, .power = 1, .log = false },
-        .{ .class = .n_log_n, .power = 1, .log = true },
-        .{ .class = .quadratic, .power = 2, .log = false },
-        .{ .class = .cubic, .power = 3, .log = false },
-    };
-    var best: ?Class = null;
-    var best_slope: f64 = std.math.inf(f64);
-    for (shapes) |shape| {
-        var residual: [64]f64 = undefined;
-        for (0..k) |i| {
-            var g = shape.power * xs[i];
-            if (shape.log) g += @log(@log(lns[i]));
-            residual[i] = ys[i] - g;
-        }
-        const r = leastSquares(xs[0..k], residual[0..k]) orelse continue;
-        if (@abs(r.slope) < @abs(best_slope)) {
-            best_slope = r.slope;
-            best = shape.class;
+    const loglog = leastSquares(lx[0..k], ly[0..k]) orelse return null;
+    const p: Points = .{ .n = ns[0..k], .y = ys[0..k], .w = ws[0..k] };
+    var g: [max_points]f64 = undefined;
+
+    // The best free power, and its chi-square at every k on a grid.
+    const steps = 400;
+    var chi_at: [steps + 1]f64 = undefined;
+    var best_k: f64 = 0;
+    var best: Affine = .{ .fixed = 0, .scale = 0, .chi2 = std.math.inf(f64) };
+    for (0..steps + 1) |step| {
+        const power = @as(f64, @floatFromInt(step)) * 0.01;
+        for (0..k) |i| g[i] = std.math.pow(f64, ns[i], power);
+        const f = fitAffine(p, g[0..k]);
+        chi_at[step] = f.chi2;
+        if (f.chi2 < best.chi2) {
+            best = f;
+            best_k = power;
         }
     }
-    const e = base.slope;
-    const class: Class = if (best != null and @abs(best_slope) <= 0.12) best.? else if (e < 0.15) .constant else if (e < 0.85) .sub_linear else if (e < 1.15) .linear else if (e < 1.8) .super_linear else if (e < 2.4) .quadratic else if (e < 3.4) .cubic else .exponential_or_worse;
-    return .{ .exponent = e, .r2 = base.r2, .class = class, .points = k };
+    // With a cost that fits no shape well (noisy times, a step in the
+    // middle), the noise was understated: scale it up by the best fit's
+    // reduced chi-square so the ranges below stay honest.
+    const dof: f64 = @floatFromInt(@max(k, 4) - 3);
+    const inflation = @max(1, best.chi2 / dof);
+    const accept = best.chi2 + tolerance * inflation;
+    var k_low = best_k;
+    var k_high = best_k;
+    for (chi_at, 0..) |c, step| if (c <= accept) {
+        const power = @as(f64, @floatFromInt(step)) * 0.01;
+        k_low = @min(k_low, power);
+        k_high = @max(k_high, power);
+    };
+
+    // The named shapes that fit within the tolerance.
+    const shapes = [_]Class{ .constant, .logarithmic, .linear, .n_log_n, .quadratic, .cubic };
+    var low: ?Class = null;
+    var high: ?Class = null;
+    var chosen: ?Affine = null;
+    var chosen_shape: Class = .constant;
+    for (shapes) |shape| {
+        for (0..k) |i| g[i] = shapeValue(shape, 0, ns[i]);
+        const f = if (shape == .constant) Affine{ .fixed = weightedMean(p), .scale = 0, .chi2 = chi2Of(p, g[0..k], weightedMean(p), 0) } else fitAffine(p, g[0..k]);
+        // A shape that only fits by dropping its growing part is the constant.
+        if (shape != .constant and f.scale == 0) continue;
+        if (f.chi2 > accept) continue;
+        if (low == null) {
+            low = shape;
+            chosen = f;
+            chosen_shape = shape;
+        }
+        high = shape;
+        // When no growth is needed to explain the costs, any shape fits by
+        // growing too little to see: the cost is constant at these sizes.
+        if (shape == .constant) break;
+    }
+    if (low) |lo| {
+        const f = chosen.?;
+        return .{
+            .exponent = loglog.slope,
+            .r2 = loglog.r2,
+            .points = k,
+            .fixed = f.fixed,
+            .scale = f.scale,
+            .shape = chosen_shape,
+            .power = best_k,
+            .power_low = k_low,
+            .power_high = k_high,
+            .low = lo,
+            .high = high.?,
+            .class = lo,
+            .max_size = max_size,
+            .fixed_share = if (max_cost > 0) @min(f.fixed / max_cost, 1) else 0,
+        };
+    }
+    // No named shape fits: report the free power.
+    const class = Class.ofPower(best_k);
+    return .{
+        .exponent = loglog.slope,
+        .r2 = loglog.r2,
+        .points = k,
+        .fixed = best.fixed,
+        .scale = best.scale,
+        .shape = class,
+        .power = best_k,
+        .power_low = k_low,
+        .power_high = k_high,
+        .low = class,
+        .high = class,
+        .class = class,
+        .max_size = max_size,
+        .fixed_share = if (max_cost > 0) @min(best.fixed / max_cost, 1) else 0,
+    };
+}
+
+fn weightedMean(p: Points) f64 {
+    var sw: f64 = 0;
+    var sy: f64 = 0;
+    for (p.y, p.w) |y, w| {
+        sw += w;
+        sy += w * y;
+    }
+    return if (sw > 0) sy / sw else 0;
 }
 
 test "summary of a small series" {
@@ -195,15 +457,192 @@ test "summary of a small series" {
     try std.testing.expectEqual(@as(f64, 2), s.mad);
 }
 
-test "growth classes" {
-    const sizes = [_]f64{ 64, 128, 256, 512, 1024, 2048, 4096 };
-    var costs: [7]f64 = undefined;
-    for (sizes, 0..) |s, i| costs[i] = 3 * s * s + 10 * s;
-    try std.testing.expectEqual(Class.quadratic, fit(&sizes, &costs).?.class);
-    for (sizes, 0..) |s, i| costs[i] = 7 * s + 100;
-    try std.testing.expectEqual(Class.linear, fit(&sizes, &costs).?.class);
-    for (sizes, 0..) |s, i| costs[i] = 2 * s * @log(s);
-    try std.testing.expectEqual(Class.n_log_n, fit(&sizes, &costs).?.class);
-    for (sizes, 0..) |_, i| costs[i] = 500;
-    try std.testing.expectEqual(Class.constant, fit(&sizes, &costs).?.class);
+fn series(sizes: []const f64, out: []f64, comptime f: fn (f64) f64) []const f64 {
+    for (sizes, 0..) |s, i| out[i] = f(s);
+    return out[0..sizes.len];
+}
+
+/// Deterministic multiplicative noise of about `amount` (a fixed sequence
+/// standing in for run-to-run variation).
+fn noisy(values: []f64, amount: f64) void {
+    const wobble = [_]f64{ 0.6, -1.0, 0.3, 0.9, -0.5, -0.2, 0.8, -0.7 };
+    for (values, 0..) |*v, i| v.* *= 1 + amount * wobble[i % wobble.len];
+}
+
+fn expectShape(sizes: []const f64, costs: []const f64, low: Class, high: Class) !Growth {
+    const g = fit(sizes, costs) orelse return error.NoFit;
+    errdefer std.debug.print("expected {s}..{s}, got {s}..{s} (k {d:.2} in {d:.2}..{d:.2}, fixed {d:.1}, scale {d:.4})\n", .{ low.words(), high.words(), g.low.words(), g.high.words(), g.power, g.power_low, g.power_high, g.fixed, g.scale });
+    try std.testing.expectEqual(low, g.low);
+    try std.testing.expectEqual(high, g.high);
+    return g;
+}
+
+const doubling = [_]f64{ 16, 32, 64, 128, 256, 512, 1024 };
+
+test "growth: constant" {
+    var buf: [7]f64 = undefined;
+    _ = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(_: f64) f64 {
+            return 500;
+        }
+    }.f), .constant, .constant);
+}
+
+test "growth: fixed cost plus linear is linear, with both parts" {
+    var buf: [7]f64 = undefined;
+    // roc-pdf's shared JPEG: 10.5M fixed plus 0.51M per figure.
+    const g = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return 10.5e6 + 0.51e6 * n;
+        }
+    }.f), .linear, .linear);
+    try std.testing.expectApproxEqRel(@as(f64, 10.5e6), g.fixed, 1e-3);
+    try std.testing.expectApproxEqRel(@as(f64, 0.51e6), g.scale, 1e-3);
+    // The old log-log slope reads it as sub-linear.
+    try std.testing.expect(g.exponent < 0.9);
+    // Five sizes 4..64, as measured.
+    const sizes = [_]f64{ 4, 8, 16, 32, 64 };
+    const costs = [_]f64{ 12.57e6, 14.62e6, 18.66e6, 26.79e6, 42.99e6 };
+    const jpeg = try expectShape(&sizes, &costs, .linear, .linear);
+    try std.testing.expectApproxEqRel(@as(f64, 0.507e6), jpeg.scale, 0.02);
+}
+
+test "growth: pure linear" {
+    var buf: [7]f64 = undefined;
+    const g = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return 7 * n;
+        }
+    }.f), .linear, .linear);
+    try std.testing.expectApproxEqAbs(@as(f64, 0), g.fixed, 1e-6);
+}
+
+test "growth: n log n" {
+    var buf: [7]f64 = undefined;
+    _ = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return 2 * n * @log(n);
+        }
+    }.f), .n_log_n, .n_log_n);
+}
+
+test "growth: fixed cost plus quadratic, and quadratic" {
+    var buf: [7]f64 = undefined;
+    const g = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return 1e6 + 3 * n * n;
+        }
+    }.f), .quadratic, .quadratic);
+    try std.testing.expectApproxEqRel(@as(f64, 1e6), g.fixed, 1e-3);
+    _ = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return 3 * n * n + 10 * n;
+        }
+    }.f), .quadratic, .quadratic);
+}
+
+test "growth: cubic" {
+    var buf: [7]f64 = undefined;
+    _ = try expectShape(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return n * n * n;
+        }
+    }.f), .cubic, .cubic);
+}
+
+test "growth: noisy series keep their class" {
+    var buf: [7]f64 = undefined;
+    const Case = struct { f: *const fn (f64) f64, low: Class, high: Class };
+    const cases = [_]Case{
+        .{ .f = struct {
+            fn f(_: f64) f64 {
+                return 900;
+            }
+        }.f, .low = .constant, .high = .constant },
+        .{ .f = struct {
+            fn f(n: f64) f64 {
+                return 4e5 + 300 * n;
+            }
+        }.f, .low = .linear, .high = .linear },
+        .{ .f = struct {
+            fn f(n: f64) f64 {
+                return 5 * n * n;
+            }
+        }.f, .low = .quadratic, .high = .quadratic },
+        .{ .f = struct {
+            fn f(n: f64) f64 {
+                return 1e5 + n * n * n;
+            }
+        }.f, .low = .cubic, .high = .cubic },
+    };
+    for (cases) |c| {
+        for (doubling, 0..) |s, i| buf[i] = c.f(s);
+        noisy(&buf, 0.004);
+        _ = try expectShape(&doubling, &buf, c.low, c.high);
+    }
+    // At 5% noise a linear cost may not be told from n log n, but is never
+    // called anything worse.
+    for (doubling, 0..) |s, i| buf[i] = 1e4 + 300 * s;
+    noisy(&buf, 0.05);
+    const noise: [7]f64 = @splat(0.05);
+    const g = fitWithNoise(&doubling, &buf, &noise).?;
+    try std.testing.expectEqual(Class.linear, g.low);
+    try std.testing.expect(@backingInt(g.high) <= @backingInt(Class.n_log_n));
+    try std.testing.expect(!g.superLinear());
+    // When the growth is small next to the fixed cost and the noise, the
+    // shape is left open instead of guessed.
+    for (doubling, 0..) |s, i| buf[i] = 4e5 + 300 * s;
+    noisy(&buf, 0.05);
+    const open = fitWithNoise(&doubling, &buf, &noise).?;
+    try std.testing.expectEqual(Class.linear, open.low);
+    try std.testing.expect(open.high != open.low);
+}
+
+test "growth: n^1.08 is not called n log n" {
+    var buf: [7]f64 = undefined;
+    const g = fit(&doubling, series(&doubling, &buf, struct {
+        fn f(n: f64) f64 {
+            return std.math.pow(f64, n, 1.08);
+        }
+    }.f)).?;
+    var text: [64]u8 = undefined;
+    const words = g.label(&text);
+    try std.testing.expect(!std.mem.eql(u8, words, "n log n"));
+    try std.testing.expect(g.power_low <= 1.08 and g.power_high >= 1.08);
+}
+
+test "growth: a cost that is linear only past a fixed cost is not sub-linear" {
+    // roc-pdf's flow allocations: constant marginal 2.09M per unit.
+    const sizes = [_]f64{ 16, 32, 64, 128, 256 };
+    var costs: [5]f64 = undefined;
+    for (sizes, 0..) |s, i| costs[i] = 3e6 + 2.09e6 * s / 16;
+    const g = try expectShape(&sizes, &costs, .linear, .linear);
+    try std.testing.expect(g.exponent < 0.95);
+}
+
+test "growth: a start-up effect at the smallest size leaves the shape open" {
+    // roc-pdf's mixed-script paragraph: 0.062 per unit from 512 to 1024,
+    // then 0.074 per unit at every step.
+    const sizes = [_]f64{ 512, 1024, 2048, 4096, 8192 };
+    const costs = [_]f64{ 37.29e6, 69.24e6, 144.27e6, 296.29e6, 602.35e6 };
+    _ = try expectShape(&sizes, &costs, .linear, .n_log_n);
+}
+
+test "growth: measured series keep their verdicts" {
+    // A large fixed cost with a small linear part is linear, not "between".
+    const small = [_]f64{ 100, 200, 400, 800, 1600 };
+    const fixed_plus = [_]f64{ 105.2e3, 110.2e3, 120.2e3, 140.2e3, 180.2e3 };
+    _ = try expectShape(&small, &fixed_plus, .linear, .linear);
+    // roc-pdf's flow (instructions), styled paragraph and wide table.
+    const flow_sizes = [_]f64{ 16, 32, 64, 128, 256 };
+    const flow = [_]f64{ 47.81e6, 82.12e6, 148.64e6, 281.53e6, 547.54e6 };
+    _ = try expectShape(&flow_sizes, &flow, .linear, .linear);
+    const styled_sizes = [_]f64{ 32, 64, 128, 256, 512 };
+    const styled = [_]f64{ 22.08e6, 33.37e6, 57.12e6, 104.42e6, 198.03e6 };
+    _ = try expectShape(&styled_sizes, &styled, .linear, .linear);
+    const wide_sizes = [_]f64{ 1024, 4096, 16384, 65535 };
+    const wide = [_]f64{ 63.61e6, 64.36e6, 66.96e6, 77.02e6 };
+    // Four sizes with a small growing part: linear is the simplest shape.
+    const g = try expectShape(&wide_sizes, &wide, .linear, .n_log_n);
+    try std.testing.expect(g.fixed_share > 0.8);
 }
