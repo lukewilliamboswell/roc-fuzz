@@ -192,7 +192,12 @@ choosing; add sizes or widen their range to settle it. A cost that fits none
 of the shapes is given as `n^k` with the class it is closest to, as in
 "n^1.38 (super-linear)" or "n^1.99 (quadratic)". The fixed and growing parts
 printed add up to the largest measurement; when the fitted shape misses that
-measurement by more than 5%, the line says by how much. A cost that
+measurement by more than 5%, the line says by how much. A cost that grows faster than
+any power up to n^4 is fitted as an exponential, "exponential: about 1.62x per
+unit of size" for a naive Fibonacci, or reported as "faster than any fitted
+polynomial (at least n^4)"; a cost that rises and falls between sizes, as a
+search over random instances can, is "irregular". A cost that grows severalfold
+is never called constant. A cost that
 does most of its changing between two neighbouring sizes, and fits no shape,
 is reported as "a step between n=128 and n=256": look for a limit or a change
 of method there, not for a growth class.

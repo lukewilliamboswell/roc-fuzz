@@ -75,6 +75,9 @@ pub fn summarize(values: []const u64, scratch: []u64) Summary {
 }
 
 pub const Class = enum {
+    /// Neither flat nor following any shape: the cost rises and falls
+    /// between sizes (search variance, a different instance per size).
+    irregular,
     constant,
     logarithmic,
     sub_linear,
@@ -84,9 +87,13 @@ pub const Class = enum {
     quadratic,
     cubic,
     exponential_or_worse,
+    /// `base^n`: each unit of size multiplies the cost.
+    exponential,
 
     pub fn words(c: Class) []const u8 {
         return switch (c) {
+            .irregular => "irregular",
+            .exponential => "exponential",
             .constant => "constant",
             .logarithmic => "log n",
             .sub_linear => "sub-linear",
@@ -95,7 +102,7 @@ pub const Class = enum {
             .super_linear => "super-linear",
             .quadratic => "quadratic",
             .cubic => "cubic",
-            .exponential_or_worse => "worse than cubic",
+            .exponential_or_worse => "faster than cubic",
         };
     }
 
@@ -164,6 +171,9 @@ pub const Growth = struct {
     max_cost: f64 = 0,
     /// No named shape fitted: the growing part is `scale * n^power`.
     free: bool = false,
+    /// For `.exponential`: the factor one unit of size multiplies the cost
+    /// by. For `.irregular`: the largest cost over the smallest.
+    base: f64 = 0,
     /// When most of the growth happens between two neighbouring sizes and no
     /// shape fits (a limit, a change of algorithm): those sizes. 0: none.
     step_from: f64 = 0,
@@ -173,6 +183,12 @@ pub const Growth = struct {
     /// shape fits.
     pub fn label(g: Growth, buf: []u8) []const u8 {
         if (g.step_to > 0) return std.fmt.bufPrint(buf, "a step between n={d} and n={d}", .{ g.step_from, g.step_to }) catch "a step";
+        switch (g.low) {
+            .exponential => return std.fmt.bufPrint(buf, "exponential: about {d:.2}x per unit of size", .{g.base}) catch "exponential",
+            .irregular => return std.fmt.bufPrint(buf, "irregular: varies {d:.0}x between sizes with no consistent trend", .{g.base}) catch "irregular",
+            .exponential_or_worse => if (g.power >= max_power - 0.01) return std.fmt.bufPrint(buf, "faster than any fitted polynomial (at least n^{d:.0})", .{max_power}) catch "faster than any polynomial",
+            else => {},
+        }
         if (g.low == g.high) {
             if (g.free) return std.fmt.bufPrint(buf, "n^{d:.2} ({s})", .{ g.power, g.low.words() }) catch g.low.words();
             if (named(g.low)) return g.low.words();
@@ -183,7 +199,8 @@ pub const Growth = struct {
 
     /// Whether the growing part is a shape worse than linear beyond doubt.
     pub fn superLinear(g: Growth) bool {
-        if (g.step_to > 0) return false;
+        if (g.step_to > 0 or g.low == .irregular) return false;
+        if (g.low == .exponential or g.low == .exponential_or_worse) return true;
         return @backingInt(g.low) > @backingInt(Class.linear) and g.power_low > 1.05;
     }
 
@@ -325,6 +342,8 @@ pub fn fit(sizes: []const f64, costs: []const f64) ?Growth {
 /// spanning a factor of four; a point with no cost is left out.
 pub fn fitWithNoise(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth {
     var full = fitOnce(sizes, costs, noise) orelse return null;
+    // Shapes beyond the polynomials are whole verdicts on their own.
+    if (full.low == .exponential or full.low == .irregular or (full.low == .exponential_or_worse and full.power >= max_power - 0.01)) return full;
     if (stepOf(sizes, costs, full)) |step| {
         full.step_from = step[0];
         full.step_to = step[1];
@@ -463,6 +482,46 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         k_high = @max(k_high, power);
     };
 
+    var lowest = ys[0];
+    var highest = ys[0];
+    for (ys[0..k]) |y| {
+        lowest = @min(lowest, y);
+        highest = @max(highest, y);
+    }
+    const growth_ratio = highest / lowest;
+    if (best.chi2 / dof > poor_fit and growth_ratio > 3) {
+        // A cost that rises and falls between sizes follows no shape.
+        if (!monotone(ns[0..k], ys[0..k])) return special(.irregular, loglog, k, max_size, max_cost, 0, growth_ratio, best.chi2 / dof);
+        // No power fits within the noise. Try an exponential, base^n, and
+        // never call growing costs constant.
+        var exp_best: Affine = .{ .fixed = 0, .scale = 0, .chi2 = std.math.inf(f64) };
+        var exp_base: f64 = 0;
+        var step: usize = 0;
+        while (step <= 600) : (step += 1) {
+            // Bases from 1.01 to about 400, spaced evenly in log.
+            const base = std.math.exp(@as(f64, @floatFromInt(step)) * 0.01);
+            if (base <= 1.0) continue;
+            // Relative to the largest size, so the values stay finite.
+            for (0..k) |i| g[i] = std.math.exp((ns[i] - max_size) * @log(base));
+            const f = fitAffine(p, g[0..k]);
+            if (f.chi2 < exp_best.chi2) {
+                exp_best = f;
+                exp_base = base;
+            }
+        }
+        const at_cap = best_k >= max_power - 0.01;
+        if (exp_best.scale > 0 and (exp_best.chi2 * 4 < best.chi2 or (at_cap and exp_best.chi2 < best.chi2))) {
+            return special(.exponential, loglog, k, max_size, max_cost, exp_best.fixed, exp_base, best.chi2 / dof);
+        }
+        if (at_cap) {
+            var g2 = special(.exponential_or_worse, loglog, k, max_size, max_cost, best.fixed, 0, best.chi2 / dof);
+            g2.power = max_power;
+            g2.power_low = max_power;
+            g2.power_high = max_power;
+            return g2;
+        }
+    }
+
     // The named shapes that fit within the tolerance.
     const shapes = [_]Class{ .constant, .logarithmic, .linear, .n_log_n, .quadratic, .cubic };
     var low: ?Class = null;
@@ -474,6 +533,8 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         const f = if (shape == .constant) Affine{ .fixed = weightedMean(p), .scale = 0, .chi2 = chi2Of(p, g[0..k], weightedMean(p), 0) } else fitAffine(p, g[0..k]);
         // A shape that only fits by dropping its growing part is the constant.
         if (shape != .constant and f.scale == 0) continue;
+        // Costs that grow severalfold are never constant, whatever the noise.
+        if (shape == .constant and growth_ratio > 3) continue;
         if (f.chi2 > accept) continue;
         if (low == null) {
             low = shape;
@@ -527,6 +588,44 @@ fn fitOnce(sizes: []const f64, costs: []const f64, noise: ?[]const f64) ?Growth 
         .max_cost = max_cost,
         .free = true,
     };
+}
+
+/// The largest power of n the fit tries.
+pub const max_power = 4.0;
+
+fn special(class: Class, loglog: Ls, k: usize, max_size: f64, max_cost: f64, fixed: f64, base: f64, misfit: f64) Growth {
+    return .{
+        .exponent = loglog.slope,
+        .r2 = loglog.r2,
+        .points = k,
+        .fixed = fixed,
+        .scale = 0,
+        .shape = class,
+        .power = if (class == .exponential) 2 * max_power else 0,
+        .power_low = if (class == .exponential) max_power else 0,
+        .power_high = if (class == .exponential) 2 * max_power else 0,
+        .low = class,
+        .high = class,
+        .class = class,
+        .max_size = max_size,
+        .fixed_share = if (max_cost > 0) @min(fixed / max_cost, 1) else 0,
+        .misfit = misfit,
+        .max_cost = max_cost,
+        .base = base,
+    };
+}
+
+/// Whether costs never fall by more than 10% from one size to the next.
+fn monotone(ns: []const f64, ys: []const f64) bool {
+    var order: [max_points]usize = undefined;
+    for (0..ns.len) |i| order[i] = i;
+    std.mem.sort(usize, order[0..ns.len], ns, struct {
+        fn less(xs: []const f64, a: usize, b: usize) bool {
+            return xs[a] < xs[b];
+        }
+    }.less);
+    for (1..ns.len) |i| if (ys[order[i]] < 0.9 * ys[order[i - 1]]) return false;
+    return true;
 }
 
 fn weightedMean(p: Points) f64 {
@@ -736,6 +835,44 @@ test "growth: the parts given add up to the measurement" {
     const q = fit(&qs, &qb).?;
     try std.testing.expect(q.fixed + q.measuredGrowing() <= qb[5] * 1.0001);
     try std.testing.expectApproxEqRel(qb[5], q.fixed + q.measuredGrowing(), 1e-6);
+}
+
+test "growth: exponential, faster than polynomial and irregular costs" {
+    const ns = [_]f64{ 2, 3, 4, 5, 6, 7, 8 };
+    var ys: [7]f64 = undefined;
+    for (ns, 0..) |n, i| ys[i] = 1000 * std.math.pow(f64, 2, n);
+    var g = fit(&ns, &ys).?;
+    try std.testing.expectEqual(Class.exponential, g.low);
+    try std.testing.expectApproxEqRel(@as(f64, 2), g.base, 0.02);
+    try std.testing.expect(g.superLinear());
+    for (ns, 0..) |n, i| ys[i] = 50 * std.math.pow(f64, 3, n);
+    g = fit(&ns, &ys).?;
+    try std.testing.expectEqual(Class.exponential, g.low);
+    try std.testing.expectApproxEqRel(@as(f64, 3), g.base, 0.02);
+    // n! and n^8 are never constant.
+    var fact: f64 = 1;
+    for (ns, 0..) |n, i| {
+        fact = 1;
+        var j: f64 = 2;
+        while (j <= n) : (j += 1) fact *= j;
+        ys[i] = 100 * fact;
+    }
+    g = fit(&ns, &ys).?;
+    try std.testing.expect(g.low == .exponential or g.low == .exponential_or_worse);
+    for (ns, 0..) |n, i| ys[i] = std.math.pow(f64, n, 8);
+    g = fit(&ns, &ys).?;
+    try std.testing.expect(g.low != .constant and g.superLinear());
+    // rocsat's pigeonhole: 43.6 k at n=2 to 6.81 G at n=8.
+    const ps = [_]f64{ 2, 3, 4, 5, 6, 7, 8 };
+    const pc = [_]f64{ 43.6e3, 420e3, 4.1e6, 40e6, 390e6, 1.4e9, 6.81e9 };
+    g = fit(&ps, &pc).?;
+    try std.testing.expect(g.low != .constant and g.superLinear());
+    // A random-instance series that rises and falls is irregular.
+    const rs = [_]f64{ 500, 1000, 2000, 4000, 8000 };
+    const rc = [_]f64{ 5e6, 19e6, 369e6, 40e6, 900e6 };
+    g = fit(&rs, &rc).?;
+    try std.testing.expectEqual(Class.irregular, g.low);
+    try std.testing.expect(!g.superLinear());
 }
 
 test "growth: a step across a limit is a step, not quadratic" {

@@ -1350,7 +1350,7 @@ fn metricValue(arena: std.mem.Allocator, m: usize, v: f64) []const u8 {
 fn growthWords(arena: std.mem.Allocator, g: stats.Growth, m: usize) ![]const u8 {
     const shape = try shapeWords(arena, g);
     if (g.step_to > 0) return std.fmt.allocPrint(arena, "{s} (no shape fits: most of the change happens there; look for a limit or a change of method at that size)", .{shape});
-    if (g.low == .constant) return shape;
+    if (g.low == .constant or g.low == .irregular or g.low == .exponential or (g.low == .exponential_or_worse and g.power >= stats.max_power - 0.01)) return shape;
     const fixed = if (g.fixed_share >= 0.01) try std.fmt.allocPrint(arena, "{s} fixed + ", .{metricValue(arena, m, g.fixed)}) else "";
     // The parts given add up to the largest measurement; a fit that misses
     // it by more than 5% says so.
@@ -2495,6 +2495,9 @@ fn previousMedian(w: std.json.Value, label: []const u8, metric: []const u8) ?f64
 }
 
 fn shapeKey(label: []const u8) []const u8 {
+    // "exponential: about 4.40x per unit" and "irregular: varies 19x" keep
+    // their kind; the figure moves from run to run.
+    if (std.mem.indexOfScalar(u8, label, ':')) |colon| if (std.mem.startsWith(u8, label, "exponential") or std.mem.startsWith(u8, label, "irregular")) return label[0..colon];
     if (!std.mem.startsWith(u8, label, "n^")) return label;
     const space = std.mem.indexOfScalar(u8, label, ' ') orelse return label;
     return label[space + 1 ..];
@@ -2691,7 +2694,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
             doc.p("### {d}. {s}: {s} grow {s}{s}\n", .{ number, w.name, metricWords(f.metric), growPhrase(arena, g, null) catch "?", if (f.severity == .minor) " [minor]" else "" });
             const smallest = &w.cases[0];
             doc.p("- evidence: {s} {s} at {s} -> {s} at {s}; fitted as {s}", .{ metricWords(f.metric), caseValue(arena, smallest, m), sizeLabel(arena, smallest), caseValue(arena, largest, m), sizeLabel(arena, largest), growthWords(arena, g, m) catch "?" });
-            if (g.step_to == 0) doc.p(" (exponent of the growing part {d:.2}, plausible {d:.2} to {d:.2})", .{ g.power, g.power_low, g.power_high });
+            if (g.step_to == 0 and g.low != .exponential and g.low != .irregular and g.low != .exponential_or_worse) doc.p(" (exponent of the growing part {d:.2}, plausible {d:.2} to {d:.2})", .{ g.power, g.power_low, g.power_high });
             doc.raw(";");
             var first = true;
             for (w.growth.items) |gr| {
