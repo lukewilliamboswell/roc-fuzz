@@ -415,6 +415,8 @@ const Workload = struct {
     largest: ?usize = null,
     /// What the output should say about the declared sizes.
     notes: std.ArrayList([]const u8) = .empty,
+    /// The largest allocation sites of the largest case.
+    top_sites: []const Site = &.{},
     /// How far the profiles' stacks can be trusted (see `Attribution`).
     cpu_stacks: Attribution = .{},
     alloc_stacks: Attribution = .{},
@@ -492,6 +494,8 @@ const Finding = struct {
     growth: ?stats.Growth,
     profile: Profile,
     blame: []const Blamed,
+    /// For a finding about allocation waste: where the bytes are requested.
+    sites: []const Site = &.{},
 };
 
 const FunctionRow = struct {
@@ -1565,7 +1569,135 @@ fn findings(arena: std.mem.Allocator, table: *const model.Table, w: *Workload, s
 }
 
 /// Order a workload's findings by how much they explain, and list their texts.
+/// An allocation site: the innermost function of the app (else a builtin)
+/// on the allocating stacks, with what it requested in one run.
+const Site = struct { name: []const u8, module: []const u8, line: u32, bytes: u64, count: u64 };
+
+/// The table the waste findings read stacks from, set before the analysis.
+var analysis_table: ?*const model.Table = null;
+
+/// Whether a frame copies a list (or string) to make it unique before an
+/// in-place update.
+fn isUniquenessCopy(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, "makeUnique") != null or std.mem.indexOf(u8, name, "make_unique") != null;
+}
+
+/// The allocation sites of a case, largest first by bytes. With `copies`,
+/// only allocations made to make a list unique, attributed to the function
+/// that asked for the update.
+fn allocSites(arena: std.mem.Allocator, table: *const model.Table, c: *const Case, copies: bool) ![]Site {
+    const frames = table.frames();
+    const stacks_ = table.stacks();
+    var by_site: std.StringArrayHashMapUnmanaged(Site) = .empty;
+    var counts: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    for (c.allocs) |wt| try counts.put(arena, wt[0], wt[1]);
+    for (c.alloc_bytes) |wt| {
+        const st = stacks_[@intCast(wt[0])];
+        var end = st.len;
+        if (copies) {
+            var at: ?usize = null;
+            for (st, 0..) |fid, i| if (isUniquenessCopy(frames[fid].name)) {
+                at = i;
+            };
+            end = at orelse continue;
+        }
+        var site: ?model.FrameKey = null;
+        var fallback: ?model.FrameKey = null;
+        for (st[0..end]) |fid| {
+            const f = frames[fid];
+            if (f.instrumentation or isHarness(f.name, f.module) or f.line == 0) continue;
+            if (f.kind == .roc) site = f;
+            if (f.kind == .builtin and !isUniquenessCopy(f.name)) fallback = f;
+        }
+        const f = site orelse fallback orelse continue;
+        const key = try std.fmt.allocPrint(arena, "{s}\x00{s}\x00{d}", .{ f.name, f.module, f.line });
+        const e = try by_site.getOrPut(arena, key);
+        if (!e.found_existing) e.value_ptr.* = .{ .name = f.name, .module = f.module, .line = f.line, .bytes = 0, .count = 0 };
+        e.value_ptr.bytes += wt[1];
+        e.value_ptr.count += counts.get(wt[0]) orelse 0;
+    }
+    const out = try arena.dupe(Site, by_site.values());
+    std.mem.sort(Site, out, {}, struct {
+        fn more(_: void, a: Site, b: Site) bool {
+            return a.bytes > b.bytes;
+        }
+    }.more);
+    return out;
+}
+
+/// "name at path:line: 8.0 MiB in 2 allocations".
+fn siteWords(arena: std.mem.Allocator, s: Site) []const u8 {
+    const name = if (isLambda(s.name)) (closureWords(arena, s.module, lambdaLine(s.name)) orelse "a closure") else s.name;
+    return std.fmt.allocPrint(arena, "{s} at {s}: {s} in {d} allocation{s}", .{ name, location(arena, s.module, s.line), agent.fmtBytes(arena, @floatFromInt(s.bytes)), s.count, if (s.count == 1) "" else "s" }) catch "?";
+}
+
+/// Findings that do not depend on growth: at the largest measured case,
+/// bytes copied to make lists unique, bytes moved by reallocation, and
+/// bytes requested far beyond what is ever live. Each names the sites and
+/// is ranked by the bytes it would save.
+fn wasteFindings(arena: std.mem.Allocator, w: *Workload) !void {
+    const table = analysis_table orelse return;
+    var largest: ?*const Case = null;
+    for (w.cases) |*c| if (c.failed == null and c.alloc_profile_allocs > 0) {
+        largest = c;
+    };
+    const c = largest orelse return;
+    const requested = c.summary[4].median;
+    if (requested <= 0) return;
+    const mib = 1024.0 * 1024.0;
+    const where = sizeLabel(arena, c);
+
+    // Uniqueness copies: a constant list (static data, such as a top-level
+    // List.repeat) or one still shared elsewhere is copied whole by its
+    // first in-place update.
+    const copy_sites = try allocSites(arena, table, c, true);
+    var copied: u64 = 0;
+    for (copy_sites) |s| copied += s.bytes;
+    if (copy_sites.len > 0 and @as(f64, @floatFromInt(copied)) >= @max(0.1 * requested, 64 * 1024)) {
+        const s = copy_sites[0];
+        const each = if (s.count > 0) s.bytes / s.count else s.bytes;
+        try w.ranked.append(arena, .{
+            .text = try std.fmt.allocPrint(arena, "{s} ({d:.0}% of requested bytes at {s}) are copies made to update a list in place that was shared or constant; most at {s} ({d} cop{s} of {s}): build the list inside the run (a top-level List.repeat is static data and is copied by its first update) or drop the other reference first", .{ agent.fmtBytes(arena, @floatFromInt(copied)), 100 * @as(f64, @floatFromInt(copied)) / requested, where, location(arena, s.module, s.line), s.count, if (s.count == 1) "y" else "ies", agent.fmtBytes(arena, @floatFromInt(each)) }),
+            .severity = .minor,
+            .score = 0.01 * @as(f64, @floatFromInt(copied)) / requested,
+            .metric = "",
+            .growth = null,
+            .profile = .alloc_bytes,
+            .blame = &.{},
+            .sites = copy_sites[0..@min(copy_sites.len, 3)],
+        });
+    }
+    const sites = try allocSites(arena, table, c, false);
+    const top = sites[0..@min(sites.len, 3)];
+    // Reallocation that moves bytes: capacity lost, growth by appending.
+    const moved = c.summary[6].median;
+    if (moved >= @max(0.25 * requested, mib)) try w.ranked.append(arena, .{
+        .text = try std.fmt.allocPrint(arena, "{s} moved by reallocation at {s} ({d:.0}% of the {s} requested): a list or string grows by repeated reallocation, or loses its capacity (for example `List.with_capacity(n).concat(...)`); give it its final capacity once", .{ agent.fmtBytes(arena, moved), where, 100 * moved / requested, agent.fmtBytes(arena, requested) }),
+        .severity = .minor,
+        .score = 0.01 * moved / requested,
+        .metric = "",
+        .growth = null,
+        .profile = .alloc_bytes,
+        .blame = &.{},
+        .sites = top,
+    });
+    // Requests far above what is ever live: building and dropping.
+    const peak_live = c.summary[5].median;
+    if (requested >= mib and peak_live > 0 and requested >= 4 * peak_live) try w.ranked.append(arena, .{
+        .text = try std.fmt.allocPrint(arena, "{s} requested at {s}, {d:.1} times the peak live {s}: most allocations are built and dropped within the run", .{ agent.fmtBytes(arena, requested), where, requested / peak_live, agent.fmtBytes(arena, peak_live) }),
+        .severity = .info,
+        .score = 0.001 * (1 - peak_live / requested),
+        .metric = "",
+        .growth = null,
+        .profile = .alloc_bytes,
+        .blame = &.{},
+        .sites = top,
+    });
+    w.top_sites = top;
+}
+
 fn rankFindings(arena: std.mem.Allocator, w: *Workload) !void {
+    try wasteFindings(arena, w);
     std.mem.sort(Finding, w.ranked.items, {}, struct {
         fn more(_: void, x: Finding, y: Finding) bool {
             return x.score > y.score;
@@ -1688,6 +1820,11 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
     }
     for (w.findings.items) |f| out.p("  finding: {s}\n", .{f});
     for (w.notes.items) |n| out.p("  note: {s}\n", .{n});
+    if (w.top_sites.len > 0) {
+        out.p("  allocation sites (largest case):", .{});
+        for (w.top_sites, 0..) |site, i| out.p("{s} {s}", .{ if (i == 0) "" else ";", siteWords(out.arena, site) });
+        out.p("\n", .{});
+    }
     if (stacksWords(out.arena, w)) |words| out.p("  stacks: {s}\n", .{words});
     // Self time in the largest case: where the cycles go.
     var largest: ?*const Case = null;
@@ -1944,6 +2081,9 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
         try j.write(w.findings.items);
         try j.objectField("notes");
         try j.write(w.notes.items);
+        // The largest case's allocation sites by requested bytes.
+        try j.objectField("allocation_sites");
+        try j.write(w.top_sites);
         // The worst case's share of samples (allocations) whose stack
         // reaches the entry point; below `withhold` no function is named.
         try j.objectField("stacks");
@@ -2348,11 +2488,18 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
     var major: usize = 0;
     var minor: usize = 0;
     var growing: usize = 0;
+    var waste: usize = 0;
+    var worst_growth: ?Ranked = null;
     for (workloads) |*w| {
         var grows = false;
         for (w.ranked.items) |*f| {
             if (f.severity == .info and f.growth != null) continue;
             ranked.append(arena, .{ .w = w, .f = f }) catch {};
+            if (f.growth == null) {
+                if (f.sites.len > 0) waste += 1;
+                continue;
+            }
+            if (f.severity != .info and (worst_growth == null or f.score > worst_growth.?.f.score or (f.severity == .major and worst_growth.?.f.severity != .major))) worst_growth = .{ .w = w, .f = f };
             switch (f.severity) {
                 .major => major += 1,
                 .minor => minor += 1,
@@ -2370,14 +2517,14 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
     }.more);
 
     doc.p("# roc-star bench: {s} ({d} workload{s})\n", .{ std.fs.path.basename(ctx.executable), workloads.len, if (workloads.len == 1) "" else "s" });
-    if (major + minor > 0) {
-        const worst = ranked.items[0];
-        doc.p("verdict: {d} major and {d} minor finding{s} of super-linear growth or a step in {d} of {d} workloads; worst: {s}: {s} grow {s}\n", .{
+    const waste_words: []const u8 = if (waste == 0) "" else std.fmt.allocPrint(arena, "; {d} finding{s} of allocation waste", .{ waste, if (waste == 1) "" else "s" }) catch "";
+    if (worst_growth) |worst| {
+        doc.p("verdict: {d} major and {d} minor finding{s} of super-linear growth or a step in {d} of {d} workloads; worst: {s}: {s} grow {s}{s}\n", .{
             major,                       minor,                                               if (major + minor == 1) "" else "s", growing, workloads.len, worst.w.name,
-            metricWords(worst.f.metric), growPhrase(arena, worst.f.growth.?, null) catch "?",
+            metricWords(worst.f.metric), growPhrase(arena, worst.f.growth.?, null) catch "?", waste_words,
         });
     } else if (ranked.items.len > 0) {
-        doc.p("verdict: no super-linear growth; where the time goes is listed below\n", .{});
+        doc.p("verdict: no super-linear growth{s}; the findings below say where the time and the bytes go\n", .{waste_words});
     } else doc.p("verdict: no super-linear growth in {d} workload{s}\n", .{ workloads.len, if (workloads.len == 1) "" else "s" });
     doc.p("build: {s}; debug info: {s}; instruction counts: {s}; measured in {d:.1} s\n", .{
         if (session.instrumented) "instrumented (--fuzz), numbers distorted" else "plain (no --fuzz)",
@@ -2416,6 +2563,12 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
                     doc.p("- reading: the number of allocations itself grows {s}: something allocates inside a loop nested in another\n", .{growPhrase(arena, count_growth, null) catch "?"});
                 }
             };
+        } else if (f.sites.len > 0) {
+            doc.p("### {d}. {s}: {s}\n", .{ number, w.name, f.text });
+            doc.raw("- sites (bytes requested in one run of the largest case):\n");
+            for (f.sites) |site| doc.p("  - {s}\n", .{siteWords(arena, site)});
+            doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, w.name)});
+            continue;
         } else {
             doc.p("### {d}. {s}: where the time goes ({s}, {d} case{s}, no growth to fit)\n", .{ number, w.name, @tagName(w.kind), w.cases.len, if (w.cases.len == 1) "" else "s" });
             doc.p("- evidence: {s} per run, {s} allocations, {s} requested at {s}\n", .{ caseValue(arena, largest, 0), caseValue(arena, largest, 3), caseValue(arena, largest, 4), sizeLabel(arena, largest) });
@@ -2488,6 +2641,11 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
             doc.p("{s} | {s} | {s} |\n", .{ caseValue(arena, c, 3), caseValue(arena, c, 4), caseValue(arena, c, 5) });
         }
         if (w.cases.len > n_picks) doc.p("({d} of {d} cases shown; all are in the JSON report)\n", .{ n_picks, w.cases.len });
+        if (w.top_sites.len > 0) {
+            doc.raw("allocation sites (largest case, by bytes):");
+            for (w.top_sites, 0..) |site, i| doc.p("{s} {s}", .{ if (i == 0) "" else ";", siteWords(arena, site) });
+            doc.raw("\n");
+        }
         var largest: ?*const Case = null;
         for (w.cases) |*c| if (c.cpu_total > 0) {
             largest = c;
@@ -2781,6 +2939,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     // Before the analysis, which names closures by their place in the source.
     bench_sources = table.sources(arena, o.source_dirs.items, session.executable) catch null;
     busy = busyWords(arena, workloads.items);
+    analysis_table = table;
     for (workloads.items) |*w| analyse(arena, table, w) catch |err| fail("analysis failed: {s}", .{@errorName(err)});
 
     // Notes.

@@ -199,6 +199,14 @@ linear, but requested bytes grow as the square of the size: two functions each
 copy a whole list at every step. A cost that grows faster in bytes than in
 allocations is a sign of this.
 
+Other findings do not depend on growth. At the largest case, `bench` reports
+bytes copied to make a list unique before an update in place (a list built
+from a constant, such as a top-level `List.repeat`, is static data and its
+first update copies all of it), bytes moved by reallocation (a list that grows
+by appending, or loses its capacity), and bytes requested far beyond the peak
+live. Each names the allocation sites, ranked by bytes, and the
+`allocation sites` line lists the largest ones for every workload.
+
 `stacks` says how far the function shares can be trusted. A sample is
 attributed to every function on its stack, so a stack that stops short of the
 workload's entry point loses all the callers above where it stopped. The line
