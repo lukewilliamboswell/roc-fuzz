@@ -47,7 +47,8 @@
       .chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; }
       .chip.active { background: var(--accent-soft); border-color: var(--accent); }
       label.check { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; cursor: pointer; }
-      .legend { display: inline-flex; gap: 4px; margin-left: 12px; }
+      .legend { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: 12px; max-width: 100%; }
+      @media (max-width: 600px) { .legend { margin-left: 0; } }
       .legend .key { font-size: 11px; padding: 1px 6px; border-radius: 3px; color: #1d1b19; }
       .flame-wrap { width: 100%; }
       .flame { position: relative; width: 100%; overflow: hidden; touch-action: none; user-select: none; cursor: pointer; }
