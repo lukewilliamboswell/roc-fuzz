@@ -317,7 +317,13 @@ compared with the bench-summary.json the previous run left here (plain build the
 * Roc inlines heavily. Costs are attributed through inlined calls using debug
   information, so a build without `--debug` reports addresses, not functions.
 * Closures have no names of their own. The report names one by the definition
-  that contains it, such as "the closure in turned".
+  that contains it, such as "the closure in turned", and the raw frames name
+  it `Module:LINE#N`, numbering the closures of one line; a closure keeps its
+  name across builds while its line does. `~` before the line means the line
+  was inferred from the closure's code.
+* A source excerpt comes from the file the report names. A file with the
+  module's name whose lines do not match the debug info (another copy of the
+  source) is not used, and the report says so.
 * A function's line is its definition. For a function that exists only
   inlined, the line comes from the source when it is found; otherwise the
   report gives the first line of its code, marked "near".

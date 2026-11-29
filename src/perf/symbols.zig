@@ -1653,6 +1653,29 @@ const Builder = struct {
         return .{ .display = display, .linkage = if (linkage.len != 0) linkage else name, .module = module, .decl_line = decl_line, .anonymous = anonymous };
     }
 
+    /// Closures are named `Module:LINE#HASH` after their linkage name, whose
+    /// hash changes with every build. Give them `#1`, `#2`... instead, in
+    /// order of linkage name among those with the same `Module:LINE`, so a
+    /// closure keeps its name across builds when its line does.
+    fn stableClosureNames(a: Allocator, funcs: []ResolvedFunc) !void {
+        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+        for (funcs, 0..) |f, i| {
+            const at = std.mem.lastIndexOfScalar(u8, f.display, '#') orelse continue;
+            if (at == 0) continue;
+            const e = try groups.getOrPut(a, f.display[0..at]);
+            if (!e.found_existing) e.value_ptr.* = .empty;
+            try e.value_ptr.append(a, i);
+        }
+        for (groups.keys(), groups.values()) |prefix, members| {
+            std.mem.sort(usize, members.items, funcs, struct {
+                fn less(fs: []ResolvedFunc, x: usize, y: usize) bool {
+                    return std.mem.order(u8, fs[x].linkage, fs[y].linkage) == .lt;
+                }
+            }.less);
+            for (members.items, 1..) |i, ordinal| funcs[i].display = try std.fmt.allocPrint(a, "{s}#{d}", .{ prefix, ordinal });
+        }
+    }
+
     fn finish(b: *Builder) !DwarfIndex {
         const a = b.a;
         // Resolve functions, deduplicated by the DIE they were resolved from.
@@ -1765,6 +1788,8 @@ const Builder = struct {
             else
                 try std.fmt.allocPrint(a, "{s}#{s}", .{ got.module, hash });
         }
+
+        try stableClosureNames(a, funcs.items);
 
         var seg_start: std.ArrayList(u64) = .empty;
         var seg_node: std.ArrayList(u32) = .empty;

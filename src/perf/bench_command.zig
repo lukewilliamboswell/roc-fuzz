@@ -2578,6 +2578,10 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         if (std.mem.indexOf(u8, missing.items, x.row.module) != null) continue;
         missing.print(arena, "{s}{s}", .{ if (missing.items.len == 0) "" else ", ", x.row.module }) catch {};
     };
+    for (model.mismatched.keys(), model.mismatched.values()) |module, path| {
+        doc.p("- no excerpts from {s}: {s} has that name but not the code that was built (its lines do not match the debug info); pass --source-dir=DIR with the copy you built\n", .{ module, path });
+        limits += 1;
+    }
     if (missing.items.len > 0) {
         doc.p("- no source found for {s} (searched 4 levels below the current and executable directories); pass --source-dir=DIR for excerpts\n", .{missing.items});
         limits += 1;

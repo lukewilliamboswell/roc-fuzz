@@ -326,7 +326,8 @@ pub const Table = struct {
         var modules: std.ArrayList([]const u8) = .empty;
         for (self.builder.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
         const hints: []const symbols.Function = if (self.builder.symbolizer) |s| s.functions() else &.{};
-        self.located = try locateSources(arena, source_dirs, executable, modules.items, hints);
+        const rows: []const symbols.LineRow = if (self.builder.symbolizer) |s| s.lineRows() else &.{};
+        self.located = try locateSources(arena, source_dirs, executable, modules.items, hints, rows);
         return &self.located.?;
     }
 
@@ -657,7 +658,8 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
         for (b.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
         for (line_hits.items) |l| if (l.module.len > 0 and symbols.kindForModule(l.module) != .builtin) try modules.append(arena, l.module);
         const hints: []const symbols.Function = if (symbolizer) |sym| sym.functions() else &.{};
-        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints);
+        const rows: []const symbols.LineRow = if (symbolizer) |sym| sym.lineRows() else &.{};
+        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints, rows);
         try writeSourceMap(&j, &located);
     }
 
@@ -687,6 +689,15 @@ pub const Source = struct { path: []const u8, text: []const u8 };
 pub const SourceMap = std.StringArrayHashMapUnmanaged(Source);
 
 fn writeSourceMap(j: *std.json.Stringify, located: *const SourceMap) !void {
+    if (mismatched.count() > 0) {
+        try j.objectField("source_mismatches");
+        try j.beginObject();
+        for (mismatched.keys(), mismatched.values()) |module, path| {
+            try j.objectField(module);
+            try j.write(path);
+        }
+        try j.endObject();
+    }
     if (located.count() == 0) return;
     try j.objectField("sources");
     try j.beginObject();
@@ -724,7 +735,11 @@ fn skippedDirectory(name: []const u8) bool {
 /// `main.roc`, and so does the platform. The file whose lines declare the
 /// most of the module's functions at their debug-info lines wins, the first
 /// found on a tie.
-pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function) !SourceMap {
+/// Files that had the module's name but not the compiled code, by module:
+/// the reports say an excerpt was refused and where the file was.
+pub var mismatched: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+
+pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function, rows: []const symbols.LineRow) !SourceMap {
     var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
     for (modules) |m| {
         const e = try wanted.getOrPut(arena, m);
@@ -770,17 +785,65 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
     for (wanted.keys(), wanted.values()) |module, candidates| {
         var best: ?Source = null;
         var best_score: usize = 0;
+        var refused: ?[]const u8 = null;
         for (candidates.items) |path| {
             const text = readSource(arena, path) orelse continue;
+            // A copy of the source that is not what was compiled puts the
+            // code's lines on blank lines, comments or past the end.
+            if (!linesMatch(text, module, rows)) {
+                refused = path;
+                continue;
+            }
             const score = declarationMatches(text, module, hints);
             if (best == null or score > best_score) {
                 best = .{ .path = path, .text = text };
                 best_score = score;
             }
         }
-        if (best) |found| try result.put(arena, module, found);
+        if (best) |found| try result.put(arena, module, found) else if (refused) |path| try mismatched.put(std.heap.c_allocator, module, path);
     }
     return result;
+}
+
+/// Whether the lines the line table gives for `module`'s code are lines of
+/// code in `text`: no more than a tenth of them blank, comments or past the
+/// end. Too few lines to tell count as a match.
+fn linesMatch(text: []const u8, module: []const u8, rows: []const symbols.LineRow) bool {
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(std.heap.c_allocator);
+    starts.append(std.heap.c_allocator, 0) catch return true;
+    for (text, 0..) |c, i| if (c == '\n') starts.append(std.heap.c_allocator, i + 1) catch return true;
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(std.heap.c_allocator);
+    var checked: usize = 0;
+    var off: usize = 0;
+    for (rows) |r| {
+        if (r.line == 0 or !std.mem.eql(u8, r.module, module)) continue;
+        if ((seen.getOrPut(std.heap.c_allocator, r.line) catch return true).found_existing) continue;
+        checked += 1;
+        if (r.line > starts.items.len) {
+            off += 1;
+            continue;
+        }
+        const start = starts.items[r.line - 1];
+        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[start..end], " \t\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "#")) off += 1;
+    }
+    return checked < 20 or off * 10 <= checked;
+}
+
+test "line-table lines tell the compiled file from another copy" {
+    var rows: [30]symbols.LineRow = undefined;
+    for (&rows, 0..) |*r, i| r.* = .{ .pc = i, .module = "M", .line = @intCast(i + 1) };
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(std.testing.allocator);
+    for (0..30) |i| try code.print(std.testing.allocator, "x{d} = {d}\n", .{ i, i });
+    try std.testing.expect(linesMatch(code.items, "M", &rows));
+    var other: std.ArrayList(u8) = .empty;
+    defer other.deinit(std.testing.allocator);
+    for (0..30) |i| try other.appendSlice(std.testing.allocator, if (i % 3 == 0) "\n" else "# note\n");
+    try std.testing.expect(!linesMatch(other.items, "M", &rows));
 }
 
 /// `dir/name`, without a leading `./`.
