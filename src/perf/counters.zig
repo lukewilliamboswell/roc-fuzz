@@ -139,6 +139,20 @@ pub fn calibrate() void {
     overhead = best;
 }
 
+/// In a forked child: count this process (macOS) or this thread (Linux;
+/// the inherited perf events still count the parent), then recalibrate.
+pub fn reopenAfterFork() void {
+    if (builtin.os.tag == .linux) {
+        if (perf_fds) |fds| for (fds) |fd| {
+            _ = std.c.close(fd);
+        };
+        perf_fds = null;
+    }
+    initialized = false;
+    available = builtin.os.tag == .macos;
+    calibrate();
+}
+
 pub fn delta(before: Reading, after: Reading) Reading {
     return .{
         .instructions = (after.instructions -| before.instructions) -| overhead.instructions,

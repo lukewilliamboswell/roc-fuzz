@@ -752,8 +752,8 @@ fn runCase(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawSt
         _ = close(err[0]);
         _ = std.c.dup2(err[1], 2);
         _ = close(err[1]);
-        // The counters read this process, not the parent.
-        counters.calibrate();
+        // The counters must count this process, not the parent.
+        counters.reopenAfterFork();
         runPasses(gpa, raw, w, c, o);
         const words = encodeCase(gpa, raw, c);
         writeFd(data[1], std.mem.sliceAsBytes(words));
