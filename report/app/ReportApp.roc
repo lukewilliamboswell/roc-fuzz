@@ -1562,7 +1562,7 @@ ReportApp := [Report].{
 								}),
 							),
 							Html.span_s(parsed.map(|r| match r {
-								Ok(_) => "Comma-separated; 4k and 2M work too."
+								Ok(_) => "Comma-separated, 4k and 2M work too. The run replaces this workload's sizes: list the ones to keep."
 								Err(why) => why
 							}), [Engine.class("muted")]),
 						],

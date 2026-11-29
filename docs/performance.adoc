@@ -294,8 +294,9 @@ updates, and *Change since the previous run* compares the sizes both runs
 measured.
 
 Each run is a new process of the executable with the options of the first run,
-so a case that crashes or hangs fails that run, with its output, and the
-server keeps going. Runs write their reports under `serve-runs/` in the output
+including `--timeout` and `--memory-limit`, so a case that crashes, hangs or
+runs out of memory is shown as failed, with its reason, and the server keeps
+going. Runs write their reports under `serve-runs/` in the output
 directory. `--port=N` chooses the port and `--no-open` prints the URL instead
 of opening it. Ctrl-C stops the server and any run in progress.
 
