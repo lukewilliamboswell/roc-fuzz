@@ -11,15 +11,21 @@
 :source-highlighter: rouge
 
 [.lead]
-roc-star is a toolbox, built as a Roc platform, for the correctness and
-performance of pure Roc code past the examples you write. Fuzz targets check
-properties over typed inputs with coverage-guided search; goals, trace rules
-and allocation measurements check what a passing campaign exercised; `Model`
-searches and fuzzes a stateful component described as a state machine; `Solve`
-proves or refutes claims about fixed-width integer arithmetic; and `Bench`
-measures performance workloads. Each target builds into one self-contained
-executable that checks declared examples, explores, and keeps findings for
-inspection, replay, retention and minimization.
+roc-star is correctness and performance tooling for pure Roc code, built as a
+Roc platform. Its goal is to help Roc programmers deliver quality software.
+Correctness and performance are two critical quality factors, and they are
+hard to balance without suitable tooling; roc-star brings the tools for both
+together, on the toolchain a Roc developer already has, so that they work well
+with one another.
+
+Fuzz targets check properties over typed inputs with coverage-guided search;
+goals, trace rules and allocation measurements check what a passing campaign
+exercised; `Model` searches and fuzzes a stateful component described as a
+state machine; `Solve` proves or refutes claims about fixed-width integer
+arithmetic; and `Bench` measures performance workloads and shows which
+functions carry their cost. Each target builds into one self-contained
+executable that checks declared examples, explores, measures, and keeps
+findings for inspection, replay, retention and minimization.
 
 ifdef::backend-html5[]
 link:api/index.html[Browse the generated API reference] ·

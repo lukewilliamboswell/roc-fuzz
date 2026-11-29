@@ -1,5 +1,28 @@
 = Contributing to roc-star
 
+== Project goals
+
+roc-star exists to help Roc programmers deliver quality software. Judge a
+change by these goals:
+
+* *Correctness and performance together.* They are two critical quality
+  factors and often the foundation of the rest, and they are hard to balance
+  without suitable tooling. A tool for one should not make the other harder to
+  see.
+* *Tools that work well together.* One target file, one executable, one
+  vocabulary and one shape of report. A result from one tool should be usable
+  by another without conversion.
+* *The toolchain Roc developers already have.* A user needs `roc` and this
+  platform. Do not require a separate fuzzer, solver or profiler.
+* *The best experience we can provide.* Output states what was found, where,
+  and what to run next, for a person or a coding agent.
+
+Some of these tools may later move into the `roc` command itself. Until then
+roc-star is free to try things, so prefer the design that serves these goals
+over one that preserves an earlier interface.
+
+== Platform layers
+
 The platform has five layers:
 
 * `platform/Fuzz.roc` defines typed generators, record-builder

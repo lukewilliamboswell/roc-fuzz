@@ -1,4 +1,4 @@
-## roc-star, a toolbox for the correctness and performance of Roc code: typed,
+## roc-star, correctness and performance tooling for pure Roc code: typed,
 ## coverage-guided fuzz targets with a self-contained libFuzzer runner, state
 ## machines searched and fuzzed with `Model`, proofs about fixed-width integer
 ## arithmetic with `Solve`, and benchmark workloads that `TARGET bench`

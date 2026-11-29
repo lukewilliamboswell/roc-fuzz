@@ -3,8 +3,30 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/lukewilliamboswell/roc-star/badge)](https://scorecard.dev/viewer/?uri=github.com/lukewilliamboswell/roc-star)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14753/badge)](https://www.bestpractices.dev/projects/14753)
 
-`roc-star` (informally `roc-*`) is a toolbox for the correctness and
-performance of pure Roc code, past the examples you write. It is a Roc platform:
+`roc-star` (informally `roc-*`) is correctness and performance tooling for pure
+Roc code.
+
+## Goals
+
+roc-star exists to help Roc programmers deliver quality software.
+
+- **Correctness and performance together.** They are two critical quality
+  factors and often the foundation of the rest, and they are hard to balance
+  without suitable tooling. roc-star treats them as one job: the same file
+  holds the properties a piece of code must keep and the workloads that show
+  what it costs.
+- **Tools that work well together.** Each tool answers a different question
+  about the same code, and a result from one feeds another: a failure becomes
+  a saved example, a rule checked by search can be fuzzed, and an input that
+  breaks a performance budget can be profiled.
+- **The toolchain you already have.** roc-star is a Roc platform. `roc build`
+  turns a target into one self-contained executable; there is no separate
+  fuzzer, model checker, solver or profiler to install and learn.
+- **The best experience we can provide.** Results say what was found, where,
+  and what to run next, for a person or a coding agent.
+
+## What it provides
+
 
 - **Fuzz targets** check a property over typed, generated inputs with
   coverage-guided search, and save any failure so it can be shown, replayed,
