@@ -144,6 +144,11 @@ median absolute deviation as a share of the median.
 
 Instructions:: Retired instructions of one `run`. They repeat almost exactly
 from run to run, so they are the figure to compare before and after a change.
+On macOS the count includes what the kernel retires for the process, such as
+zeroing fresh memory on first touch: a run that touches megabytes of new memory
+counts that work too and varies by a few percent (a 4 MiB `List.repeat`
+measures 2.80 M to 2.99 M instructions). On Linux the count is user space
+only.
 Time:: Wall time of one `run`. It varies by a few percent with whatever else
 the machine is doing. A case shorter than a few microseconds is near the
 clock's resolution.
@@ -290,6 +295,9 @@ run with `--agent` also compares each workload with its last measurement at
 the same output path (kept in `bench-summary.json`), so the report after a fix
 states what changed. Re-running one workload does not lose the others'
 measurements. When there is nothing to compare with, the section says why.
+Each value carries its spread, and a change within three times the larger
+spread of the two runs (or 1%) is reported as within noise. Workloads the
+earlier state has and this run did not measure are listed.
 
 [source,text]
 ----

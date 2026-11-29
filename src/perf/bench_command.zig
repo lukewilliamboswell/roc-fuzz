@@ -2222,6 +2222,17 @@ fn previousClass(w: std.json.Value, metric: []const u8) ?[]const u8 {
     return null;
 }
 
+fn previousMad(w: std.json.Value, label: []const u8, metric: []const u8) ?f64 {
+    const cases = jsonField(w, "cases") orelse return null;
+    if (cases != .array) return null;
+    for (cases.array.items) |c| {
+        const l = jsonField(c, "label") orelse continue;
+        if (l != .string or !std.mem.eql(u8, l.string, label)) continue;
+        return jsonNumber(jsonField(jsonField(jsonField(c, "metrics") orelse return null, metric) orelse return null, "mad"));
+    }
+    return null;
+}
+
 fn previousExponent(w: std.json.Value, metric: []const u8) ?f64 {
     const growth = jsonField(w, "growth") orelse return null;
     if (growth != .array) return null;
@@ -2233,16 +2244,27 @@ fn previousExponent(w: std.json.Value, metric: []const u8) ?f64 {
 }
 
 /// "3.24 ms -> 99.1 us (32.7x less)".
-fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, after_case: *const Case) []const u8 {
+/// "3.24 ms ±2% -> 99.1 us ±1% (32.7x less)". A change smaller than three
+/// times the larger spread of the two runs, or than 1%, is within noise.
+fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, before_mad: ?f64, after_case: *const Case) []const u8 {
     var shadow = after_case.*;
     shadow.summary[m].median = before;
-    const was = caseValue(arena, &shadow, m);
-    const now = caseValue(arena, after_case, m);
     const after = after_case.summary[m].median;
+    const after_mad = after_case.summary[m].mad;
+    const spread = struct {
+        fn f(a: std.mem.Allocator, mad: ?f64, median: f64) []const u8 {
+            const d = mad orelse return "";
+            if (median <= 0) return "";
+            return std.fmt.allocPrint(a, " ±{d:.0}%", .{100 * d / median}) catch "";
+        }
+    }.f;
+    const was = std.fmt.allocPrint(arena, "{s}{s}", .{ caseValue(arena, &shadow, m), spread(arena, before_mad, before) }) catch "";
+    const now = std.fmt.allocPrint(arena, "{s}{s}", .{ caseValue(arena, after_case, m), spread(arena, after_mad, after) }) catch "";
     if (before <= 0 or after <= 0) return std.fmt.allocPrint(arena, "{s} -> {s}", .{ was, now }) catch "";
     const ratio = if (after < before) before / after else after / before;
     const direction = if (after < before) "less" else "more";
-    if (@abs(ratio - 1) < 0.03) return std.fmt.allocPrint(arena, "{s} -> {s} (unchanged)", .{ was, now }) catch "";
+    const noise = @max(3 * @max(before_mad orelse 0, after_mad), 0.01 * @max(before, after));
+    if (@abs(after - before) <= noise) return std.fmt.allocPrint(arena, "{s} -> {s} (within noise)", .{ was, now }) catch "";
     if (ratio >= 100) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.0}x {s})", .{ was, now, ratio, direction }) catch "";
     if (ratio >= 10) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.1}x {s})", .{ was, now, ratio, direction }) catch "";
     return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.2}x {s})", .{ was, now, ratio, direction }) catch "";
@@ -2262,7 +2284,7 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
         for ([_]usize{ 0, 1, 4 }) |m| {
             if (m == 1 and !counters.available) continue;
             const before = previousMedian(old, c.label, metric_names[m]) orelse continue;
-            doc.p("{s} {s} {s}", .{ if (first) "" else ";", metricWords(metric_names[m]), changeWords(arena, m, before, c) });
+            doc.p("{s} {s} {s}", .{ if (first) "" else ";", metricWords(metric_names[m]), changeWords(arena, m, before, previousMad(old, c.label, metric_names[m]), c) });
             first = false;
         }
         if (first) doc.raw(" no matching case in the previous run");
@@ -2282,6 +2304,17 @@ fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Wo
         }
         if (grew) doc.raw("\n");
     }
+    // Workloads the earlier state has and this run did not measure.
+    var absent: std.ArrayList(u8) = .empty;
+    if (jsonField(previous, "workloads")) |list| if (list == .array) for (list.array.items) |old| {
+        const name = jsonField(old, "name") orelse continue;
+        if (name != .string) continue;
+        const here = for (workloads) |*w| {
+            if (std.mem.eql(u8, w.name, name.string)) break true;
+        } else false;
+        if (!here) absent.print(arena, "{s}{s}", .{ if (absent.items.len == 0) "" else ", ", name.string }) catch {};
+    };
+    if (absent.items.len > 0) doc.p("- not measured in this run (kept for later comparisons): {s}\n", .{absent.items});
 }
 
 const AgentContext = struct {
