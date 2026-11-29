@@ -200,7 +200,15 @@ fn fail(message: []const u8) noreturn {
     std.c._exit(2);
 }
 
+/// The option `parseOptions` did not recognise, for the error message.
+var unknown_option: ?[]const u8 = null;
+
 fn failError(err: anyerror) noreturn {
+    if (err == error.UnknownQualityOption) if (unknown_option) |arg| {
+        var buffer: [1024]u8 = undefined;
+        const renamed: []const u8 = if (std.mem.startsWith(u8, arg, "--artifact-dir")) " (run, check and accept write their evidence to --report-dir=DIR)" else "";
+        fail(std.fmt.bufPrint(&buffer, "unknown option {s}{s}; TARGET --help lists the options", .{ arg, renamed }) catch "unknown option");
+    };
     fail(@errorName(err));
 }
 
@@ -895,7 +903,10 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             try exploration_args.append(allocator, arg);
         } else if (std.mem.eql(u8, arg, "--print-final-stats")) {
             // The exploration worker always records final counters.
-        } else if (std.mem.startsWith(u8, arg, "-")) return error.UnknownQualityOption else try positional.append(allocator, arg);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            unknown_option = arg;
+            return error.UnknownQualityOption;
+        } else try positional.append(allocator, arg);
     }
     if (time) |seconds| {
         options.campaign_deadline_ms = if (seconds == 0) null else try std.math.add(u64, try std.math.mul(u64, seconds, 1000), try std.math.add(u64, options.timeout_ms, 5000));

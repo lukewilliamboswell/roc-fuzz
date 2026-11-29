@@ -1057,6 +1057,22 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (requested == null) {
         if (getenv("ROC_STAR_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
     }
+    // A suite of one property and some Bench workloads selects the property:
+    // the workloads are measured with `bench`, never checked.
+    if (requested == null and count > 1) {
+        var only: ?u64 = null;
+        var properties: usize = 0;
+        for (0..@intCast(count)) |index| {
+            if (benchKind(@intCast(index)) != null) continue;
+            properties += 1;
+            only = @intCast(index);
+        }
+        if (properties == 1) {
+            const name = abi.roc_star_name(heldTarget(), only.?);
+            defer name.decref(&roc_host);
+            requested = std.heap.c_allocator.dupe(u8, name.asSlice()) catch null;
+        }
+    }
     if (requested == null and count > 1) {
         if (output == 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "--help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "-h"))) {
             writeOut("Select a property with --target=NAME, then use its normal runner commands.\n");
@@ -1109,6 +1125,15 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
         if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
     }
     quality.setPerformanceArguments(perf.forwardedArguments());
+    // `TARGET run --help` and the like: the commands share one help.
+    const raw_command = argc.* >= 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "raw") or std.mem.startsWith(u8, std.mem.span(argv.*[1]), "__"));
+    if (!raw_command) for (2..@as(usize, @intCast(argc.*))) |i| {
+        const arg = std.mem.span(argv.*[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printHelp();
+            std.c._exit(0);
+        }
+    };
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.

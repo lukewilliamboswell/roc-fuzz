@@ -227,7 +227,9 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
             o.max_time_s = parseSeconds(arg, "--time=");
             time_given = true;
         } else if (std.mem.startsWith(u8, arg, "--min-time=")) {
-            o.min_time_s = parseSeconds(arg, "--min-time=");
+            // 0 is allowed: stop as soon as there are --min-runs runs.
+            o.min_time_s = std.fmt.parseFloat(f64, arg[11..]) catch fail("invalid --min-time={s}", .{arg[11..]});
+            if (!(o.min_time_s >= 0)) fail("--min-time must not be negative", .{});
         } else if (std.mem.startsWith(u8, arg, "--min-runs=")) {
             o.min_runs = std.fmt.parseInt(u64, arg[11..], 10) catch fail("invalid --min-runs: {s}", .{arg[11..]});
             if (o.min_runs == 0) fail("--min-runs must be positive", .{});
@@ -1313,13 +1315,15 @@ fn callPath(arena: std.mem.Allocator, table: *const model.Table, weights: []cons
     var path: std.ArrayList([]const u8) = .empty;
     for (st[0..at]) |fid| {
         const f = frames[fid];
-        if (!(f.kind == .roc or f.kind == .builtin) or f.instrumentation or isHarness(f.name, f.module) or isLambda(f.name)) continue;
+        // Closures have no name of their own (`Module:LINE#hash`,
+        // `<roc-generated>#hash`): the path names the functions around them.
+        if (!(f.kind == .roc or f.kind == .builtin) or f.instrumentation or isHarness(f.name, f.module) or std.mem.indexOfScalar(u8, f.name, '#') != null) continue;
         const name = if (std.mem.startsWith(u8, f.name, "Builtin.")) f.name["Builtin.".len..] else f.name;
         if (path.items.len > 0 and std.mem.eql(u8, path.items[path.items.len - 1], name)) continue;
         if (std.mem.eql(u8, f.name, r.name) and std.mem.eql(u8, f.module, r.module)) continue;
         try path.append(arena, name);
     }
-    return path.items;
+    return agent.capPath(arena, try agent.collapseCycles(arena, path.items));
 }
 
 /// The functions that carry a cost's growth: the app functions (else the
@@ -2586,9 +2590,9 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         if (std.mem.startsWith(u8, s.text, "app ") or std.mem.startsWith(u8, s.text, "app[")) app_source = s.path;
     };
     if (app_source) |path| {
-        const build = std.fmt.allocPrint(arena, "roc build {s} {s} --output={s}", .{ if (session.instrumented) "--fuzz" else "--debug", agent.shellWord(arena, path), agent.shellWord(arena, ctx.executable) }) catch "";
-        doc.command("rebuild after a change", build);
-    } else doc.p("- rebuild after a change: `roc build --debug APP.roc --output={s}`\n", .{agent.shellWord(arena, ctx.executable)});
+        const build = std.fmt.allocPrint(arena, "roc build {s} {s} --output={s}", .{ if (session.instrumented) "--fuzz --debug" else "--debug", agent.shellWord(arena, path), agent.shellWord(arena, agent.freshPath(arena, ctx.executable)) }) catch "";
+        doc.command("rebuild after a change, to a fresh path (macOS can kill a binary replaced in place)", build);
+    } else doc.p("- rebuild after a change, to a fresh path (macOS can kill a binary replaced in place): `roc build --debug APP.roc --output={s}`\n", .{agent.shellWord(arena, agent.freshPath(arena, ctx.executable))});
     doc.command("re-run every workload", benchCommand(arena, ctx, null));
     doc.p("- full report: `{s}` (format {s}; per-case runs, profiles, stacks, sources); folded stacks: `{s}/`\n", .{ ctx.json_path, schema, ctx.folded_dir });
     doc.emit();
@@ -2753,6 +2757,11 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             if (tty) {
                 var b: [256]u8 = undefined;
                 writeFd(1, std.fmt.bufPrint(&b, "\r  running {s} / {s} ...\x1b[K", .{ w.name, c.label }) catch "");
+            } else if (agent.enabled and c == &w.cases[0]) {
+                // Agent mode keeps stdout for the report; a line per workload
+                // on stderr shows the run is alive.
+                var b: [512]u8 = undefined;
+                writeFd(2, std.fmt.bufPrint(&b, "bench: measuring {s} ({d} case{s})\n", .{ w.name, w.cases.len, if (w.cases.len == 1) "" else "s" }) catch "");
             }
             runCase(arena, gpa, &raw, w, c, &o);
         }

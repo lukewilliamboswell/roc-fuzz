@@ -173,6 +173,11 @@ Please report what you find.
 2. Move the names listed under `Star` and rename the `Model` and `Solve`
    vocabulary.
 3. Move `.roc-fuzz/` to `.roc-star/` and rename `ROC_FUZZ_*` variables.
+   Coming from an older roc-fuzz release, also check that you give every `Fuzz.target_with`
+   an `examples` field (`examples: []` for none), declare `parser_for : _`
+   and `encoder_for : _` on a nominal input type, and replace
+   `--artifact-dir=DIR` with `--report-dir=DIR` for `run`, `check` and
+   `accept`.
 4. Rebuild every executable, then rerun `accept` after reviewing allocations.
 
 This candidate was built and tested with Roc nightly-2026-11-27-f79ae91 and

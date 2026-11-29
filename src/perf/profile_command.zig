@@ -923,7 +923,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if (agent.enabled and !options.serve) {
         var arguments: std.ArrayList([]const u8) = .empty;
         for (2..argc) |i| arguments.append(arena, std.mem.span(argv[i])) catch {};
-        report.printAgentSummary(json, .{ .executable = std.mem.span(argv[0]), .arguments = arguments.items, .json_path = path });
+        report.printAgentSummary(json, .{ .executable = std.mem.span(argv[0]), .arguments = arguments.items, .json_path = path, .target = host.target_name });
         std.c._exit(0);
     }
     report.printSummary(json);

@@ -774,6 +774,8 @@ pub const AgentInfo = struct {
     executable: []const u8,
     /// The arguments after `profile`, to repeat.
     arguments: []const []const u8,
+    /// The selected property, which the re-run must select again.
+    target: []const u8 = "",
     json_path: []const u8,
 };
 
@@ -1007,7 +1009,9 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
 
     out.raw("\n## Next commands\n");
     var rerun: std.ArrayList(u8) = .empty;
-    try rerun.print(arena, "{s} profile", .{agent.shellWord(arena, info.executable)});
+    try rerun.print(arena, "{s}", .{agent.shellWord(arena, info.executable)});
+    if (info.target.len > 0) try rerun.print(arena, " {s}", .{agent.targetWord(arena, info.target)});
+    try rerun.appendSlice(arena, " profile");
     for (info.arguments) |a| try rerun.print(arena, " {s}", .{agent.shellWord(arena, a)});
     try rerun.appendSlice(arena, " --agent");
     var app: []const u8 = "APP.roc";
@@ -1018,8 +1022,11 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
             if (std.mem.startsWith(u8, text, "app ")) app = string(entry.value_ptr.*) orelse app;
         }
     };
-    out.print("- rebuild after a change: `roc build {s} {s} --output={s}`\n", .{ if (instrumented) "--fuzz" else "--debug", agent.shellWord(arena, app), agent.shellWord(arena, info.executable) });
-    out.print("- re-run: `{s}`\n", .{rerun.items});
+    // A fresh path: macOS can kill a process whose binary was replaced in
+    // place while the old one is cached.
+    const fresh = agent.freshPath(arena, info.executable);
+    out.print("- rebuild after a change, to a fresh path: `roc build {s} {s} --output={s}`\n", .{ if (instrumented) "--fuzz --debug" else "--debug", agent.shellWord(arena, app), agent.shellWord(arena, fresh) });
+    out.print("- re-run: `{s}` (with the new path after a rebuild)\n", .{rerun.items});
     out.print("- full report: `{s}` (format roc-star-profile/0; frames, stacks, per-input metrics, sources)\n", .{info.json_path});
 }
 
