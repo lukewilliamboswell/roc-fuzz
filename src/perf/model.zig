@@ -285,13 +285,15 @@ pub const Table = struct {
         return self.builder.stacks.items;
     }
 
-    /// The declaration line of a Roc function, 0 when unknown.
+    /// The declaration line of a Roc function from its debug info
+    /// (`DW_AT_decl_line`), also for a function that exists only inlined;
+    /// 0 when unknown.
     pub fn declLine(self: *const Table, name: []const u8, module: []const u8) u32 {
         const sym = self.builder.symbolizer orelse return 0;
         for (sym.functions()) |f| {
             if (f.decl_line != 0 and std.mem.eql(u8, f.name, name) and std.mem.eql(u8, f.module, module)) return f.decl_line;
         }
-        return 0;
+        return sym.declLine(name, module);
     }
 
     pub fn frameKind(f: FrameKey) []const u8 {

@@ -252,6 +252,27 @@ pub fn enclosingDefinition(text: []const u8, line: u32) ?[]const u8 {
     return best;
 }
 
+/// The last line at or above `below` that defines `name` (`name = ...`).
+pub fn definitionLine(text: []const u8, name: []const u8, below: u32) ?u32 {
+    var best: ?u32 = null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var n: u32 = 1;
+    while (it.next()) |raw_line| : (n += 1) {
+        if (n > below) break;
+        const l = std.mem.trimStart(u8, raw_line, " \t");
+        if (!std.mem.startsWith(u8, l, name)) continue;
+        const rest = std.mem.trimStart(u8, l[name.len..], " \t");
+        if (rest.len > 0 and rest[0] == '=' and (rest.len == 1 or rest[1] != '=')) best = n;
+    }
+    return best;
+}
+
+test "definition line of an inlined function" {
+    const text = "x = 1\n\nscan : U64 -> U64\nscan = |n|\n\tn + 1\n";
+    try std.testing.expectEqual(@as(?u32, 4), definitionLine(text, "scan", 5));
+    try std.testing.expectEqual(@as(?u32, null), definitionLine(text, "scan", 3));
+}
+
 /// The record field a closure on this line is the value of, as in
 /// `run: |n| ...`, if any.
 pub fn closureField(line_text: []const u8) ?[]const u8 {

@@ -162,6 +162,16 @@ pub const Symbolizer = struct {
         return self.functions_slid;
     }
 
+    /// The `DW_AT_decl_line` of the function displayed as `name` in
+    /// `module`, whether it has an out-of-line body or exists only inlined;
+    /// 0 when the debug info gives none.
+    pub fn declLine(self: *const Symbolizer, name: []const u8, module: []const u8) u32 {
+        for (self.dwarf.funcs) |f| {
+            if (f.decl_line != 0 and std.mem.eql(u8, f.display, name) and std.mem.eql(u8, f.module, module)) return f.decl_line;
+        }
+        return 0;
+    }
+
     /// Line-table rows for Roc code, sorted by address (for line coverage).
     /// A row covers [pc, next row's pc); rows with line 0 mark compiler
     /// generated code with no source line.
