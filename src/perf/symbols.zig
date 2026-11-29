@@ -1806,32 +1806,42 @@ const Builder = struct {
         // module and first line of their own code: "Fuzz:~443#b3bd50" ("~":
         // the line is inferred). Evidence: the line row at each segment where
         // the function is innermost, and the call sites of functions inlined
-        // into it (call_file/call_line lie in the caller's body). The module
-        // with the most evidence wins; "<roc-generated>" and line 0 only
-        // count when nothing else exists.
+        // into it (call_file/call_line lie in the caller's body). The row at
+        // the function's entry is its own code, so its module wins; else the
+        // module with the most evidence. Code inlined without an inline
+        // record carries its own module's rows, and a closure of
+        // BenchSolver that inlines Solver code would otherwise be named after
+        // Solver. "<roc-generated>" and line 0 only count when nothing else
+        // exists.
         const Evidence = struct { count: u32 = 0, min_line: u32 = 0 };
         const EvKey = struct { func: u32, module: usize, len: usize };
         var evidence: std.AutoHashMapUnmanaged(EvKey, Evidence) = .empty;
         const addEvidence = struct {
-            fn add(gpa: Allocator, ev: *std.AutoHashMapUnmanaged(EvKey, Evidence), fs: []const ResolvedFunc, fi: u32, module: []const u8, line: u32) !void {
+            fn add(gpa: Allocator, ev: *std.AutoHashMapUnmanaged(EvKey, Evidence), fs: []const ResolvedFunc, fi: u32, module: []const u8, line: u32, entry: bool) !void {
                 if (!fs[fi].anonymous or module.len == 0) return;
                 const gop = try ev.getOrPut(gpa, .{ .func = fi, .module = @intFromPtr(module.ptr), .len = module.len });
                 if (!gop.found_existing) gop.value_ptr.* = .{};
-                const weight: u32 = if (std.mem.eql(u8, module, "<roc-generated>")) 1 else if (line == 0) 2 else 1000;
+                const weight: u32 = if (std.mem.eql(u8, module, "<roc-generated>")) 1 else if (line == 0) 2 else if (entry) 1 << 30 else 1000;
                 gop.value_ptr.count += weight;
                 if (line != 0 and (gop.value_ptr.min_line == 0 or line < gop.value_ptr.min_line)) gop.value_ptr.min_line = line;
             }
         }.add;
         {
             var tmp: DwarfIndex = .{ .rows = b.rows.items };
+            const entered = try a.alloc(bool, funcs.items.len);
+            @memset(entered, false);
             for (bnd, paint) |x, pn| {
                 if (pn == none) continue;
                 const row = tmp.rowAt(x) orelse continue;
-                try addEvidence(a, &evidence, funcs.items, nodes[pn].func, row.module, row.line);
+                const fi = nodes[pn].func;
+                // The lowest address of a function not inlined: its entry.
+                const entry = !nodes[pn].inlined and !entered[fi];
+                if (!nodes[pn].inlined) entered[fi] = true;
+                try addEvidence(a, &evidence, funcs.items, fi, row.module, row.line, entry);
             }
             for (nodes) |n| {
                 if (n.parent == none or !n.inlined) continue;
-                try addEvidence(a, &evidence, funcs.items, nodes[n.parent].func, n.call_module, n.call_line);
+                try addEvidence(a, &evidence, funcs.items, nodes[n.parent].func, n.call_module, n.call_line, false);
             }
             tmp = .{};
         }
