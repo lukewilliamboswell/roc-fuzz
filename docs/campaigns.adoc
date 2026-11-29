@@ -195,7 +195,9 @@ Every report has the same shape:
   `report.json` and its format.
 
 `accept`, `run`, `minimize`, `reduce-corpus` and the performance commands
-`profile`, `bench` and `cost` take the flag too. Commands that already print
+`profile`, `bench` and `cost` take the flag too;
+xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate]
+shows a bench report. Commands that already print
 data, such as `show`, `measure` and `examples`, ignore it.
 
 == Command reference
@@ -214,6 +216,8 @@ data, such as `show`, `measure` and `examples`, ignore it.
 |`TARGET retain INPUT --name NAME --output DIR` |Keep original bytes and print a source declaration.
 |`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing finding within the campaign budget.
 |`TARGET reduce-corpus INPUT OUTPUT` |Retain coverage-relevant inputs in OUTPUT.
+|`TARGET bench [WORKLOAD...] [OPTIONS]` |Measure `Bench` workloads; see xref:performance.adoc#run-a-bench[Run a bench].
+|`TARGET profile [PATH...] [OPTIONS]` |Profile CPU and allocations over examples and saved inputs; see xref:performance.adoc#profile-saved-inputs[Profile saved inputs].
 |`TARGET raw ...` |Advanced libFuzzer controls.
 |===
 

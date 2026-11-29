@@ -1,0 +1,230 @@
+= Measure and profile performance
+
+A fuzz campaign answers "can any input break this property". It is a poor
+guide to cost: its inputs are small and chosen to reach new branches, not to
+load the code. To learn what an operation costs and how that cost grows, write
+a workload that stresses it on purpose and measure that.
+
+* A *workload* runs the code under measurement on an input you build for the
+  purpose, at several sizes or at one. `TARGET bench` measures it.
+* A *profile* shows where the time and memory of a set of saved inputs go.
+  `TARGET profile` takes one over declared examples, a corpus, or a single
+  input such as a saved failure.
+
+Both report retired instructions, time and allocations, attribute them to Roc
+functions and source lines, and write a report you can open in a browser.
+
+== Write a workload
+
+`Bench.workload` takes the sizes to run, a `setup` that builds the input for
+one size, and the `run` to measure:
+
+[source,roc]
+----
+import star.Bench
+import star.Star
+
+target = Star.suite([
+    queue_model,
+    Bench.workload({
+        name: "steady state",
+        sizes: [250, 500, 1000, 2000, 4000, 8000],
+        setup: |n| { queue: prefilled(n), n },
+        run: |input| steady(input.queue, input.n),
+    }),
+    Bench.scenario({
+        name: "parse the sample config",
+        setup: || sample_config,
+        run: |text| parse(text),
+    }),
+])
+----
+
+`setup` is not measured. It runs before every run, so `run` may consume its
+input or update it in place. The result of `run` is handed to the runner, so
+the work that produces it is not optimised away.
+
+Choose sizes that span at least a factor of four, ideally doubling. The growth
+figures come from fitting cost against these numbers, so a size should be the
+quantity the cost depends on: items in a list, bytes of a document, rows of a
+table.
+
+`Bench.scenario` is a workload with one fixed case and no size. Use it for a
+representative job, such as rendering one real document, where the question is
+where the time goes and not how it grows.
+
+`Bench.workload!` and `Bench.scenario!` take effectful `setup!` and `run!`.
+
+A workload is a `Target`, so it sits in the same file and the same
+`Star.suite` as the fuzz and model targets for that code. `check`, `explore`
+and the other correctness commands skip a workload and say so.
+`TARGET --list-targets` marks each one as a `bench workload` or
+`bench scenario`.
+
+== Run a bench
+
+Build without `--fuzz`, and with `--debug` so that costs can be attributed to
+functions and lines:
+
+[source,sh]
+----
+roc build --debug queue.roc --output=queue-bench
+./queue-bench bench
+./queue-bench bench 'steady state'
+----
+
+Coverage instrumentation slows comparisons and counters several-fold and
+unevenly. `bench` runs on a `--fuzz` build and warns that its numbers are
+distorted.
+
+For each case, `bench` warms up and then repeats `setup` and `run` until it has
+at least 10 runs and half a second of them, stopping at three seconds. It
+records every run on its own. It then samples the CPU for that case and takes
+an exact allocation profile of one run. `--time`, `--min-time`, `--min-runs`
+and `--max-runs` change the limits; `TARGET bench --help` lists every option.
+
+[source,text]
+----
+steady state  (workload, 6 cases)
+  case            runs    instructions ±MAD            time ±MAD    allocs       bytes   peak live
+  250             8130        409.1 k ±0.0%       32.38 us ±4.8%      1000    69.8 KiB       527 B
+  1000            1590         1.85 M ±0.0%      152.46 us ±1.4%      4000  1011.7 KiB     2.0 KiB
+  8000             115        30.56 M ±0.0%        2.83 ms ±6.7%    32.0 k    61.3 MiB    15.7 KiB
+  growth: ns n^1.33 super-linear; instructions n^1.24 n log n; allocs n^1.00 linear; alloc_bytes n^1.96 quadratic; peak_live_bytes n^0.99 linear
+  finding: requested bytes grow as n^2.0 (quadratic), faster than instructions (n^1.2 (n log n)); they are requested by the closure in turned (queueBench:27) 50.0% (grows as n^2.0 (quadratic)) and push (queueBench:18) 50.0% (grows as n^2.0 (quadratic)) of the largest case
+  self time (size 8000, 2021 samples): memmove 68.1%, ...
+----
+
+Each row is one case. The figures are medians over the runs, and `±MAD` is the
+median absolute deviation as a share of the median.
+
+Instructions:: Retired instructions of one `run`. They repeat almost exactly
+from run to run, so they are the figure to compare before and after a change.
+Time:: Wall time of one `run`. It varies by a few percent with whatever else
+the machine is doing. A case shorter than a few microseconds is near the
+clock's resolution.
+Allocs, bytes, peak live:: Allocations made, bytes requested, and the most
+bytes live at once during one `run`. They are exact.
+
+=== Read the growth and the findings
+
+`growth` fits each cost against the size as `size^k` and names the shape:
+`n^1.0` is linear and `n^2.0` quadratic. It needs at least three sizes spanning
+a factor of four.
+
+A `finding` names the functions that carry the growth. `bench` works out each
+function's cost in every case, fits that against the size too, and reports the
+functions that explain the increase from the smallest case to the largest, with
+their share of the largest case. Findings are ordered by how far the growth is
+from linear and how much of it the named functions explain.
+
+In the output above, time and instructions grow only a little faster than
+linear, but requested bytes grow as the square of the size: two functions each
+copy a whole list at every step. A cost that grows faster in bytes than in
+allocations is a sign of this.
+
+`self time` lists where the samples of the largest case landed, including
+builtins and the allocator. Time in `memmove` or `memcpy` is time spent copying.
+
+=== Open the report
+
+`bench` writes its results under `.roc-star/bench`, or the directory given
+with `--output`:
+
+`bench.app.html`:: The report as one file that opens from disk. Its first page
+has a card for each workload with its leading finding. A workload's page shows
+cost against size, the functions ordered by growth, a flame graph for each
+case, and the statistics of the runs. `--serve` opens it when the bench ends.
+`bench.json`:: Every case, run, profile and stack, in format `roc-star-bench/0`.
+`folded/`:: Folded stacks for each case, for other flame graph tools.
+
+A flame graph shows which functions the samples were in, and through which
+callers. Width is share of samples; the x-axis is not time. Use it after a
+finding to see what the named function was doing: wide boxes under it are the
+callees that cost the most.
+
+The report shows source lines when it can find the `.roc` files. It searches
+below the working directory and the executable's directory; name another place
+with `--source-dir=DIR`.
+
+== Profile saved inputs
+
+`profile` measures the declared examples and any files or directories you
+name:
+
+[source,sh]
+----
+roc build --debug sort.roc --output=sort-profile
+./sort-profile profile corpus/
+./sort-profile profile .roc-star/reports/RUN/failures/crash-HASH
+----
+
+It runs the inputs in a loop for five seconds, or `--time=SECONDS`, and
+reports:
+
+* the Roc functions by share of CPU samples, and the hottest functions of all
+  code by self time;
+* allocation sites by count and by bytes, each at the innermost line of your
+  code on the allocating stack;
+* the costliest inputs, with their instructions, time and allocations;
+* how cost scales with input size across the inputs;
+* on a `--fuzz` build, which edges, lines and functions the inputs reached.
+
+It writes `profile.app.html`, `profile.json` in format `roc-star-profile/0`,
+folded stacks, and `profile.html`, a smaller viewer of the same data, under
+`.roc-star/profile` or `--output`. `--serve` keeps the
+executable running as a local server for the report, where you can profile one
+input again; stop it with Ctrl-C.
+
+Use `profile` to see where a particular input spends its time, such as the
+witness of a performance budget or the slowest input of a corpus. A corpus as a
+whole is a weak workload: most of its inputs are tiny, and its scaling figures
+describe that mix of inputs, not the worst case. Prefer a workload when the
+question is how a cost grows.
+
+A plain `--debug` build gives the truest CPU profile. A `--fuzz` build adds
+coverage, at the price of comparison-tracing callbacks that take a large share
+of the samples; the report marks those frames as instrumentation and offers a
+view without them.
+
+== Let a coding agent iterate
+
+`--agent` prints one compact Markdown report in place of the console output,
+with the same shape as for the correctness commands in
+xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent]:
+
+[source,sh]
+----
+./queue-bench bench --agent
+----
+
+Each finding carries the evidence, the blamed functions with their source
+line and call path, and the command that re-checks that workload alone. A bench
+run with `--agent` also compares itself with the `bench.json` left at the same
+output path by the previous run, so the report after a fix states what changed:
+
+[source,text]
+----
+## Change since the previous run
+- fill then drain at n=8000: time 2.59 ms -> 104.3 us (24.8x less); instructions 30.53 M -> 511.7 k (59.7x less); requested bytes 61.3 MiB -> 23.0 KiB (2728x less)
+  growth: instructions n^1.24 -> n^0.98; requested bytes n^1.97 -> n^1.10
+----
+
+== What the figures can and cannot show
+
+* A growth figure describes the sizes you measured. It says nothing about
+  larger sizes, or about inputs of another shape.
+* A function's growth comes from its share of CPU samples, so a function with
+  few samples has a noisy figure. Raise `--cpu-samples` or `--cpu-time` for a
+  steadier one.
+* Roc inlines heavily. Costs are attributed through inlined calls using debug
+  information, so a build without `--debug` reports addresses, not functions.
+* Closures have no names of their own. The report names one by the definition
+  that contains it, such as "the closure in turned".
+* Time is the figure that matters to a user and the least repeatable. Compare
+  instructions to judge a change, and use time to confirm it.
+
+Retired instructions and cycles are reported on Apple Silicon macOS. On Linux
+the time and allocation figures are reported without them, and stacks are
+walked by frame pointer, which can skip callers in code compiled without frame
+pointers.
