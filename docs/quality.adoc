@@ -41,7 +41,10 @@ a fresh directory under `.roc-star/reports/`.
 
 The directory contains:
 
-* `report.json`, following link:roc-star-ci-report.schema.json[`roc-star-quality/2`];
+* `report.json`, following link:roc-star-ci-report.schema.json[`roc-star-quality/2`]
+  (the version changes when a field is removed or changes meaning; a new
+  optional field, such as `configuration.performance_options`, keeps it, so
+  validate against the schema of the platform that wrote the report);
 * `summary.md` and the combined child `run.log`;
 * original example inputs, worker observations and original trace snapshots;
 * exploration failure artifacts and `original-input.bin` for the last attempted

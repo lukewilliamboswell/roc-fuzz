@@ -669,7 +669,7 @@ fn summarize(arena: Allocator, out: *Out, st: Style, json: []const u8) !void {
             vals[i] = number(field(r, metric)) orelse -1;
         }
         const top = try topIndices(arena, vals, null, 5);
-        out.print("\n{s}Slowest inputs{s} by {s} (of {d})\n", .{ st.bold(), st.reset(), metric, inputs.len });
+        out.print("\n{s}Slowest {d} of {d} inputs{s} by {s}\n", .{ st.bold(), top.len, inputs.len, st.reset(), metric });
         for (top, 0..) |i, rank| {
             const r = inputs[i];
             out.print("  {d}  ", .{rank + 1});

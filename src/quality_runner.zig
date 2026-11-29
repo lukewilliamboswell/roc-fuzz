@@ -172,6 +172,8 @@ pub fn healthObservationReady() void {
 extern "c" fn fileno(*std.c.FILE) c_int;
 extern "c" fn fsync(c_int) c_int;
 extern "c" fn mkstemp([*:0]u8) c_int;
+const umask = std.c.umask;
+const fchmod = std.c.fchmod;
 extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
 extern "c" fn fdopen(c_int, [*:0]const u8) ?*std.c.FILE;
 extern "c" fn fflush(?*std.c.FILE) c_int;
@@ -243,6 +245,10 @@ pub fn atomicWrite(allocator: Allocator, path: []const u8, bytes: []const u8) !v
     const fd = mkstemp(temporary.ptr);
     if (fd < 0) return error.CannotCreateTemporaryFile;
     defer _ = std.c.unlink(temporary.ptr);
+    // mkstemp creates the file 0600; give it the mode a plain create would.
+    const mask = umask(0o022);
+    _ = umask(mask);
+    _ = fchmod(fd, 0o666 & ~mask);
     const file = fdopen(fd, "wb") orelse {
         _ = std.c.close(fd);
         return error.CannotCreateTemporaryFile;
