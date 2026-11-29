@@ -6,17 +6,18 @@
 //! thread that sleeps for the interval and sends SIGPROF to the profiled
 //! thread with `pthread_kill`; that samples wall time on the profiled thread,
 //! which is CPU time here because the workload never blocks.
-//! The handler is async-signal-safe: it reads the interrupted registers from
-//! the signal context and either walks frame records up to the host boundary
-//! (`.frame_pointers`) or copies the raw stack between the interrupted sp and
-//! the host boundary (`.snapshot`, for code without frame-pointer chains;
-//! `unwind.zig` unwinds the copies after the pass). Either way it writes into
-//! a buffer allocated before the timer starts, takes no lock, allocates
-//! nothing and calls nothing that sets errno.
+//! The handler reads the interrupted registers from the signal context and
+//! either walks frame records up to the host boundary (`.frame_pointers`) or
+//! unwinds the live stack with the executable's unwind tables (`.tables`, for
+//! code without frame-pointer chains; see the note on signal safety in
+//! `unwind.zig`). Either way it records only return addresses, so a sample
+//! costs the same whatever the stack's size, into a buffer allocated before
+//! the timer starts; it takes no lock and allocates nothing.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const capture = @import("capture.zig");
+const unwind = @import("unwind.zig");
 
 const native_arch = builtin.cpu.arch;
 
@@ -41,14 +42,22 @@ pub const stack_words = 32;
 pub const Mode = enum { ticker, itimer };
 
 /// What the handler records per sample.
-pub const Capture = enum { frame_pointers, snapshot };
+pub const Capture = enum { frame_pointers, tables };
 
-/// Snapshot record: header (copied words | truncated flag), pc, lr, sp, fp,
-/// then the copied words starting at sp.
-pub const snapshot_header_words = 5;
-pub const header_truncated: usize = 1 << 49;
-/// Largest stack copy per sample; deeper stacks keep the part nearest sp.
-pub const snapshot_cap_bytes = 64 * 1024;
+/// Table-unwound record: header (frames | complete | elided), pc, the stack's
+/// size in bytes, then the return addresses innermost first.
+pub const tables_header_words = 3;
+pub const header_elided: usize = 1 << 50;
+/// Return addresses kept per sample. A deeper stack keeps its innermost and
+/// outermost halves, so its root (and the entry point) stays known.
+pub const max_frames = 1024;
+/// Words reserved per expected sample: room for a whole kept stack, so deep
+/// recursion does not fill the buffer. The buffer is mapped lazily, so only
+/// what the samples use costs memory.
+pub const reserve_words_per_sample = tables_header_words + max_frames;
+
+/// The unwinder the `.tables` handler uses, set by `install`.
+var table_unwinder: ?*unwind.Unwinder = null;
 
 pub const Stats = struct {
     ticks: u64 = 0,
@@ -58,9 +67,14 @@ pub const Stats = struct {
     dropped: u64 = 0,
     incomplete: u64 = 0,
     no_context: u64 = 0,
-    truncated: u64 = 0,
-    copied_bytes: u64 = 0,
+    /// Samples deeper than `max_frames`, whose middle frames are left out.
+    elided: u64 = 0,
+    /// Return addresses recorded.
+    frames: u64 = 0,
     max_stack_bytes: u64 = 0,
+    max_depth: u64 = 0,
+    /// Time spent inside the handler, in `tickerNow` units.
+    handler_ticks: u64 = 0,
 };
 
 var words: []usize = &.{};
@@ -106,8 +120,10 @@ fn handler(_: std.c.SIG, _: *const std.c.siginfo_t, context: ?*anyopaque) callco
         },
         else => return,
     }
-    if (capture_mode == .snapshot) {
-        snapshotSample(pc, lr, sp, fp);
+    if (capture_mode == .tables) {
+        const t0 = tickerNow();
+        tablesSample(pc, lr, sp, fp);
+        stats.handler_ticks += tickerNow() -% t0;
         return;
     }
     const need = 4 + capture.max_depth + stack_words;
@@ -130,43 +146,48 @@ fn handler(_: std.c.SIG, _: *const std.c.siginfo_t, context: ?*anyopaque) callco
     if (!result.complete) stats.incomplete += 1;
 }
 
-fn snapshotSample(pc: usize, lr: usize, sp: usize, fp: usize) void {
+fn tablesSample(pc: usize, lr: usize, sp: usize, fp: usize) void {
+    const u = table_unwinder orelse {
+        stats.dropped += 1;
+        return;
+    };
     const boundary = capture.boundary_fp;
     if (sp & 7 != 0 or sp >= boundary) {
+        stats.incomplete += 1;
         stats.dropped += 1;
         return;
     }
-    const stack_bytes = boundary - sp;
-    const copy_bytes = @min(stack_bytes, snapshot_cap_bytes);
-    const copy_words = copy_bytes / 8;
-    if (used + snapshot_header_words + copy_words > words.len) {
+    if (used + tables_header_words + max_frames > words.len) {
         stats.dropped += 1;
         return;
     }
     const slot = words[used..];
-    const truncated = copy_bytes < stack_bytes;
-    slot[0] = copy_words | (if (truncated) header_truncated else 0);
+    // The boundary's own frame record is the last memory a rule may read.
+    const r = u.unwind(.{ .pc = pc, .sp = sp, .fp = fp, .lr = lr }, .live(sp, boundary + 16), .interrupted, slot[tables_header_words..][0..max_frames]);
+    slot[0] = r.len | (if (r.complete) header_complete else 0) | (if (r.elided > 0) header_elided else 0);
     slot[1] = pc;
-    slot[2] = lr;
-    slot[3] = sp;
-    slot[4] = fp;
-    const source: [*]const usize = @ptrFromInt(sp);
-    @memcpy(slot[snapshot_header_words..][0..copy_words], source[0..copy_words]);
-    used += snapshot_header_words + copy_words;
+    slot[2] = boundary - sp;
+    used += tables_header_words + r.len;
     stats.samples += 1;
-    stats.copied_bytes += copy_bytes;
-    if (stack_bytes > stats.max_stack_bytes) stats.max_stack_bytes = stack_bytes;
-    if (truncated) stats.truncated += 1;
+    stats.frames += r.len;
+    if (!r.complete) stats.incomplete += 1;
+    if (r.elided > 0) stats.elided += 1;
+    stats.max_stack_bytes = @max(stats.max_stack_bytes, boundary - sp);
+    stats.max_depth = @max(stats.max_depth, r.len + r.elided);
 }
 
 /// Allocate room for `max_samples` and install the handler; the timer is not
-/// started yet. A snapshot buffer is reserved at `snapshot_bytes` in total
-/// (the C allocator maps it lazily, so untouched pages cost nothing).
-pub fn install(gpa: std.mem.Allocator, max_samples: usize, requested_capture: Capture, snapshot_bytes: usize) !void {
+/// started yet. `.tables` needs the unwinder it will use (prepared by
+/// `Unwinder.init`). The buffer is reserved for `max_samples` of average
+/// depth (the C allocator maps it lazily, so untouched pages cost nothing);
+/// samples that do not fit are counted as dropped.
+pub fn install(gpa: std.mem.Allocator, max_samples: usize, requested_capture: Capture, unwinder: ?*unwind.Unwinder) !void {
     capture_mode = requested_capture;
+    table_unwinder = unwinder;
+    if (requested_capture == .tables and unwinder == null) return error.NoUnwinder;
     const total_words = switch (requested_capture) {
         .frame_pointers => max_samples * 96 + 4 + capture.max_depth + stack_words,
-        .snapshot => snapshot_bytes / 8 + snapshot_header_words + snapshot_cap_bytes / 8,
+        .tables => @min(max_samples * reserve_words_per_sample, 64 << 20) + tables_header_words + max_frames,
     };
     words = try gpa.alloc(usize, total_words);
     used = 0;
@@ -218,11 +239,31 @@ fn tickerWait(deadline: u64) void {
     }
 }
 
+const TimeConstraintPolicy = extern struct { period: u32, computation: u32, constraint: u32, preemptible: c_int };
+const thread_time_constraint_policy: c_int = 2;
+extern "c" fn mach_thread_self() u32;
+extern "c" fn thread_policy_set(thread: u32, flavor: c_int, info: *anyopaque, count: u32) c_int;
+
+/// Whether the ticker thread got real-time scheduling.
+pub var ticker_realtime: bool = false;
+
+/// Ask macOS to wake the ticker on time. A default thread's sleeps are
+/// coalesced with other timers, which held the rate near 1 kHz whatever
+/// interval was asked for; a time-constraint thread is woken at its
+/// deadline. It computes for microseconds per period, so it costs nothing.
+fn tickerRealtime(step: u64) void {
+    if (!builtin.os.tag.isDarwin()) return;
+    const period: u32 = @intCast(@min(step, std.math.maxInt(u32)));
+    var policy: TimeConstraintPolicy = .{ .period = period, .computation = @max(1, period / 10), .constraint = period, .preemptible = 1 };
+    ticker_realtime = thread_policy_set(mach_thread_self(), thread_time_constraint_policy, &policy, 4) == 0;
+}
+
 fn ticker(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     // Sleep to absolute deadlines so oversleeping does not lower the rate.
     var timebase: MachTimebase = .{ .numer = 1, .denom = 1 };
     if (builtin.os.tag.isDarwin()) _ = mach_timebase_info(&timebase);
     const step = @max(1, ticker_interval_ns * timebase.denom / timebase.numer);
+    tickerRealtime(step);
     // Sleep in slices of at most 10 ms so `stop` never waits out a long
     // interval.
     const slice = @max(1, 10 * std.time.ns_per_ms * timebase.denom / timebase.numer);
@@ -296,30 +337,41 @@ pub fn samples() Iterator {
     return .{};
 }
 
-pub const Snapshot = struct { pc: usize, lr: usize, sp: usize, fp: usize, stack: []const usize, truncated: bool };
+/// A sample unwound by the handler from the unwind tables.
+pub const Unwound = struct { pc: usize, stack_bytes: usize, frames: []const usize, complete: bool, elided: bool };
 
-pub const SnapshotIterator = struct {
+pub const UnwoundIterator = struct {
     index: usize = 0,
-    pub fn next(self: *SnapshotIterator) ?Snapshot {
+    pub fn next(self: *UnwoundIterator) ?Unwound {
         if (self.index >= used) return null;
         const header = words[self.index];
-        const copied = header & 0xFFFF_FFFF;
-        const base = self.index + snapshot_header_words;
-        const s: Snapshot = .{
+        const len = header & 0xFFFF_FFFF;
+        const base = self.index + tables_header_words;
+        const u: Unwound = .{
             .pc = words[self.index + 1],
-            .lr = words[self.index + 2],
-            .sp = words[self.index + 3],
-            .fp = words[self.index + 4],
-            .stack = words[base .. base + copied],
-            .truncated = header & header_truncated != 0,
+            .stack_bytes = words[self.index + 2],
+            .frames = words[base .. base + len],
+            .complete = header & header_complete != 0,
+            .elided = header & header_elided != 0,
         };
-        self.index = base + copied;
-        return s;
+        self.index = base + len;
+        return u;
     }
 };
 
-pub fn snapshots() SnapshotIterator {
+pub fn unwound() UnwoundIterator {
     return .{};
+}
+
+/// Seconds the handler spent, from `stats.handler_ticks`.
+pub fn handlerSeconds() f64 {
+    var ticks: f64 = @floatFromInt(stats.handler_ticks);
+    if (builtin.os.tag.isDarwin()) {
+        var timebase: MachTimebase = .{ .numer = 1, .denom = 1 };
+        _ = mach_timebase_info(&timebase);
+        ticks = ticks * @as(f64, @floatFromInt(timebase.numer)) / @as(f64, @floatFromInt(timebase.denom));
+    }
+    return ticks / 1e9;
 }
 
 test "Linux ticker samples the interrupted thread" {
@@ -333,7 +385,7 @@ test "Linux ticker samples the interrupted thread" {
     capture.boundary_fp = @frameAddress();
     defer capture.boundary_fp = boundary;
 
-    try install(std.testing.allocator, 0, .snapshot, 1024 * 1024);
+    try install(std.testing.allocator, 1000, .frame_pointers, null);
     defer release(std.testing.allocator);
     try start(1000, .ticker);
     enter();
@@ -344,8 +396,60 @@ test "Linux ticker samples the interrupted thread" {
 
     try std.testing.expect(stats.ticks > 0);
     try std.testing.expectEqual(0, stats.no_context);
-    var it = snapshots();
+    var it = samples();
     const sample = it.next() orelse return error.NoSamples;
     try std.testing.expect(sample.pc != 0 and sample.sp < capture.boundary_fp);
     try std.testing.expect(sample.stack.len > 0);
+}
+
+noinline fn spinBoundary(ms: u64) void {
+    capture.boundary_fp = @frameAddress();
+    spinMiddle(ms);
+}
+
+noinline fn spinMiddle(ms: u64) void {
+    spinLeaf(ms);
+    std.mem.doNotOptimizeAway(ms);
+}
+
+noinline fn spinLeaf(ms: u64) void {
+    enter();
+    const deadline = tickerNow() + ms * std.time.ns_per_ms;
+    var x: u64 = 0;
+    while (tickerNow() < deadline) x +%= 1;
+    std.mem.doNotOptimizeAway(x);
+    leave();
+}
+
+test "the tables handler unwinds the live stack to the boundary" {
+    if (builtin.os.tag != .macos or native_arch != .aarch64) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var previous: std.c.Sigaction = undefined;
+    try std.testing.expectEqual(0, std.c.sigaction(.PROF, null, &previous));
+    defer _ = std.c.sigaction(.PROF, &previous, null);
+    const boundary = capture.boundary_fp;
+    defer capture.boundary_fp = boundary;
+
+    var image = try capture.loadImage(gpa);
+    defer gpa.free(image.function_starts);
+    var u = unwind.Unwinder.init(gpa, &image, .{ 0, 0 });
+    defer u.deinit();
+    if (!u.hasTables()) return error.SkipZigTest;
+    u.boundary_fn = u.fdeBounds(@intFromPtr(&spinBoundary)) orelse return error.SkipZigTest;
+    try install(gpa, 2000, .tables, &u);
+    defer release(gpa);
+    try start(200, .ticker);
+    spinBoundary(100);
+    stop();
+
+    try std.testing.expect(stats.samples > 10);
+    var it = unwound();
+    var complete: u64 = 0;
+    while (it.next()) |sample| {
+        if (sample.complete) complete += 1;
+        try std.testing.expect(sample.stack_bytes > 0);
+    }
+    // A sample can land in the clock read outside the executable; nearly
+    // all reach the boundary.
+    try std.testing.expect(complete * 10 >= stats.samples * 9);
 }

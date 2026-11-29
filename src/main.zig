@@ -142,8 +142,8 @@ fn allocImpl(length: usize, alignment: usize, internal: bool) ?*anyopaque {
     const actual_alignment = @max(alignment, @alignOf(usize));
     const header_len = actual_alignment;
     const total = std.math.add(usize, length, header_len) catch return null;
-    var base: ?*anyopaque = null;
-    if (std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
+    var base: ?*anyopaque = large_blocks.take(total, actual_alignment);
+    if (base == null and std.c.posix_memalign(&base, actual_alignment, total) != 0) return null;
     const base_bytes: [*]u8 = @ptrCast(base.?);
     const size_ptr: *usize = @ptrFromInt(@intFromPtr(base_bytes) + header_len - @sizeOf(usize));
     size_ptr.* = metadata;
@@ -204,8 +204,57 @@ fn allocationMetadata(ptr: *anyopaque) usize {
 
 fn deallocImpl(ptr: *anyopaque, alignment: usize) void {
     const header_len = @max(alignment, @alignOf(usize));
-    std.c.free(@ptrFromInt(@intFromPtr(ptr) - header_len));
+    const base: *anyopaque = @ptrFromInt(@intFromPtr(ptr) - header_len);
+    const total = bookkeeping.length(allocationMetadata(ptr)) + header_len;
+    if (large_blocks.keep(base, total, @max(alignment, @alignOf(usize)))) return;
+    std.c.free(base);
 }
+
+/// During `bench`, freed large blocks are kept for the next run of the case
+/// instead of going back to the system. macOS maps a large allocation fresh
+/// on every request and the kernel zeroes its pages on first touch, work
+/// that the instruction counter includes: a 1 MiB `List.repeat` measured
+/// 710 k instructions per run with it, a few thousand without. Bench runs
+/// repeat the same allocations, so a block of the same size class serves
+/// the next run with its pages already resident. Other commands do not use
+/// it.
+const large_blocks = struct {
+    const min_bytes = 64 * 1024;
+    const slots = 16;
+    const max_kept_bytes = 512 * 1024 * 1024;
+    var bases: [slots]?*anyopaque = @splat(null);
+    var sizes: [slots]usize = @splat(0);
+    var aligns: [slots]usize = @splat(0);
+    var kept_bytes: usize = 0;
+
+    fn take(total: usize, alignment: usize) ?*anyopaque {
+        if (!bench_command.armed or total < min_bytes) return null;
+        for (&bases, &sizes, &aligns) |*b, *sz, al| {
+            const block = b.* orelse continue;
+            // Same alignment, and no more than a quarter larger.
+            if (al != alignment or sz.* < total or sz.* > total + total / 4) continue;
+            b.* = null;
+            kept_bytes -= sz.*;
+            // The header records the requested length; the block keeps its
+            // size for when it is kept again.
+            return block;
+        }
+        return null;
+    }
+
+    fn keep(base: *anyopaque, total: usize, alignment: usize) bool {
+        if (!bench_command.armed or total < min_bytes or kept_bytes + total > max_kept_bytes) return false;
+        for (&bases, &sizes, &aligns) |*b, *sz, *al| {
+            if (b.* != null) continue;
+            b.* = base;
+            sz.* = total;
+            al.* = alignment;
+            kept_bytes += total;
+            return true;
+        }
+        return false;
+    }
+};
 
 pub export fn roc_alloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const ptr = allocImpl(length, alignment, false) orelse outOfMemory();
@@ -445,6 +494,14 @@ fn printFailureSuggestions() void {
 
 fn finishRocFailure() noreturn {
     perf.flushWitnesses();
+    if (bench_command.current_case) |name| {
+        // A bench case runs in a process of its own; the bench marks the
+        // case failed and goes on.
+        writeErr("[roc-star bench] the case that failed: ");
+        writeErr(name);
+        writeErr(if (bench_command.measuring) " (in run)\n" else " (in setup)\n");
+        std.c._exit(1);
+    }
     if (profile_command.current_name) |name| {
         writeErr("[roc-star profile] the input that failed: ");
         writeErr(name);
@@ -730,6 +787,11 @@ fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
     const kind = benchKind(selected_target) orelse return;
     const allowed = [_][]const u8{ "examples", "show", "help", "--help", "-h" };
     for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
+    // A command's own help is printed whatever the target.
+    for (2..@as(usize, @intCast(argc))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    }
     // libFuzzer worker protocol and raw flags are never a user's command.
     if (std.mem.startsWith(u8, command, "__") or (std.mem.startsWith(u8, command, "-") and !std.mem.startsWith(u8, command, "--"))) return;
     const name = std.mem.sliceTo(&selected_name, 0);
@@ -1046,6 +1108,28 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (requested == null) {
         if (getenv("ROC_STAR_SELECTED_TARGET")) |inherited| requested = std.mem.span(inherited);
     }
+    // A suite of one property and some Bench workloads selects the property:
+    // the workloads are measured with `bench`, never checked.
+    if (requested == null and count > 1) {
+        var only: ?u64 = null;
+        var properties: usize = 0;
+        for (0..@intCast(count)) |index| {
+            if (benchKind(@intCast(index)) != null) continue;
+            properties += 1;
+            only = @intCast(index);
+        }
+        if (properties == 0 and output >= 2 and !std.mem.startsWith(u8, std.mem.span(argv.*[1]), "-")) {
+            writeOut("nothing to check: every member of this suite is a Bench workload; measure them with ");
+            writeOut(executable_name);
+            writeOut(" bench\n");
+            std.c._exit(0);
+        }
+        if (properties == 1) {
+            const name = abi.roc_star_name(heldTarget(), only.?);
+            defer name.decref(&roc_host);
+            requested = std.heap.c_allocator.dupe(u8, name.asSlice()) catch null;
+        }
+    }
     if (requested == null and count > 1) {
         if (output == 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "--help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "help") or std.mem.eql(u8, std.mem.span(argv.*[1]), "-h"))) {
             writeOut("Select a property with --target=NAME, then use its normal runner commands.\n");
@@ -1098,6 +1182,15 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
         if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
     }
     quality.setPerformanceArguments(perf.forwardedArguments());
+    // `TARGET run --help` and the like: the commands share one help.
+    const raw_command = argc.* >= 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "raw") or std.mem.startsWith(u8, std.mem.span(argv.*[1]), "__"));
+    if (!raw_command) for (2..@as(usize, @intCast(argc.*))) |i| {
+        const arg = std.mem.span(argv.*[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printHelp();
+            std.c._exit(0);
+        }
+    };
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.

@@ -40,8 +40,11 @@ Star := [].{
 		for index in (0.U64).until(combined.count()) {
 			member = combined.get(index) ?? crash "invalid suite inventory"
 			name = member.name()
-			if name.is_empty() or $names.contains(name) {
-				crash "suite target names must be nonempty and unique"
+			if name.is_empty() {
+				crash "suite target ${index.to_str()} has an empty name; every target in a suite needs a name"
+			}
+			if $names.contains(name) {
+				crash "two suite targets are named \"${name}\"; target names in a suite must be unique"
 			}
 			$names = $names.insert(name)
 		}

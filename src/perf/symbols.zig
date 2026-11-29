@@ -148,6 +148,12 @@ pub const Symbolizer = struct {
             if (n > 0) return out[0..n];
         }
         if (findSym(self.syms, addr)) |s| {
+            // Without debug info, unnamed code may be Roc's as well as the
+            // host's: give its address instead.
+            if (!self.hasDebugInfo() and std.mem.startsWith(u8, s.name, "<host code")) {
+                out[0] = .{ .name = self.hexName(addr), .module = "", .line = 0, .kind = .unknown, .inlined = false };
+                return out[0..1];
+            }
             out[0] = .{ .name = s.name, .module = "", .line = 0, .kind = s.kind, .inlined = false };
             return out[0..1];
         }
@@ -160,6 +166,16 @@ pub const Symbolizer = struct {
     /// are not listed; they appear as inlined frames from `resolve`.
     pub fn functions(self: *const Symbolizer) []const Function {
         return self.functions_slid;
+    }
+
+    /// The `DW_AT_decl_line` of the function displayed as `name` in
+    /// `module`, whether it has an out-of-line body or exists only inlined;
+    /// 0 when the debug info gives none.
+    pub fn declLine(self: *const Symbolizer, name: []const u8, module: []const u8) u32 {
+        for (self.dwarf.funcs) |f| {
+            if (f.decl_line != 0 and std.mem.eql(u8, f.display, name) and std.mem.eql(u8, f.module, module)) return f.decl_line;
+        }
+        return 0;
     }
 
     /// Line-table rows for Roc code, sorted by address (for line coverage).
@@ -433,13 +449,13 @@ fn buildSymEntries(a: Allocator, raw: []RawSym, extra_starts: []const u64, code:
                 try out.append(a, .{
                     .start = end,
                     .end = next,
-                    .name = try std.fmt.allocPrint(a, "<unnamed 0x{x} after {s}>", .{ end, prev_name }),
+                    .name = try std.fmt.allocPrint(a, "<host code after {s}: no symbol>", .{prev_name}),
                     .kind = prev_kind,
                 });
             }
         } else {
             const name = if (prev_name.len != 0)
-                try std.fmt.allocPrint(a, "<unnamed 0x{x} after {s}>", .{ start, prev_name })
+                try std.fmt.allocPrint(a, "<host code after {s}: no symbol>", .{prev_name})
             else
                 try std.fmt.allocPrint(a, "<unnamed 0x{x}>", .{start});
             try out.append(a, .{ .start = start, .end = next, .name = name, .kind = prev_kind });
@@ -1643,6 +1659,29 @@ const Builder = struct {
         return .{ .display = display, .linkage = if (linkage.len != 0) linkage else name, .module = module, .decl_line = decl_line, .anonymous = anonymous };
     }
 
+    /// Closures are named `Module:LINE#HASH` after their linkage name, whose
+    /// hash changes with every build. Give them `#1`, `#2`... instead, in
+    /// order of linkage name among those with the same `Module:LINE`, so a
+    /// closure keeps its name across builds when its line does.
+    fn stableClosureNames(a: Allocator, funcs: []ResolvedFunc) !void {
+        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(usize)) = .empty;
+        for (funcs, 0..) |f, i| {
+            const at = std.mem.lastIndexOfScalar(u8, f.display, '#') orelse continue;
+            if (at == 0) continue;
+            const e = try groups.getOrPut(a, f.display[0..at]);
+            if (!e.found_existing) e.value_ptr.* = .empty;
+            try e.value_ptr.append(a, i);
+        }
+        for (groups.keys(), groups.values()) |prefix, members| {
+            std.mem.sort(usize, members.items, funcs, struct {
+                fn less(fs: []ResolvedFunc, x: usize, y: usize) bool {
+                    return std.mem.order(u8, fs[x].linkage, fs[y].linkage) == .lt;
+                }
+            }.less);
+            for (members.items, 1..) |i, ordinal| funcs[i].display = try std.fmt.allocPrint(a, "{s}#{d}", .{ prefix, ordinal });
+        }
+    }
+
     fn finish(b: *Builder) !DwarfIndex {
         const a = b.a;
         // Resolve functions, deduplicated by the DIE they were resolved from.
@@ -1755,6 +1794,8 @@ const Builder = struct {
             else
                 try std.fmt.allocPrint(a, "{s}#{s}", .{ got.module, hash });
         }
+
+        try stableClosureNames(a, funcs.items);
 
         var seg_start: std.ArrayList(u64) = .empty;
         var seg_node: std.ArrayList(u32) = .empty;

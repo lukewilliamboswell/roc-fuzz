@@ -42,14 +42,31 @@ target = Star.suite([
 ])
 ----
 
-`setup` is not measured. It runs before every run, so `run` may consume its
-input or update it in place. The result of `run` is handed to the runner, so
-the work that produces it is not optimised away.
+`setup` is not measured. It builds a fresh input before every run. The runner
+keeps that input alive until the measurement of `run` ends and releases it
+afterwards, so a `run` that only reads a large input is not charged for
+freeing it. `run` therefore shares its input: if it updates the input in
+place, the update copies it first. When updating the input is the operation,
+such as inserting into a prefilled structure, use `Bench.in_place`: its
+`update` owns the input and returns the updated value, which is released
+after the measurement. In `examples/bench/teardown.roc`, setting every element
+of a 16000-element list costs 966.7 k instructions and one 125 KiB copy as a
+`workload`, and 16.2 k instructions with no allocation as `in_place`.
+The result of `run` is handed to the runner and released after the
+measurement, so the work that produces it is not optimised away.
 
 Choose sizes that span at least a factor of four, ideally doubling. The growth
 figures come from fitting cost against these numbers, so a size should be the
 quantity the cost depends on: items in a list, bytes of a document, rows of a
-table.
+table. To try other sizes without a rebuild, pass them on the command line
+(see <<Run a bench>>).
+
+The growth is fitted against the size you give, not against the input's
+bytes. When the input grows faster than the size, as nested indentation does
+(depth n takes about n² bytes), a cost linear in the bytes fits as super-linear
+in n. Make the size the quantity the cost should depend on, for example by
+building an input of n bytes, or read the growth against the bytes the
+`setup` produces.
 
 `Bench.scenario` is a workload with one fixed case and no size. Use it for a
 representative job, such as rendering one real document, where the question is
@@ -80,10 +97,51 @@ unevenly. `bench` runs on a `--fuzz` build and warns that its numbers are
 distorted.
 
 For each case, `bench` warms up and then repeats `setup` and `run` until it has
-at least 10 runs and half a second of them, stopping at three seconds. It
-records every run on its own. It then samples the CPU for that case and takes
-an exact allocation profile of one run. `--time`, `--min-time`, `--min-runs`
-and `--max-runs` change the limits; `TARGET bench --help` lists every option.
+at least 10 runs and half a second of measured time, stopping at three seconds
+of measured time. Only `run` counts towards these limits, so an expensive
+`setup` does not cut the runs short; a case whose setup takes most of the time
+stops at three times the limit in wall time, and the output says so and how
+long setup takes per run. `bench` records every run on its own. It then
+samples the CPU for that case, with the same rule, and takes an exact
+allocation profile of one run. `--time`, `--min-time`, `--min-runs` and
+`--max-runs` change the limits; `TARGET bench --help` lists every option.
+
+Cases run in order of size whatever order `sizes` lists them in, and a size
+listed twice is measured once. Sizes 0 and 1 are measured but left out of the
+growth fit, which works on the logarithm of the size; the output says so, and
+says why when there are too few sizes to fit. A workload with no sizes is
+reported as not measured and the others still run. A run shorter than the
+clock's tick shows as `<42 ns`, and shares are not shown from fewer than 50 CPU
+samples.
+
+`--sizes=A,B,C` runs a sized workload at those sizes instead of the declared
+ones, `--max-size=N` leaves out the declared sizes above N, and `--scale=F`
+multiplies them by F. Each applies to every sized workload the command runs,
+and each workload's output says when its sizes came from the command line.
+`--sizes=NAME=A,B,C` sets the sizes of one workload, and can be given once
+per workload when their sizes mean different things:
+
+[source,sh]
+----
+./queue-bench bench 'steady state' --sizes=500,1000,2000,4000,8000,16000
+----
+
+Each case runs in a process of its own. A case that crashes (a `crash`, a
+failed safety check such as an integer overflow, a stack overflow) or runs out
+of memory is reported as `FAILED` with its message and whether it failed in
+`setup` or in `run`, the other cases and workloads still run, the report is
+written, and `bench` exits with status 1. An inline `expect` does not fail a
+case: `roc build` leaves inline expects out of the executable, with or without
+`--debug`. A case that runs longer than `--timeout=SECONDS` (by default
+ten times what the passes ask for, at least five minutes) or whose process
+holds more than `--memory-limit=MB` (by default half the machine's memory) is
+killed and reported the same way, and a crash by a signal is named, such as a
+stack overflow. `--in-process` runs every case in the `bench` process instead,
+for a debugger; a crash then ends the bench, after a line that names the
+case. Ctrl-C or a TERM stops the case that is running and skips the rest, and
+the report is still written for what was measured. When standard output is
+not a terminal, `bench` prints a line per workload on standard error as it
+goes.
 
 [source,text]
 ----
@@ -92,8 +150,14 @@ steady state  (workload, 6 cases)
   250             8130        409.1 k ±0.0%       32.38 us ±4.8%      1000    69.8 KiB       527 B
   1000            1590         1.85 M ±0.0%      152.46 us ±1.4%      4000  1011.7 KiB     2.0 KiB
   8000             115        30.56 M ±0.0%        2.83 ms ±6.7%    32.0 k    61.3 MiB    15.7 KiB
-  growth: ns n^1.33 super-linear; instructions n^1.24 n log n; allocs n^1.00 linear; alloc_bytes n^1.96 quadratic; peak_live_bytes n^0.99 linear
-  finding: requested bytes grow as n^2.0 (quadratic), faster than instructions (n^1.2 (n log n)); they are requested by the closure in turned (queueBench:27) 50.0% (grows as n^2.0 (quadratic)) and push (queueBench:18) 50.0% (grows as n^2.0 (quadratic)) of the largest case
+  growth (fixed cost + the part that grows with size):
+    time             n^1.32 (super-linear): 2.85 ms growing at n=8000
+    instructions     n^1.38 (super-linear): 30.38 M growing at n=8000
+    allocations      linear: 4.00 per unit of size
+    requested bytes  n^1.99 (quadratic): 61.3 MiB growing at n=8000
+    peak live bytes  linear: 3.00 B per unit of size
+  finding: requested bytes grow as n^1.99 (quadratic): 61.3 MiB growing at n=8000, faster than instructions (n^1.38 (super-linear)); they are requested by the closure in turned (queueBench:27) 50.0% (grows as n^1.98 (quadratic)) and push (queueBench:18) 50.0% (grows as n^1.99 (quadratic)) of the largest case
+  stacks: 100.0% of 12006 CPU samples reach the entry point; 0 dropped, 0 deeper than 1024 frames (middle left out); 10.0 kHz delivered of 10.0 kHz requested (10.0 kHz sent), 0.2 us per sample in the handler
   self time (size 8000, 2021 samples): memmove 68.1%, ...
 ----
 
@@ -102,17 +166,59 @@ median absolute deviation as a share of the median.
 
 Instructions:: Retired instructions of one `run`. They repeat almost exactly
 from run to run, so they are the figure to compare before and after a change.
+On macOS the count includes what the kernel retires for the process, such as
+zeroing fresh memory on first touch. `bench` keeps freed blocks of 64 KiB and
+more for the next run of the same case, so runs after the first reuse pages
+that are already mapped (a 1 MiB `List.repeat` measures 197 k instructions
+±0.0%, against 708 k ±0.2% when each run mapped its memory afresh). When a
+count still varies between runs, the case says so. On Linux the count is user
+space only.
 Time:: Wall time of one `run`. It varies by a few percent with whatever else
 the machine is doing. A case shorter than a few microseconds is near the
 clock's resolution.
 Allocs, bytes, peak live:: Allocations made, bytes requested, and the most
 bytes live at once during one `run`. They are exact.
 
+Every allocation goes through the platform's allocator, which counts and
+tracks it. That bookkeeping is part of the measured instructions and time, so
+a workload that allocates often costs a little more here than in an
+application built on another platform.
+
 === Read the growth and the findings
 
-`growth` fits each cost against the size as `size^k` and names the shape:
-`n^1.0` is linear and `n^2.0` quadratic. It needs at least three sizes spanning
-a factor of four.
+`growth` splits each cost into a fixed part, paid whatever the size, and a
+part that grows with the size, and names the shape of the growing part:
+constant, log n, linear, n log n, quadratic or cubic. "linear: 10.5 M fixed +
+510 k per unit of size" is a cost of 10.5 M at size 0 plus 510 k for each unit.
+For another shape it gives the growing part at the largest size. It needs at
+least three sizes spanning a factor of four.
+
+The shape is the simplest that fits the measurements about as well as the
+best `fixed + c * n^k`, allowing for each case's noise. When the sizes cannot
+tell two shapes apart, `growth` says "between linear and n log n" instead of
+choosing; add sizes or widen their range to settle it. A cost that fits none
+of the shapes is given as `n^k` with the class it is closest to, as in
+"n^1.38 (super-linear)" or "n^1.99 (quadratic)". The fixed and growing parts
+printed add up to the largest measurement; when the fitted shape misses that
+measurement by more than 5%, the line says by how much. A cost that grows faster than
+any power up to n^4 is fitted as an exponential, "exponential: about 1.62x per
+unit of size" for a naive Fibonacci, or reported as "faster than any fitted
+polynomial (at least n^4)"; a cost that rises and falls between sizes, as a
+search over random instances can, is "irregular". A cost that grows severalfold
+is never called constant. A cost that
+does most of its changing between two neighbouring sizes, and fits no shape,
+is reported as "a step between n=128 and n=256": look for a limit or a change
+of method there, not for a growth class.
+
+No shape is given for a metric whose runs vary by more than 10% (the median
+over the cases), and none for time when the machine looked busy: when times of
+the same case vary that much, or the sampler's signals arrived coalesced
+because the measured thread waited for a CPU, `bench` prints a warning, and
+instructions and allocations are still exact. When time and instructions
+disagree about the growth, a note says so; findings use instructions. The JSON report
+also keeps `exponent`, the slope of cost against size on log-log axes over the
+measured sizes: with a large fixed part it is well below the growing part's
+exponent.
 
 A `finding` names the functions that carry the growth. `bench` works out each
 function's cost in every case, fits that against the size too, and reports the
@@ -124,6 +230,24 @@ In the output above, time and instructions grow only a little faster than
 linear, but requested bytes grow as the square of the size: two functions each
 copy a whole list at every step. A cost that grows faster in bytes than in
 allocations is a sign of this.
+
+Other findings do not depend on growth. At the largest case, `bench` reports
+bytes copied to make a list unique before an update in place (a list built
+from a constant, such as a top-level `List.repeat`, is static data and its
+first update copies all of it), bytes moved by reallocation (a list that grows
+by appending, or loses its capacity), and bytes requested far beyond the peak
+live. Each names the allocation sites, ranked by bytes, and the
+`allocation sites` line lists the largest ones for every workload.
+
+`stacks` says how far the function shares can be trusted. A sample is
+attributed to every function on its stack, so a stack that stops short of the
+workload's entry point loses all the callers above where it stopped. The line
+gives the share of CPU samples whose stack reaches the entry point (and the
+case with the fewest), the samples dropped or too deep to keep whole, and how
+many samples per second were taken against the rate asked for. When fewer than
+98% of the samples reach the entry point, the findings say their shares are
+lower bounds; below 80% they name no functions. The same figures are in
+`bench.json` per case (`unwind`) and per workload (`stacks`).
 
 `self time` lists where the samples of the largest case landed, including
 builtins and the allocator. Time in `memmove` or `memcpy` is time spent copying.
@@ -138,7 +262,12 @@ has a card for each workload with its leading finding. A workload's page shows
 cost against size, the functions ordered by growth, a flame graph for each
 case, and the statistics of the runs.
 `bench.json`:: Every case, run, profile and stack, in format `roc-star-bench/0`.
-`folded/`:: Folded stacks for each case, for other flame graph tools.
+`folded/`:: Folded stacks for each case, for other flame graph tools, named
+`WORKLOAD.CASE.PROFILE.folded` with every byte other than a letter, digit, `-`
+or `_` written as `%XX`.
+`bench-summary.json`:: Each workload's medians and growth from the last run
+that measured it, which the next `--agent` run compares against. A run of
+some workloads keeps the entries of the others.
 
 A flame graph shows which functions the samples were in, and through which
 callers. Width is share of samples; the x-axis is not time. Use it after a
@@ -231,14 +360,23 @@ xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a cod
 
 Each finding carries the evidence, the blamed functions with their source
 line and call path, and the command that re-checks that workload alone. A bench
-run with `--agent` also compares itself with the `bench.json` left at the same
-output path by the previous run, so the report after a fix states what changed:
+run with `--agent` also compares each workload with its last measurement at
+the same output path (kept in `bench-summary.json`), so the report after a fix
+states what changed. Re-running one workload does not lose the others'
+measurements. When there is nothing to compare with, the section says why.
+Each value carries its spread, and the comparison is made at the largest size
+both runs measured, for time, instructions, allocations, requested bytes and
+peak live bytes. A difference smaller than three combined standard errors of
+the two medians (or 1%, or 70 instructions) is reported as within noise, and
+time is not compared when the machine looked busy. Workloads the
+earlier state has and this run did not measure are listed.
 
 [source,text]
 ----
 ## Change since the previous run
+compared with the bench-summary.json the previous run left here (plain build then)
 - fill then drain at n=8000: time 2.59 ms -> 104.3 us (24.8x less); instructions 30.53 M -> 511.7 k (59.7x less); requested bytes 61.3 MiB -> 23.0 KiB (2728x less)
-  growth: instructions n^1.24 -> n^0.98; requested bytes n^1.97 -> n^1.10
+  growth over these sizes: instructions n^1.24 -> n^0.98 (n^1.38 (super-linear) -> linear); requested bytes n^1.97 -> n^1.10 (quadratic -> linear)
 ----
 
 == What the figures can and cannot show
@@ -251,9 +389,30 @@ output path by the previous run, so the report after a fix states what changed:
 * Roc inlines heavily. Costs are attributed through inlined calls using debug
   information, so a build without `--debug` reports addresses, not functions.
 * Closures have no names of their own. The report names one by the definition
-  that contains it, such as "the closure in turned".
+  that contains it, such as "the closure in turned", and the raw frames name
+  it `Module:LINE#N`, numbering the closures of one line; a closure keeps its
+  name across builds while its line does. `~` before the line means the line
+  was inferred from the closure's code.
+* A source excerpt comes from the file the report names, found below the
+  working directory, the executable's directory, `--source-dir` and Roc's
+  package cache (`$ROC_CACHE_DIR/packages`, else `~/.cache/roc/packages`). A
+  file with the module's name whose lines do not match the debug info
+  (another copy of the source), or that changed after the executable was
+  built, is not used, and the report says which file and why.
+* A function's line is its definition. For a function that exists only
+  inlined, the line comes from the source when it is found; otherwise the
+  report gives the first line of its code, marked "near".
+* The sampler asks for a sample every `--interval-us`. On a busy machine the
+  workload's thread is sometimes off the CPU, and the samples asked for while
+  it waits arrive as one, so fewer are taken; the `stacks` line gives both
+  rates. Shares stay unbiased, only noisier.
 * Time is the figure that matters to a user and the least repeatable. Compare
   instructions to judge a change, and use time to confirm it.
+* A run includes the runner's entry into the measured region and its return,
+  a few dozen instructions: a `run` that only reads a field measures 66. Treat
+  that as the floor, not as the operation. Within a few ticks of the clock a
+  time is shown as the mean of the runs (`~28 ns (mean)`), and time is not
+  fitted when every case takes under a microsecond.
 
 Retired instructions and cycles are available on Apple Silicon macOS and on
 Linux x86-64 when the kernel permits access to hardware perf events. Linux

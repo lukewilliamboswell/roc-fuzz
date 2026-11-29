@@ -285,13 +285,15 @@ pub const Table = struct {
         return self.builder.stacks.items;
     }
 
-    /// The declaration line of a Roc function, 0 when unknown.
+    /// The declaration line of a Roc function from its debug info
+    /// (`DW_AT_decl_line`), also for a function that exists only inlined;
+    /// 0 when unknown.
     pub fn declLine(self: *const Table, name: []const u8, module: []const u8) u32 {
         const sym = self.builder.symbolizer orelse return 0;
         for (sym.functions()) |f| {
             if (f.decl_line != 0 and std.mem.eql(u8, f.name, name) and std.mem.eql(u8, f.module, module)) return f.decl_line;
         }
-        return 0;
+        return sym.declLine(name, module);
     }
 
     pub fn frameKind(f: FrameKey) []const u8 {
@@ -324,7 +326,8 @@ pub const Table = struct {
         var modules: std.ArrayList([]const u8) = .empty;
         for (self.builder.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
         const hints: []const symbols.Function = if (self.builder.symbolizer) |s| s.functions() else &.{};
-        self.located = try locateSources(arena, source_dirs, executable, modules.items, hints);
+        const rows: []const symbols.LineRow = if (self.builder.symbolizer) |s| s.lineRows() else &.{};
+        self.located = try locateSources(arena, source_dirs, executable, modules.items, hints, rows);
         return &self.located.?;
     }
 
@@ -655,7 +658,8 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
         for (b.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
         for (line_hits.items) |l| if (l.module.len > 0 and symbols.kindForModule(l.module) != .builtin) try modules.append(arena, l.module);
         const hints: []const symbols.Function = if (symbolizer) |sym| sym.functions() else &.{};
-        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints);
+        const rows: []const symbols.LineRow = if (symbolizer) |sym| sym.lineRows() else &.{};
+        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints, rows);
         try writeSourceMap(&j, &located);
     }
 
@@ -685,6 +689,15 @@ pub const Source = struct { path: []const u8, text: []const u8 };
 pub const SourceMap = std.StringArrayHashMapUnmanaged(Source);
 
 fn writeSourceMap(j: *std.json.Stringify, located: *const SourceMap) !void {
+    if (mismatched.count() > 0) {
+        try j.objectField("source_mismatches");
+        try j.beginObject();
+        for (mismatched.keys(), mismatched.values()) |module, path| {
+            try j.objectField(module);
+            try j.write(path);
+        }
+        try j.endObject();
+    }
     if (located.count() == 0) return;
     try j.objectField("sources");
     try j.beginObject();
@@ -722,7 +735,26 @@ fn skippedDirectory(name: []const u8) bool {
 /// `main.roc`, and so does the platform. The file whose lines declare the
 /// most of the module's functions at their debug-info lines wins, the first
 /// found on a tie.
-pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function) !SourceMap {
+/// Why no file was used for a module that had candidates, by module: the
+/// reports say an excerpt was refused, which file and why.
+pub var mismatched: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+
+/// Seconds since the epoch of a file's last change, 0 when unknown.
+fn modified(path: []const u8) i128 {
+    const st = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return 0;
+    return st.mtime.nanoseconds;
+}
+
+/// Where Roc keeps downloaded packages: `$ROC_CACHE_DIR/packages`, else
+/// `$XDG_CACHE_HOME/roc/packages`, else `~/.cache/roc/packages`.
+fn packageCache(arena: std.mem.Allocator) ?[]const u8 {
+    if (std.c.getenv("ROC_CACHE_DIR")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), "packages" }) catch null;
+    if (std.c.getenv("XDG_CACHE_HOME")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), "roc", "packages" }) catch null;
+    if (std.c.getenv("HOME")) |d| return std.fs.path.join(arena, &.{ std.mem.span(d), ".cache", "roc", "packages" }) catch null;
+    return null;
+}
+
+pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function, rows: []const symbols.LineRow) !SourceMap {
     var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
     for (modules) |m| {
         const e = try wanted.getOrPut(arena, m);
@@ -735,6 +767,9 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
     try roots.appendSlice(arena, extra);
     try roots.append(arena, ".");
     try roots.append(arena, std.fs.path.dirname(executable) orelse ".");
+    // Dependencies' sources are in Roc's package cache; the line-table check
+    // below keeps a same-named module of another package out.
+    if (packageCache(arena)) |cache| try roots.append(arena, cache);
     const Pending = struct { path: []const u8, depth: usize };
     var queue: std.ArrayList(Pending) = .empty;
     var visited: std.StringHashMapUnmanaged(void) = .empty;
@@ -768,17 +803,71 @@ pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, execut
     for (wanted.keys(), wanted.values()) |module, candidates| {
         var best: ?Source = null;
         var best_score: usize = 0;
+        var refused: ?[]const u8 = null;
+        const built = if (executable.len > 0) modified(executable) else 0;
         for (candidates.items) |path| {
             const text = readSource(arena, path) orelse continue;
+            // A copy of the source that is not what was compiled puts the
+            // code's lines on blank lines, comments or past the end.
+            if (!linesMatch(text, module, rows)) {
+                refused = try std.fmt.allocPrint(arena, "{s} has the module's name, but its lines do not match the debug info (another copy of the source, or edited since the build)", .{path});
+                continue;
+            }
+            // Edited after the build: its lines may have moved.
+            if (built != 0 and modified(path) > built) {
+                refused = try std.fmt.allocPrint(arena, "{s} changed after this executable was built; rebuild for excerpts that match", .{path});
+                continue;
+            }
             const score = declarationMatches(text, module, hints);
             if (best == null or score > best_score) {
                 best = .{ .path = path, .text = text };
                 best_score = score;
             }
         }
-        if (best) |found| try result.put(arena, module, found);
+        if (best) |found| try result.put(arena, module, found) else if (refused) |why| try mismatched.put(std.heap.c_allocator, module, try std.heap.c_allocator.dupe(u8, why));
     }
     return result;
+}
+
+/// Whether the lines the line table gives for `module`'s code are lines of
+/// code in `text`: no more than a tenth of them blank, comments or past the
+/// end. Too few lines to tell count as a match.
+fn linesMatch(text: []const u8, module: []const u8, rows: []const symbols.LineRow) bool {
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(std.heap.c_allocator);
+    starts.append(std.heap.c_allocator, 0) catch return true;
+    for (text, 0..) |c, i| if (c == '\n') starts.append(std.heap.c_allocator, i + 1) catch return true;
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(std.heap.c_allocator);
+    var checked: usize = 0;
+    var off: usize = 0;
+    for (rows) |r| {
+        if (r.line == 0 or !std.mem.eql(u8, r.module, module)) continue;
+        if ((seen.getOrPut(std.heap.c_allocator, r.line) catch return true).found_existing) continue;
+        checked += 1;
+        if (r.line > starts.items.len) {
+            off += 1;
+            continue;
+        }
+        const start = starts.items[r.line - 1];
+        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[start..end], " \t\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "#")) off += 1;
+    }
+    return checked < 20 or off * 10 <= checked;
+}
+
+test "line-table lines tell the compiled file from another copy" {
+    var rows: [30]symbols.LineRow = undefined;
+    for (&rows, 0..) |*r, i| r.* = .{ .pc = i, .module = "M", .line = @intCast(i + 1) };
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(std.testing.allocator);
+    for (0..30) |i| try code.print(std.testing.allocator, "x{d} = {d}\n", .{ i, i });
+    try std.testing.expect(linesMatch(code.items, "M", &rows));
+    var other: std.ArrayList(u8) = .empty;
+    defer other.deinit(std.testing.allocator);
+    for (0..30) |i| try other.appendSlice(std.testing.allocator, if (i % 3 == 0) "\n" else "# note\n");
+    try std.testing.expect(!linesMatch(other.items, "M", &rows));
 }
 
 /// `dir/name`, without a leading `./`.

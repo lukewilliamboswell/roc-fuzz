@@ -1106,7 +1106,9 @@ fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_i
     var doc = agent.Doc.init(arena);
     var name_buffer: [256]u8 = undefined;
     const name = if (host) |h| h.target_name(&name_buffer) else "target";
-    const exe = agent.shellWord(arena, std.mem.span(argv[0]));
+    // The selected property goes into every command printed, so a command
+    // also works on a suite.
+    const exe = if (host != null) (std.fmt.allocPrint(arena, "{s} {s}", .{ agent.shellWord(arena, std.mem.span(argv[0])), agent.targetWord(arena, name) }) catch "TARGET") else agent.shellWord(arena, std.mem.span(argv[0]));
     var over: std.ArrayList(struct { row: CostRow, text: []const u8 }) = .empty;
     var rejected: usize = 0;
     for (rows) |r| {

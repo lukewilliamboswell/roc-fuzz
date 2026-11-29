@@ -151,6 +151,14 @@ pub fn shellWord(arena: Allocator, s: []const u8) []const u8 {
     return out.items;
 }
 
+/// `exe` with a `-next` suffix (or `-next2` when `exe` already ends in
+/// `-next`): where to build the next version so the running binary is not
+/// replaced in place.
+pub fn freshPath(arena: Allocator, exe: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, exe, "-next")) return std.fmt.allocPrint(arena, "{s}2", .{exe}) catch exe;
+    return std.fmt.allocPrint(arena, "{s}-next", .{exe}) catch exe;
+}
+
 /// `--target=NAME` as one shell word, for a suite member.
 pub fn targetWord(arena: Allocator, name: []const u8) []const u8 {
     const arg = std.fmt.allocPrint(arena, "--target={s}", .{name}) catch return "--target=?";
@@ -252,6 +260,27 @@ pub fn enclosingDefinition(text: []const u8, line: u32) ?[]const u8 {
     return best;
 }
 
+/// The last line at or above `below` that defines `name` (`name = ...`).
+pub fn definitionLine(text: []const u8, name: []const u8, below: u32) ?u32 {
+    var best: ?u32 = null;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var n: u32 = 1;
+    while (it.next()) |raw_line| : (n += 1) {
+        if (n > below) break;
+        const l = std.mem.trimStart(u8, raw_line, " \t");
+        if (!std.mem.startsWith(u8, l, name)) continue;
+        const rest = std.mem.trimStart(u8, l[name.len..], " \t");
+        if (rest.len > 0 and rest[0] == '=' and (rest.len == 1 or rest[1] != '=')) best = n;
+    }
+    return best;
+}
+
+test "definition line of an inlined function" {
+    const text = "x = 1\n\nscan : U64 -> U64\nscan = |n|\n\tn + 1\n";
+    try std.testing.expectEqual(@as(?u32, 4), definitionLine(text, "scan", 5));
+    try std.testing.expectEqual(@as(?u32, null), definitionLine(text, "scan", 3));
+}
+
 /// The record field a closure on this line is the value of, as in
 /// `run: |n| ...`, if any.
 pub fn closureField(line_text: []const u8) ?[]const u8 {
@@ -263,6 +292,63 @@ pub fn closureField(line_text: []const u8) ?[]const u8 {
     while (start > 0 and isIdentByte(head[start - 1])) start -= 1;
     if (start == head.len) return null;
     return head[start..];
+}
+
+/// Recursion as one entry: `a > b > c > a > b > c > a > b > c` becomes
+/// `(a > b > c) x3`, for cycles of up to eight functions.
+pub fn collapseCycles(arena: Allocator, path: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < path.len) {
+        var best_len: usize = 0;
+        var best_count: usize = 1;
+        var len: usize = 1;
+        while (len <= 8 and i + 2 * len <= path.len) : (len += 1) {
+            var count: usize = 1;
+            while (i + (count + 1) * len <= path.len and sameRun(path[i .. i + len], path[i + count * len .. i + (count + 1) * len])) count += 1;
+            if (count >= 2 and count * len > best_count * @max(best_len, 1)) {
+                best_len = len;
+                best_count = count;
+            }
+        }
+        if (best_len == 0) {
+            try out.append(arena, path[i]);
+            i += 1;
+            continue;
+        }
+        const block = try std.mem.join(arena, " > ", path[i .. i + best_len]);
+        try out.append(arena, if (best_len == 1) try std.fmt.allocPrint(arena, "{s} x{d}", .{ block, best_count }) else try std.fmt.allocPrint(arena, "({s}) x{d}", .{ block, best_count }));
+        i += best_len * best_count;
+    }
+    return out.items;
+}
+
+fn sameRun(a: []const []const u8, b: []const []const u8) bool {
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+/// At most 12 entries: the first four and the last seven around a gap.
+pub fn capPath(arena: Allocator, path: []const []const u8) ![]const []const u8 {
+    if (path.len <= 12) return path;
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.appendSlice(arena, path[0..4]);
+    try out.append(arena, try std.fmt.allocPrint(arena, "... {d} more ...", .{path.len - 11}));
+    try out.appendSlice(arena, path[path.len - 7 ..]);
+    return out.items;
+}
+
+test "a recursive call path collapses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = [_][]const u8{ "parse", "expression", "primary", "collection", "expression", "primary", "collection", "expression", "primary", "collection", "leaf" };
+    const out = try collapseCycles(a, &path);
+    try std.testing.expectEqual(@as(usize, 3), out.len);
+    try std.testing.expectEqualStrings("(expression > primary > collection) x3", out[1]);
+    const long = try a.alloc([]const u8, 30);
+    for (long, 0..) |*x, i| x.* = try std.fmt.allocPrint(a, "f{d}", .{i});
+    try std.testing.expectEqual(@as(usize, 12), (try capPath(a, long)).len);
 }
 
 test "environment values" {
