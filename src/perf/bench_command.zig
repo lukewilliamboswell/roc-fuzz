@@ -3211,6 +3211,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             }
             runCase(arena, gpa, &raw, w, c, &o);
             if (@atomicLoad(bool, &interrupted, .acquire) and c.failed != null) c.failed = "interrupted while it ran";
+            if (c.failed) |why| bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
         }
     }
     armed = false;
