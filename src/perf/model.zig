@@ -248,6 +248,7 @@ pub const Table = struct {
     symbolizer_storage: symbols.Symbolizer = undefined,
     debug_info: bool = false,
     notes: std.ArrayList([]const u8) = .empty,
+    located: ?SourceMap = null,
 
     /// The table keeps a pointer to its own symbolizer, so it lives where
     /// `create` puts it.
@@ -316,24 +317,22 @@ pub const Table = struct {
         try j.endArray();
     }
 
-    /// `"sources": {...}` for the app and platform modules among the frames,
-    /// when their files are found; writes nothing when none is.
-    pub fn writeSources(self: *const Table, arena: std.mem.Allocator, j: *std.json.Stringify, source_dirs: []const []const u8, executable: []const u8) !void {
-        var modules: std.StringArrayHashMapUnmanaged(void) = .empty;
-        for (self.builder.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.put(arena, f.module, {});
-        const dirs = try sourceDirs(arena, source_dirs, executable);
-        var wrote_any = false;
-        for (modules.keys()) |module| {
-            const text = findSource(arena, dirs, module) orelse continue;
-            if (!wrote_any) {
-                try j.objectField("sources");
-                try j.beginObject();
-                wrote_any = true;
-            }
-            try j.objectField(module);
-            try j.write(text);
-        }
-        if (wrote_any) try j.endObject();
+    /// The source files of the app and platform modules among the frames,
+    /// found once (see `locateSources`).
+    pub fn sources(self: *Table, arena: std.mem.Allocator, source_dirs: []const []const u8, executable: []const u8) !*const SourceMap {
+        if (self.located) |*m| return m;
+        var modules: std.ArrayList([]const u8) = .empty;
+        for (self.builder.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
+        const hints: []const symbols.Function = if (self.builder.symbolizer) |s| s.functions() else &.{};
+        self.located = try locateSources(arena, source_dirs, executable, modules.items, hints);
+        return &self.located.?;
+    }
+
+    /// `"sources": {MODULE: TEXT}` and `"source_paths": {MODULE: PATH}` for
+    /// the app and platform modules among the frames, when their files are
+    /// found; writes nothing when none is.
+    pub fn writeSources(self: *Table, arena: std.mem.Allocator, j: *std.json.Stringify, source_dirs: []const []const u8, executable: []const u8) !void {
+        try writeSourceMap(j, try self.sources(arena, source_dirs, executable));
     }
 };
 
@@ -652,22 +651,12 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
 
     // Sources of the app and platform modules that appear, when found.
     {
-        var modules: std.StringArrayHashMapUnmanaged(void) = .empty;
-        for (b.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.put(arena, f.module, {});
-        for (line_hits.items) |l| if (l.module.len > 0 and symbols.kindForModule(l.module) != .builtin) try modules.put(arena, l.module, {});
-        const dirs = try sourceDirs(arena, input.source_dirs, input.executable);
-        var wrote_any = false;
-        for (modules.keys()) |module| {
-            const text = findSource(arena, dirs, module) orelse continue;
-            if (!wrote_any) {
-                try j.objectField("sources");
-                try j.beginObject();
-                wrote_any = true;
-            }
-            try j.objectField(module);
-            try j.write(text);
-        }
-        if (wrote_any) try j.endObject();
+        var modules: std.ArrayList([]const u8) = .empty;
+        for (b.frames.items) |f| if ((f.kind == .roc or f.kind == .platform) and f.module.len > 0) try modules.append(arena, f.module);
+        for (line_hits.items) |l| if (l.module.len > 0 and symbols.kindForModule(l.module) != .builtin) try modules.append(arena, l.module);
+        const hints: []const symbols.Function = if (symbolizer) |sym| sym.functions() else &.{};
+        const located = try locateSources(arena, input.source_dirs, input.executable, modules.items, hints);
+        try writeSourceMap(&j, &located);
     }
 
     try j.objectField("scaling");
@@ -692,39 +681,155 @@ fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
-/// The given directories, then the current directory and the executable's
-/// directory, each followed by its immediate subdirectories.
-pub fn sourceDirs(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8) ![]const []const u8 {
-    var dirs: std.ArrayList([]const u8) = .empty;
-    try dirs.appendSlice(arena, extra);
-    const roots = [_][]const u8{ ".", std.fs.path.dirname(executable) orelse "." };
-    for (roots) |root| {
-        try dirs.append(arena, root);
-        var dir = std.Io.Dir.cwd().openDir(io(), root, .{ .iterate = true }) catch continue;
-        defer dir.close(io());
-        var it = dir.iterate();
-        while (it.next(io()) catch null) |entry| {
-            if (entry.kind != .directory or std.mem.startsWith(u8, entry.name, ".")) continue;
-            try dirs.append(arena, try std.fs.path.join(arena, &.{ root, entry.name }));
-        }
+pub const Source = struct { path: []const u8, text: []const u8 };
+pub const SourceMap = std.StringArrayHashMapUnmanaged(Source);
+
+fn writeSourceMap(j: *std.json.Stringify, located: *const SourceMap) !void {
+    if (located.count() == 0) return;
+    try j.objectField("sources");
+    try j.beginObject();
+    for (located.keys(), located.values()) |module, source| {
+        try j.objectField(module);
+        try j.write(source.text);
     }
-    return dirs.items;
+    try j.endObject();
+    try j.objectField("source_paths");
+    try j.beginObject();
+    for (located.keys(), located.values()) |module, source| {
+        try j.objectField(module);
+        try j.write(source.path);
+    }
+    try j.endObject();
 }
 
-pub fn findSource(arena: std.mem.Allocator, dirs: []const []const u8, module: []const u8) ?[]const u8 {
-    for (dirs) |dir| {
-        const path = std.fmt.allocPrintSentinel(arena, "{s}/{s}.roc", .{ dir, module }, 0) catch return null;
-        const file = std.c.fopen(path.ptr, "rb") orelse continue;
-        defer _ = std.c.fclose(file);
-        var bytes: std.ArrayList(u8) = .empty;
-        var chunk: [16384]u8 = undefined;
-        while (true) {
-            const n = std.c.fread(&chunk, 1, chunk.len, file);
-            if (n == 0) break;
-            bytes.appendSlice(arena, chunk[0..n]) catch return null;
-            if (bytes.items.len > 4 * 1024 * 1024) return null;
-        }
-        return bytes.items;
+/// How deep below each search root `<Module>.roc` is looked for, and how
+/// many directories one search may open.
+const search_depth = 4;
+const search_directory_limit = 4000;
+
+fn skippedDirectory(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, ".")) return true;
+    const skipped = [_][]const u8{ "node_modules", "zig-out", "zig-cache", "target", "dist" };
+    for (skipped) |s| if (std.mem.eql(u8, name, s)) return true;
+    return false;
+}
+
+/// Find the source file of each module: `<Module>.roc` under the given
+/// directories, then the current directory, then the executable's
+/// directory, each searched `search_depth` levels down. Roc's debug info
+/// names a module but not its file (the compile directory is "."), so a
+/// module name can match several files: every multi-file example has a
+/// `main.roc`, and so does the platform. The file whose lines declare the
+/// most of the module's functions at their debug-info lines wins, the first
+/// found on a tie.
+pub fn locateSources(arena: std.mem.Allocator, extra: []const []const u8, executable: []const u8, modules: []const []const u8, hints: []const symbols.Function) !SourceMap {
+    var wanted: std.StringArrayHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+    for (modules) |m| {
+        const e = try wanted.getOrPut(arena, m);
+        if (!e.found_existing) e.value_ptr.* = .empty;
     }
-    return null;
+    var result: SourceMap = .empty;
+    if (wanted.count() == 0) return result;
+
+    var roots: std.ArrayList([]const u8) = .empty;
+    try roots.appendSlice(arena, extra);
+    try roots.append(arena, ".");
+    try roots.append(arena, std.fs.path.dirname(executable) orelse ".");
+    const Pending = struct { path: []const u8, depth: usize };
+    var queue: std.ArrayList(Pending) = .empty;
+    var visited: std.StringHashMapUnmanaged(void) = .empty;
+    var opened: usize = 0;
+    for (roots.items) |root| {
+        queue.clearRetainingCapacity();
+        try queue.append(arena, .{ .path = root, .depth = 0 });
+        var next: usize = 0;
+        while (next < queue.items.len and opened < search_directory_limit) : (next += 1) {
+            const at = queue.items[next];
+            const real = std.Io.Dir.cwd().realPathFileAlloc(io(), at.path, arena) catch continue;
+            if ((try visited.getOrPut(arena, real)).found_existing) continue;
+            var dir = std.Io.Dir.cwd().openDir(io(), at.path, .{ .iterate = true }) catch continue;
+            defer dir.close(io());
+            opened += 1;
+            var it = dir.iterate();
+            while (it.next(io()) catch null) |entry| {
+                if (entry.kind == .directory) {
+                    if (at.depth < search_depth and !skippedDirectory(entry.name)) {
+                        try queue.append(arena, .{ .path = try joinDisplay(arena, at.path, entry.name), .depth = at.depth + 1 });
+                    }
+                    continue;
+                }
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
+                const list = wanted.getPtr(entry.name[0 .. entry.name.len - 4]) orelse continue;
+                try list.append(arena, try joinDisplay(arena, at.path, entry.name));
+            }
+        }
+    }
+
+    for (wanted.keys(), wanted.values()) |module, candidates| {
+        var best: ?Source = null;
+        var best_score: usize = 0;
+        for (candidates.items) |path| {
+            const text = readSource(arena, path) orelse continue;
+            const score = declarationMatches(text, module, hints);
+            if (best == null or score > best_score) {
+                best = .{ .path = path, .text = text };
+                best_score = score;
+            }
+        }
+        if (best) |found| try result.put(arena, module, found);
+    }
+    return result;
+}
+
+/// `dir/name`, without a leading `./`.
+fn joinDisplay(arena: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, dir, ".")) return arena.dupe(u8, name);
+    return std.fs.path.join(arena, &.{ dir, name });
+}
+
+fn readSource(arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    const path_z = arena.dupeSentinel(u8, path, 0) catch return null;
+    const file = std.c.fopen(path_z.ptr, "rb") orelse return null;
+    defer _ = std.c.fclose(file);
+    var bytes: std.ArrayList(u8) = .empty;
+    var chunk: [16384]u8 = undefined;
+    while (true) {
+        const n = std.c.fread(&chunk, 1, chunk.len, file);
+        if (n == 0) break;
+        bytes.appendSlice(arena, chunk[0..n]) catch return null;
+        if (bytes.items.len > 4 * 1024 * 1024) return null;
+    }
+    return bytes.items;
+}
+
+/// How many of `module`'s functions `text` declares at the line debug info
+/// gives for them.
+fn declarationMatches(text: []const u8, module: []const u8, hints: []const symbols.Function) usize {
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(std.heap.c_allocator);
+    starts.append(std.heap.c_allocator, 0) catch return 0;
+    for (text, 0..) |c, i| if (c == '\n') starts.append(std.heap.c_allocator, i + 1) catch return 0;
+    var matches: usize = 0;
+    for (hints) |f| {
+        if (f.decl_line == 0 or f.decl_line > starts.items.len or !std.mem.eql(u8, f.module, module)) continue;
+        const name = if (std.mem.lastIndexOfScalar(u8, f.name, '.')) |dot| f.name[dot + 1 ..] else f.name;
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, ":#~ ") != null) continue;
+        const start = starts.items[f.decl_line - 1];
+        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const line = std.mem.trimStart(u8, text[start..end], " \t");
+        if (!std.mem.startsWith(u8, line, name)) continue;
+        const rest = line[name.len..];
+        if (rest.len == 0 or rest[0] == ' ' or rest[0] == '=' or rest[0] == ':') matches += 1;
+    }
+    return matches;
+}
+
+test "declaration lines choose between files of the same module name" {
+    const hints = [_]symbols.Function{
+        .{ .name = "push", .module = "main", .decl_line = 2, .low_pc = 0, .high_pc = 0 },
+        .{ .name = "pop", .module = "main", .decl_line = 3, .low_pc = 0, .high_pc = 0 },
+        .{ .name = "other", .module = "Other", .decl_line = 1, .low_pc = 0, .high_pc = 0 },
+    };
+    try std.testing.expectEqual(@as(usize, 2), declarationMatches("app\npush = |q| q\npop : Q -> Q\n", "main", &hints));
+    try std.testing.expectEqual(@as(usize, 0), declarationMatches("platform\nrequires\npushed = 1\n", "main", &hints));
 }

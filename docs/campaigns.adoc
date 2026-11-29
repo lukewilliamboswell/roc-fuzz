@@ -167,6 +167,37 @@ minimized as expected; and
 * the corpus and fixed failures have a clear place in the repository and
 CI.
 
+== Hand the results to a coding agent
+
+When a coding agent runs the target, changes the code and runs it again, add
+`--agent`, or set `ROC_STAR_AGENT=1` in the agent's environment:
+
+[source,sh]
+----
+TARGET check --agent
+TARGET explore --time=60 --agent
+TARGET replay FAILURE --agent
+----
+
+The command then prints one Markdown report on standard output in place of its
+usual console output; standard error is used only when the command itself
+fails. The files it writes and its exit code are the same as without the flag.
+Every report has the same shape:
+
+* `# roc-star COMMAND: TARGET`, then a `verdict:` line with the outcome and the
+  exit code;
+* `## Findings`, most important first: a failing example or exploration input
+  with its failure message, saved witness, decoded value and the command that
+  reproduces it; a changed allocation baseline with the regions and counts
+  that moved; or the goals a campaign never reached;
+* `## Limits`, one line for each thing the result cannot show;
+* `## Next commands`, with the command that re-runs this one and the path of
+  `report.json` and its format.
+
+`accept`, `run`, `minimize`, `reduce-corpus` and the performance commands
+`profile`, `bench` and `cost` take the flag too. Commands that already print
+data, such as `show`, `measure` and `examples`, ignore it.
+
 == Command reference
 
 [cols="2,3",options="header"]
@@ -204,6 +235,7 @@ Friendly execution options include:
 |`--detailed` |Capture a detailed logical trace for replay.
 |`--no-detect-leaks` |Disable the broader invocation leak check.
 |`--allow-unreached-goals` |Report unreached goals without making the campaign inconclusive.
+|`--agent` |Print one Markdown report for a coding agent; see <<hand-the-results-to-a-coding-agent>>.
 |===
 
 Provenance options are `--source-revision`, `--roc-version`,

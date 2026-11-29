@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const abi = @import("../roc_platform_abi.zig");
 const counters = @import("counters.zig");
 const budget = @import("budget.zig");
+const agent = @import("agent.zig");
 
 // ---------------------------------------------------------------------------
 // Metrics
@@ -1016,7 +1017,7 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
     want_instructions = counters.available;
     calibrate();
     enabled = true;
-    const Row = struct { name: []const u8, len: usize, accepted: bool, costs: Costs };
+    const Row = CostRow;
     var rows: std.ArrayList(Row) = .empty;
     for (paths.items) |path| {
         var names: std.ArrayList([]const u8) = .empty;
@@ -1044,6 +1045,7 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
             rows.append(gpa, .{ .name = name, .len = bytes.len, .accepted = first.status == 0, .costs = costs }) catch {};
         }
     }
+    if (agent.enabled) costAgent(gpa, rows.items, runs, argc, argv);
     progress("{s:>12} {s:>8} {s:>14} {s:>10} {s:>8} {s:>12} {s:>12} {s:>12} {s:>8} {s:>12}  input\n", .{ "instructions", "per byte", "allocs", "alloc B", "peak B", "moved B", "stack B", "ns", "bytes", "verdict" });
     var sizes: std.ArrayList(f64) = .empty;
     var instr: std.ArrayList(f64) = .empty;
@@ -1072,6 +1074,81 @@ pub fn costCommand(argc: c_int, argv: [*][*:0]u8) void {
     if (fit(sizes.items, instr.items)) |f| progress("instructions grow as size^{d:.2} over these inputs (r2 {d:.2}, {d} inputs)\n", .{ f.exponent, f.r2, f.points });
     progress("instructions and ns: minimum of {d} runs; other metrics exact; per byte uses a floor of {d} bytes\n", .{ runs, budget.per_byte_floor });
     std.c._exit(if (over != 0) 1 else 0);
+}
+
+const CostRow = struct { name: []const u8, len: usize, accepted: bool, costs: Costs };
+
+/// The agent report of `cost` (see agent.zig); exits like the command.
+fn costAgent(gpa: std.mem.Allocator, rows: []const CostRow, runs: u32, argc: c_int, argv: [*][*:0]u8) noreturn {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    const arena = arena_state.allocator();
+    var doc = agent.Doc.init(arena);
+    var name_buffer: [256]u8 = undefined;
+    const name = if (host) |h| h.target_name(&name_buffer) else "target";
+    const exe = agent.shellWord(arena, std.mem.span(argv[0]));
+    var over: std.ArrayList(struct { row: CostRow, text: []const u8 }) = .empty;
+    var rejected: usize = 0;
+    for (rows) |r| {
+        if (!r.accepted) {
+            rejected += 1;
+            continue;
+        }
+        if (budget.check(r.costs, r.len)) |v| {
+            var buffer: [512]u8 = undefined;
+            const text = std.mem.trimEnd(u8, budget.describe(&buffer, v), "\n");
+            const prefix = "[roc-star budget exceeded] ";
+            over.append(arena, .{ .row = r, .text = arena.dupe(u8, if (std.mem.startsWith(u8, text, prefix)) text[prefix.len..] else text) catch "" }) catch {};
+        }
+    }
+    doc.p("# roc-star cost: {s}\n", .{name});
+    doc.p("verdict: {s} (exit {d}): {d} inputs measured, {d} over budget, {d} rejected\n", .{ if (over.items.len != 0) "over_budget" else "measured", @as(u8, if (over.items.len != 0) 1 else 0), rows.len, over.items.len, rejected });
+    doc.section("Findings");
+    if (over.items.len == 0) doc.raw("none\n");
+    var budget_flags: [1024]u8 = undefined;
+    const flags = budget.commandLineFlags(&budget_flags);
+    for (over.items[0..@min(10, over.items.len)], 1..) |o, i| {
+        doc.p("### {d}. over budget: {s} ({d} bytes)\n- {s}\n", .{ i, o.row.name, o.row.len, o.text });
+        doc.p("- reproduce: `{s} replay {s}{s} --agent`\n", .{ exe, agent.shellWord(arena, o.row.name), flags });
+    }
+    doc.section("Inputs");
+    doc.raw("| input | bytes | instructions | allocs | requested | peak live | stack | time | verdict |\n|---|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    // The costliest by instructions first, at most 20.
+    const order = arena.dupe(CostRow, rows) catch @constCast(rows);
+    std.mem.sort(CostRow, order, {}, struct {
+        fn more(_: void, a: CostRow, b: CostRow) bool {
+            return a.costs.get(.instructions) > b.costs.get(.instructions);
+        }
+    }.more);
+    for (order[0..@min(20, order.len)]) |r| {
+        const c = r.costs;
+        doc.p("| {s} | {d} | {s} | {d} | {s} | {s} | {s} | {s} | {s} |\n", .{
+            r.name,                                                                                           r.len,
+            agent.fmtCount(arena, @floatFromInt(c.get(.instructions))),                                       c.get(.allocs),
+            agent.fmtBytes(arena, @floatFromInt(c.get(.alloc_bytes))),                                        agent.fmtBytes(arena, @floatFromInt(c.get(.peak_live_bytes))),
+            if (c.get(.stack_bytes) == 0) "-" else agent.fmtBytes(arena, @floatFromInt(c.get(.stack_bytes))), agent.fmtDuration(arena, @floatFromInt(c.get(.ns))),
+            if (!r.accepted) "rejected" else if (budget.check(r.costs, r.len) != null) "OVER" else "kept",
+        });
+    }
+    if (order.len > 20) doc.p("({d} of {d} inputs shown, costliest first)\n", .{ 20, order.len });
+    var sizes: std.ArrayList(f64) = .empty;
+    var instr: std.ArrayList(f64) = .empty;
+    for (rows) |r| if (r.accepted) {
+        sizes.append(arena, @floatFromInt(r.len)) catch {};
+        instr.append(arena, @floatFromInt(r.costs.get(.instructions))) catch {};
+    };
+    if (fit(sizes.items, instr.items)) |f| doc.p("growth: instructions grow as size^{d:.2} over these inputs (r2 {d:.2}, {d} inputs)\n", .{ f.exponent, f.r2, f.points });
+    doc.section("Limits");
+    doc.p("- instructions and time are the minimum of {d} runs; the other metrics are exact; stack is measured only in a --fuzz build\n", .{runs});
+    if (!budget.active()) doc.raw("- no budget is set: pass --max-METRIC=N or declare one with Target.with_budget to judge inputs\n");
+    doc.section("Next commands");
+    var again: std.ArrayList(u8) = .empty;
+    again.print(arena, "{s} cost", .{exe}) catch {};
+    for (2..@intCast(argc)) |i| again.print(arena, " {s}", .{agent.shellWord(arena, std.mem.span(argv[i]))}) catch {};
+    again.print(arena, "{s} --agent", .{flags}) catch {};
+    doc.p("- re-run: `{s}`\n", .{again.items});
+    doc.raw("- no JSON report for cost: the table above is the result\n");
+    doc.emit();
+    std.c._exit(if (over.items.len != 0) 1 else 0);
 }
 
 test "size classes are quarter octaves" {

@@ -39,6 +39,7 @@ const assets = @import("assets.zig");
 const profile_command = @import("profile_command.zig");
 const stats = @import("bench_stats.zig");
 const symbols = @import("symbols.zig");
+const agent = @import("agent.zig");
 
 const nowNs = profile_command.nowNs;
 const io = profile_command.io;
@@ -275,6 +276,8 @@ fn printHelp() void {
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
         \\  --output=DIR          where bench.json, bench.app.html and folded/ go (default .roc-star/bench)
         \\  --serve               open bench.app.html in a browser afterwards (--no-open: just say where it is)
+        \\  --source-dir=DIR      also look for the app's .roc files here (default: 4 levels below . and the executable's directory)
+        \\  --agent               print one compact Markdown report for a coding agent (also ROC_STAR_AGENT=1)
         \\
     );
 }
@@ -334,12 +337,51 @@ const Workload = struct {
     functions: std.ArrayList(FunctionRow) = .empty,
     /// The same over the allocation profile's requested bytes.
     alloc_functions: std.ArrayList(FunctionRow) = .empty,
+    /// `ranked`'s texts, in the same order: what bench.json and the terminal
+    /// show.
     findings: std.ArrayList([]const u8) = .empty,
+    /// The findings, most important first.
+    ranked: std.ArrayList(Finding) = .empty,
     /// The largest case with a profile.
     largest: ?usize = null,
 };
 
 const GrowthRow = struct { metric: []const u8, fit: stats.Growth };
+
+/// A function that carries part of a cost's growth.
+const Blamed = struct {
+    row: FunctionRow,
+    /// Its part of the increase in cost from the smallest to the largest
+    /// case, 0 to 1.
+    part: f64,
+    /// The line of the function where most of its cost is, in the largest case.
+    line: u32,
+    /// Its callers in the heaviest stack that reaches it, outermost first.
+    path: []const []const u8,
+};
+
+const Severity = enum {
+    /// Grows at least as n^1.5.
+    major,
+    /// Grows faster than linear.
+    minor,
+    /// No growth beyond linear, or a scenario's hot spots.
+    info,
+};
+
+const Finding = struct {
+    text: []const u8,
+    severity: Severity,
+    /// Excess over linear growth times the part of the growth the blamed
+    /// functions explain: findings are ranked by it.
+    score: f64,
+    /// The metric that grows ("alloc_bytes", "instructions", "ns"), or ""
+    /// for a scenario's hot spots.
+    metric: []const u8,
+    growth: ?stats.Growth,
+    profile: Profile,
+    blame: []const Blamed,
+};
 
 const FunctionRow = struct {
     frame: u32,
@@ -526,7 +568,7 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
 
     w.functions = try functionShares(arena, table, w, .cpu, sizes, sized);
     w.alloc_functions = try functionShares(arena, table, w, .alloc_bytes, sizes, sized);
-    try findings(arena, w, sizes);
+    try findings(arena, table, w, sizes);
 }
 
 const Profile = enum { cpu, alloc_bytes };
@@ -628,10 +670,39 @@ fn isLambda(name: []const u8) bool {
     return std.mem.indexOfScalar(u8, name, '#') != null and std.mem.indexOfScalar(u8, name, ':') != null;
 }
 
+/// The sources found for the frames' modules, once symbolized.
+var bench_sources: ?*const model.SourceMap = null;
+
+fn sourceText(module: []const u8) ?[]const u8 {
+    const map = bench_sources orelse return null;
+    return if (map.get(module)) |s| s.text else null;
+}
+
+/// The line a lambda's name `Module:LINE#hash` (or `Module:~LINE#hash`)
+/// gives, 0 when none.
+fn lambdaLine(name: []const u8) u32 {
+    const colon = std.mem.lastIndexOfScalar(u8, name, ':') orelse return 0;
+    const hash_at = std.mem.indexOfScalarPos(u8, name, colon, '#') orelse return 0;
+    const digits = std.mem.trimStart(u8, name[colon + 1 .. hash_at], "~");
+    return std.fmt.parseInt(u32, digits, 10) catch 0;
+}
+
+/// A closure by where it is: "the closure in turned", "the `run` closure in
+/// target", from the source when it was found.
+fn closureWords(arena: std.mem.Allocator, module: []const u8, line: u32) ?[]const u8 {
+    const text = sourceText(module) orelse return null;
+    const def = agent.enclosingDefinition(text, line) orelse return null;
+    const line_text = agent.sourceLine(text, line) orelse "";
+    if (agent.closureField(line_text)) |field| return std.fmt.allocPrint(arena, "the `{s}` closure in {s}", .{ field, def }) catch null;
+    return std.fmt.allocPrint(arena, "the closure in {s}", .{def}) catch null;
+}
+
 fn functionLabel(arena: std.mem.Allocator, r: FunctionRow) ![]const u8 {
     if (isLambda(r.name)) {
         const hash_at = std.mem.indexOfScalar(u8, r.name, '#').?;
-        return std.fmt.allocPrint(arena, "the lambda at {s}", .{r.name[0..hash_at]});
+        const where = r.name[0..hash_at];
+        if (closureWords(arena, r.module, lambdaLine(r.name))) |words| return std.fmt.allocPrint(arena, "{s} ({s})", .{ words, where });
+        return std.fmt.allocPrint(arena, "the closure at {s}", .{where});
     }
     if (r.module.len == 0) return r.name;
     // Names of platform functions already carry their module.
@@ -645,12 +716,106 @@ fn exponentWords(arena: std.mem.Allocator, g: stats.Growth) ![]const u8 {
     return std.fmt.allocPrint(arena, "n^{d:.1} ({s})", .{ g.exponent, g.class.words() });
 }
 
-/// The function that carries a cost's growth: of the app functions (then
-/// builtins) that account for at least half of the increase in cost from
-/// the smallest to the largest case, the most specific one (the smallest
-/// share in the largest case). Not one that is the whole of every case
-/// unless nothing else qualifies.
-fn carrier(rows: []const FunctionRow, cases: []const Case, profile: Profile) ?FunctionRow {
+/// The index of the innermost frame of `stack` that is the function
+/// (`name`, `module`), if any.
+fn innermost(frames: []const model.FrameKey, stack: []const u32, name: []const u8, module: []const u8) ?usize {
+    var i = stack.len;
+    while (i > 0) {
+        i -= 1;
+        const f = frames[stack[i]];
+        if (std.mem.eql(u8, f.name, name) and std.mem.eql(u8, f.module, module)) return i;
+    }
+    return null;
+}
+
+/// Whether `inner` is part of `outer` in a profile: every weighted stack
+/// that reaches `inner` also reaches `outer`, and either `outer` has stacks
+/// of its own or (each reaching every stack of the other) `inner` is the
+/// deeper of the two.
+fn within(table: *const model.Table, weights: []const [2]u64, inner: FunctionRow, outer: FunctionRow) bool {
+    const frames = table.frames();
+    const all = table.stacks();
+    var seen = false;
+    var deeper = false;
+    var outer_alone = false;
+    for (weights) |wt| {
+        if (wt[1] == 0) continue;
+        const st = all[@intCast(wt[0])];
+        const i = innermost(frames, st, inner.name, inner.module);
+        const o = innermost(frames, st, outer.name, outer.module);
+        if (i) |ii| {
+            const oo = o orelse return false;
+            if (!seen) {
+                seen = true;
+                deeper = ii > oo;
+            }
+        } else if (o != null) outer_alone = true;
+    }
+    return seen and (outer_alone or deeper);
+}
+
+/// The line of `r` that carries most of its weight in a profile.
+fn hotLine(table: *const model.Table, weights: []const [2]u64, r: FunctionRow) u32 {
+    const frames = table.frames();
+    const all = table.stacks();
+    var lines: [16][2]u64 = undefined;
+    var n: usize = 0;
+    for (weights) |wt| {
+        const st = all[@intCast(wt[0])];
+        const at = innermost(frames, st, r.name, r.module) orelse continue;
+        const line: u64 = frames[st[at]].line;
+        if (line == 0) continue;
+        var slot: ?usize = null;
+        for (lines[0..n], 0..) |l, k| {
+            if (l[0] == line) slot = k;
+        }
+        if (slot == null and n < lines.len) {
+            lines[n] = .{ line, 0 };
+            slot = n;
+            n += 1;
+        }
+        if (slot) |k| lines[k][1] += wt[1];
+    }
+    var best: ?[2]u64 = null;
+    for (lines[0..n]) |l| if (best == null or l[1] > best.?[1]) {
+        best = l;
+    };
+    return if (best) |b| @intCast(b[0]) else r.decl_line;
+}
+
+/// The named app and builtin functions on the heaviest stack that reaches
+/// `r`, outermost first, up to but not including `r`.
+fn callPath(arena: std.mem.Allocator, table: *const model.Table, weights: []const [2]u64, r: FunctionRow) ![]const []const u8 {
+    const frames = table.frames();
+    const all = table.stacks();
+    var heaviest: ?[2]u64 = null;
+    for (weights) |wt| {
+        if (innermost(frames, all[@intCast(wt[0])], r.name, r.module) == null) continue;
+        if (heaviest == null or wt[1] > heaviest.?[1]) heaviest = wt;
+    }
+    const wt = heaviest orelse return &.{};
+    const st = all[@intCast(wt[0])];
+    const at = innermost(frames, st, r.name, r.module).?;
+    var path: std.ArrayList([]const u8) = .empty;
+    for (st[0..at]) |fid| {
+        const f = frames[fid];
+        if (!(f.kind == .roc or f.kind == .builtin) or f.instrumentation or isHarness(f.name, f.module) or isLambda(f.name)) continue;
+        const name = if (std.mem.startsWith(u8, f.name, "Builtin.")) f.name["Builtin.".len..] else f.name;
+        if (path.items.len > 0 and std.mem.eql(u8, path.items[path.items.len - 1], name)) continue;
+        if (std.mem.eql(u8, f.name, r.name) and std.mem.eql(u8, f.module, r.module)) continue;
+        try path.append(arena, name);
+    }
+    return path.items;
+}
+
+/// The functions that carry a cost's growth: the app functions (else the
+/// builtins) that each account for at least 15% of the increase in cost
+/// from the smallest to the largest case, leaving out any that holds
+/// another of them, so the most specific remain; largest part first, at
+/// most four. One that is the whole of every case (the workload's `run`
+/// closure and the like) carries any growth but explains none, so it is
+/// named only when nothing else qualifies.
+fn blameSet(arena: std.mem.Allocator, table: *const model.Table, rows: []const FunctionRow, cases: []const Case, profile: Profile) ![]const Blamed {
     var first: ?usize = null;
     var last: ?usize = null;
     for (cases, 0..) |*c, i| {
@@ -658,26 +823,46 @@ fn carrier(rows: []const FunctionRow, cases: []const Case, profile: Profile) ?Fu
         if (first == null) first = i;
         last = i;
     }
-    const a = first orelse return null;
-    const b = last orelse return null;
-    if (a == b) return null;
+    const a = first orelse return &.{};
+    const b = last orelse return &.{};
+    if (a == b) return &.{};
     const ca = caseCost(&cases[a], profile);
     const cb = caseCost(&cases[b], profile);
     const increase = cb - ca;
-    if (increase <= 0) return null;
+    if (increase <= 0) return &.{};
+    const weights = caseWeights(&cases[b], profile);
     for ([_]bool{ false, true }) |wrappers| {
         for ([_]symbols.Kind{ .roc, .builtin }) |kind| {
-            var best: ?FunctionRow = null;
+            var picked: std.ArrayList(Blamed) = .empty;
             for (rows) |r| {
                 if (r.kind != kind or isWrapper(r) != wrappers) continue;
-                const added = r.per_case[b] * cb - r.per_case[a] * ca;
-                if (added < 0.5 * increase) continue;
-                if (best == null or r.share_largest < best.?.share_largest) best = r;
+                const part = (r.per_case[b] * cb - r.per_case[a] * ca) / increase;
+                if (part < 0.15) continue;
+                try picked.append(arena, .{ .row = r, .part = @min(part, 1), .line = 0, .path = &.{} });
             }
-            if (best != null) return best;
+            if (picked.items.len == 0) continue;
+            var kept: std.ArrayList(Blamed) = .empty;
+            for (picked.items, 0..) |p, i| {
+                const holds_another = for (picked.items, 0..) |q, j| {
+                    if (i != j and within(table, weights, q.row, p.row)) break true;
+                } else false;
+                if (!holds_another) try kept.append(arena, p);
+            }
+            if (kept.items.len == 0) try kept.appendSlice(arena, picked.items);
+            std.mem.sort(Blamed, kept.items, {}, struct {
+                fn more(_: void, x: Blamed, y: Blamed) bool {
+                    return x.part > y.part;
+                }
+            }.more);
+            if (kept.items.len > 4) kept.shrinkRetainingCapacity(4);
+            for (kept.items) |*k| {
+                k.line = hotLine(table, weights, k.row);
+                k.path = try callPath(arena, table, weights, k.row);
+            }
+            return kept.items;
         }
     }
-    return null;
+    return &.{};
 }
 
 fn growthOf(w: *const Workload, metric: []const u8) ?stats.Growth {
@@ -685,59 +870,121 @@ fn growthOf(w: *const Workload, metric: []const u8) ?stats.Growth {
     return null;
 }
 
-fn findings(arena: std.mem.Allocator, w: *Workload, sizes: []const f64) !void {
+fn severityOf(g: stats.Growth) Severity {
+    if (g.exponent >= 1.5) return .major;
+    return switch (g.class) {
+        .constant, .logarithmic, .sub_linear, .linear => .info,
+        else => if (g.exponent >= 1.1) .minor else .info,
+    };
+}
+
+/// The part of a growth the blamed functions explain together.
+fn explained(blame: []const Blamed) f64 {
+    var sum: f64 = 0;
+    for (blame) |x| sum += x.part;
+    return @min(sum, 1);
+}
+
+fn scoreOf(g: stats.Growth, blame: []const Blamed) f64 {
+    const part = if (blame.len == 0) 0.5 else explained(blame);
+    return @max(g.exponent - 1, 0) * part * std.math.clamp(g.r2, 0, 1);
+}
+
+/// "f (M:1) 50.0% and g (M:2) 49.0% of the largest case": the blamed
+/// functions with their shares, and their growth when `with_growth`.
+fn blameWords(arena: std.mem.Allocator, blame: []const Blamed, with_growth: bool) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (blame, 0..) |x, i| {
+        if (i > 0) try text.appendSlice(arena, if (i + 1 == blame.len) " and " else ", ");
+        try text.print(arena, "{s} {d:.1}%", .{ try functionLabel(arena, x.row), x.row.share_largest * 100 });
+        if (with_growth) if (x.row.fit) |f| try text.print(arena, " (grows as {s})", .{try exponentWords(arena, f)});
+    }
+    return text.items;
+}
+
+fn findings(arena: std.mem.Allocator, table: *const model.Table, w: *Workload, sizes: []const f64) !void {
     const cases = w.cases;
     if (w.largest == null) return;
     if (w.kind == .scenario or w.cases.len < 3) {
         // Where the cost goes: the most specific functions that matter.
-        var listed: usize = 0;
+        var listed: std.ArrayList(Blamed) = .empty;
         var text: std.ArrayList(u8) = .empty;
+        const weights = caseWeights(&cases[w.largest.?], .cpu);
         for (w.functions.items) |r| {
             if (!(r.kind == .roc or r.kind == .builtin) or isWrapper(r)) continue;
-            if (listed == 3) break;
-            if (listed > 0) try text.appendSlice(arena, ", ");
+            if (listed.items.len == 3) break;
+            if (listed.items.len > 0) try text.appendSlice(arena, ", ");
             try text.print(arena, "{s} {d:.1}%", .{ try functionLabel(arena, r), r.share_largest * 100 });
-            listed += 1;
+            try listed.append(arena, .{ .row = r, .part = r.share_largest, .line = hotLine(table, weights, r), .path = try callPath(arena, table, weights, r) });
         }
-        if (listed > 0) try w.findings.append(arena, try std.fmt.allocPrint(arena, "most of the time is in {s} (inclusive share of CPU samples)", .{text.items}));
-        return;
+        if (listed.items.len > 0) try w.ranked.append(arena, .{
+            .text = try std.fmt.allocPrint(arena, "most of the time is in {s} (inclusive share of CPU samples)", .{text.items}),
+            .severity = .info,
+            .score = 0,
+            .metric = "",
+            .growth = null,
+            .profile = .cpu,
+            .blame = listed.items,
+        });
+        return rankFindings(arena, w);
     }
     const total = growthOf(w, headlineName()) orelse return;
-    const flat = switch (total.class) {
-        .constant, .logarithmic, .sub_linear, .linear => true,
-        else => false,
-    };
-    const carried = carrier(w.functions.items, cases, .cpu);
-    if (flat and (carried == null or carried.?.fit == null or carried.?.fit.?.exponent < total.exponent + 0.15)) {
-        if (carried) |p| {
-            try w.findings.append(arena, try std.fmt.allocPrint(arena, "{s} grows as {s} and no function grows faster; the largest share of the growth is {s} ({d:.1}% of the largest case)", .{ headlineName(), try exponentWords(arena, total), try functionLabel(arena, p), p.share_largest * 100 }));
-        } else try w.findings.append(arena, try std.fmt.allocPrint(arena, "{s} grows as {s}", .{ headlineName(), try exponentWords(arena, total) }));
-    } else if (carried) |p| {
+    const flat = severityOf(total) == .info;
+    const blame = try blameSet(arena, table, w.functions.items, cases, .cpu);
+    var cpu: Finding = .{ .text = "", .severity = severityOf(total), .score = scoreOf(total, blame), .metric = headlineName(), .growth = total, .profile = .cpu, .blame = blame };
+    if (flat and (blame.len == 0 or blame[0].row.fit == null or blame[0].row.fit.?.exponent < total.exponent + 0.15)) {
+        if (blame.len > 0) {
+            cpu.text = try std.fmt.allocPrint(arena, "{s} grows as {s} and no function grows faster; the largest share of the growth is {s} ({d:.1}% of the largest case)", .{ headlineName(), try exponentWords(arena, total), try functionLabel(arena, blame[0].row), blame[0].row.share_largest * 100 });
+            cpu.blame = blame[0..1];
+        } else cpu.text = try std.fmt.allocPrint(arena, "{s} grows as {s}", .{ headlineName(), try exponentWords(arena, total) });
+    } else if (blame.len > 0) {
         const rest = try arena.alloc(f64, cases.len);
-        for (cases, 0..) |*c, i| rest[i] = (1 - p.per_case[i]) * headline(c);
-        const rest_fit = stats.fit(sizes, rest);
-        if (p.fit) |pf| {
-            if (rest_fit) |rf| {
-                try w.findings.append(arena, try std.fmt.allocPrint(arena, "{s} grows as {s} and is {d:.1}% of the largest case; everything else grows as {s}", .{ try functionLabel(arena, p), try exponentWords(arena, pf), p.share_largest * 100, try exponentWords(arena, rf) }));
-            } else {
-                try w.findings.append(arena, try std.fmt.allocPrint(arena, "{s} grows as {s} and is {d:.1}% of the largest case", .{ try functionLabel(arena, p), try exponentWords(arena, pf), p.share_largest * 100 }));
-            }
+        for (cases, 0..) |*c, i| {
+            var blamed_share: f64 = 0;
+            for (blame) |x| blamed_share += x.row.per_case[i];
+            rest[i] = @max(1 - blamed_share, 0) * headline(c);
         }
+        const rest_fit = stats.fit(sizes, rest);
+        var line: std.ArrayList(u8) = .empty;
+        if (blame.len == 1) {
+            const p = blame[0].row;
+            try line.print(arena, "{s} grows as {s} and is {d:.1}% of the largest case", .{ try functionLabel(arena, p), if (p.fit) |pf| try exponentWords(arena, pf) else "?", p.share_largest * 100 });
+        } else {
+            try line.print(arena, "{s} grows as {s}, carried by {s} of the largest case", .{ headlineName(), try exponentWords(arena, total), try blameWords(arena, blame, true) });
+        }
+        if (rest_fit) |rf| try line.print(arena, "; everything else grows as {s}", .{try exponentWords(arena, rf)});
+        cpu.text = line.items;
     } else {
-        try w.findings.append(arena, try std.fmt.allocPrint(arena, "{s} grows as {s}; no single function carries most of the growth", .{ headlineName(), try exponentWords(arena, total) }));
+        cpu.text = try std.fmt.allocPrint(arena, "{s} grows as {s}; no function carries a large part of the growth", .{ headlineName(), try exponentWords(arena, total) });
     }
+    try w.ranked.append(arena, cpu);
     // Allocation traffic that grows faster than the work does.
     if (growthOf(w, "alloc_bytes")) |bytes| {
         if (bytes.exponent >= 1.3 and bytes.exponent >= total.exponent + 0.3) {
+            const alloc_blame = try blameSet(arena, table, w.alloc_functions.items, cases, .alloc_bytes);
             var line: std.ArrayList(u8) = .empty;
             try line.print(arena, "requested bytes grow as {s}, faster than {s} ({s})", .{ try exponentWords(arena, bytes), headlineName(), try exponentWords(arena, total) });
-            if (carrier(w.alloc_functions.items, cases, .alloc_bytes)) |p| {
+            if (alloc_blame.len == 1) {
+                const p = alloc_blame[0].row;
                 try line.print(arena, "; {s} requests {d:.1}% of them in the largest case", .{ try functionLabel(arena, p), p.share_largest * 100 });
                 if (p.fit) |pf| try line.print(arena, " and grows as {s}", .{try exponentWords(arena, pf)});
+            } else if (alloc_blame.len > 1) {
+                try line.print(arena, "; they are requested by {s} of the largest case", .{try blameWords(arena, alloc_blame, true)});
             }
-            try w.findings.append(arena, line.items);
+            try w.ranked.append(arena, .{ .text = line.items, .severity = severityOf(bytes), .score = scoreOf(bytes, alloc_blame), .metric = "alloc_bytes", .growth = bytes, .profile = .alloc_bytes, .blame = alloc_blame });
         }
     }
+    return rankFindings(arena, w);
+}
+
+/// Order a workload's findings by how much they explain, and list their texts.
+fn rankFindings(arena: std.mem.Allocator, w: *Workload) !void {
+    std.mem.sort(Finding, w.ranked.items, {}, struct {
+        fn more(_: void, x: Finding, y: Finding) bool {
+            return x.score > y.score;
+        }
+    }.more);
+    for (w.ranked.items) |f| try w.findings.append(arena, f.text);
 }
 
 // ---------------------------------------------------------------------------
@@ -809,30 +1056,37 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
         largest = c;
     };
     if (largest) |c| {
-        const frames = table.frames();
-        const stacks_ = table.stacks();
-        var self: std.StringArrayHashMapUnmanaged(u64) = .empty;
-        for (c.cpu) |wt| {
-            const st = stacks_[@intCast(wt[0])];
-            if (st.len == 0) continue;
-            const e = self.getOrPut(out.arena, frames[st[st.len - 1]].name) catch continue;
-            if (!e.found_existing) e.value_ptr.* = 0;
-            e.value_ptr.* += wt[1];
-        }
-        const Pair = struct { name: []const u8, w: u64 };
-        var pairs: std.ArrayList(Pair) = .empty;
-        for (self.keys(), self.values()) |k, v| pairs.append(out.arena, .{ .name = k, .w = v }) catch {};
-        std.mem.sort(Pair, pairs.items, {}, struct {
-            fn less(_: void, a: Pair, b: Pair) bool {
-                return a.w > b.w;
-            }
-        }.less);
+        const pairs = selfTime(out.arena, table, c);
         out.p("  self time ({s}, {d} samples):", .{ c.label, c.cpu_total });
-        for (pairs.items[0..@min(4, pairs.items.len)], 0..) |pr, i| {
+        for (pairs[0..@min(4, pairs.len)], 0..) |pr, i| {
             out.p("{s} {s} {d:.1}%", .{ if (i == 0) "" else ",", pr.name, 100 * @as(f64, @floatFromInt(pr.w)) / @as(f64, @floatFromInt(c.cpu_total)) });
         }
         out.p("\n", .{});
     }
+}
+
+const SelfPair = struct { name: []const u8, w: u64 };
+
+/// Self time in a case's CPU profile by leaf function name, largest first.
+fn selfTime(arena: std.mem.Allocator, table: *const model.Table, c: *const Case) []const SelfPair {
+    const frames = table.frames();
+    const stacks_ = table.stacks();
+    var self: std.StringArrayHashMapUnmanaged(u64) = .empty;
+    for (c.cpu) |wt| {
+        const st = stacks_[@intCast(wt[0])];
+        if (st.len == 0) continue;
+        const e = self.getOrPut(arena, frames[st[st.len - 1]].name) catch continue;
+        if (!e.found_existing) e.value_ptr.* = 0;
+        e.value_ptr.* += wt[1];
+    }
+    var pairs: std.ArrayList(SelfPair) = .empty;
+    for (self.keys(), self.values()) |k, v| pairs.append(arena, .{ .name = k, .w = v }) catch {};
+    std.mem.sort(SelfPair, pairs.items, {}, struct {
+        fn less(_: void, a: SelfPair, b: SelfPair) bool {
+            return a.w > b.w;
+        }
+    }.less);
+    return pairs.items;
 }
 
 fn writeSummary(j: *std.json.Stringify, s: stats.Summary, values: []const u64) !void {
@@ -1024,6 +1278,431 @@ fn writeFolded(arena: std.mem.Allocator, table: *const model.Table, path: []cons
 }
 
 // ---------------------------------------------------------------------------
+// Agent output (see agent.zig)
+
+fn metricWords(metric: []const u8) []const u8 {
+    const names = .{
+        .{ "ns", "time" },
+        .{ "instructions", "instructions" },
+        .{ "allocs", "allocations" },
+        .{ "alloc_bytes", "requested bytes" },
+        .{ "peak_live_bytes", "peak live bytes" },
+    };
+    inline for (names) |n| if (std.mem.eql(u8, metric, n[0])) return n[1];
+    return metric;
+}
+
+fn metricIndex(metric: []const u8) usize {
+    for (metric_names, 0..) |m, i| if (std.mem.eql(u8, m, metric)) return i;
+    return 0;
+}
+
+/// A case's median of metric `m`, with its unit.
+fn caseValue(arena: std.mem.Allocator, c: *const Case, m: usize) []const u8 {
+    const v = c.summary[m].median;
+    return switch (m) {
+        0 => agent.fmtDuration(arena, v),
+        4, 5, 6 => agent.fmtBytes(arena, v),
+        else => agent.fmtCount(arena, v),
+    };
+}
+
+fn sizeLabel(arena: std.mem.Allocator, c: *const Case) []const u8 {
+    if (c.size) |n| return std.fmt.allocPrint(arena, "n={d}", .{n}) catch c.label;
+    return c.label;
+}
+
+/// `path:line` when the module's file was found, else `module:line`.
+fn location(arena: std.mem.Allocator, module: []const u8, line: u32) []const u8 {
+    const path = if (bench_sources) |map| (if (map.get(module)) |s| s.path else module) else module;
+    if (line == 0) return path;
+    return std.fmt.allocPrint(arena, "{s}:{d}", .{ path, line }) catch path;
+}
+
+/// A blamed function's name for the agent: a closure by where it is.
+fn agentName(arena: std.mem.Allocator, r: FunctionRow) []const u8 {
+    if (isLambda(r.name)) {
+        if (closureWords(arena, r.module, lambdaLine(r.name))) |words| return words;
+        return "a closure";
+    }
+    return if (std.mem.startsWith(u8, r.name, "Builtin.")) r.name["Builtin.".len..] else r.name;
+}
+
+/// The declaration line and the hot line of a function, from its source.
+fn agentExcerpt(doc: *agent.Doc, r: FunctionRow, hot: u32) void {
+    const text = sourceText(r.module) orelse return;
+    const decl = if (isLambda(r.name)) lambdaLine(r.name) else r.decl_line;
+    if (decl != 0 and hot >= decl and hot - decl <= 4) {
+        agent.excerpt(doc, text, decl, hot);
+    } else {
+        if (decl != 0) agent.excerpt(doc, text, decl, decl);
+        if (hot != 0 and hot != decl) agent.excerpt(doc, text, hot, hot);
+    }
+}
+
+fn sameBlame(x: []const Blamed, y: []const Blamed) bool {
+    if (x.len == 0 or x.len != y.len) return false;
+    for (x) |a| {
+        const found = for (y) |b| {
+            if (std.mem.eql(u8, a.row.name, b.row.name) and std.mem.eql(u8, a.row.module, b.row.module)) break true;
+        } else false;
+        if (!found) return false;
+    }
+    return true;
+}
+
+const Ranked = struct { w: *const Workload, f: *const Finding };
+
+/// The bench.json an earlier run left at the same output path, if any: the
+/// agent report compares against it.
+fn loadPrevious(arena: std.mem.Allocator, path: []const u8) ?std.json.Value {
+    const bytes = profile_command.readFile(arena, path) catch return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return null;
+    if (value != .object) return null;
+    const s = value.object.get("schema") orelse return null;
+    if (s != .string or !std.mem.eql(u8, s.string, schema)) return null;
+    return value;
+}
+
+fn jsonField(v: std.json.Value, name: []const u8) ?std.json.Value {
+    return if (v == .object) v.object.get(name) else null;
+}
+
+fn jsonNumber(v: ?std.json.Value) ?f64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+fn previousWorkload(previous: std.json.Value, name: []const u8) ?std.json.Value {
+    const list = jsonField(previous, "workloads") orelse return null;
+    if (list != .array) return null;
+    for (list.array.items) |w| {
+        const n = jsonField(w, "name") orelse continue;
+        if (n == .string and std.mem.eql(u8, n.string, name)) return w;
+    }
+    return null;
+}
+
+fn previousMedian(w: std.json.Value, label: []const u8, metric: []const u8) ?f64 {
+    const cases = jsonField(w, "cases") orelse return null;
+    if (cases != .array) return null;
+    for (cases.array.items) |c| {
+        const l = jsonField(c, "label") orelse continue;
+        if (l != .string or !std.mem.eql(u8, l.string, label)) continue;
+        return jsonNumber(jsonField(jsonField(jsonField(c, "metrics") orelse return null, metric) orelse return null, "median"));
+    }
+    return null;
+}
+
+fn previousExponent(w: std.json.Value, metric: []const u8) ?f64 {
+    const growth = jsonField(w, "growth") orelse return null;
+    if (growth != .array) return null;
+    for (growth.array.items) |g| {
+        const m = jsonField(g, "metric") orelse continue;
+        if (m == .string and std.mem.eql(u8, m.string, metric)) return jsonNumber(jsonField(g, "exponent"));
+    }
+    return null;
+}
+
+/// "3.24 ms -> 99.1 us (32.7x less)".
+fn changeWords(arena: std.mem.Allocator, m: usize, before: f64, after_case: *const Case) []const u8 {
+    var shadow = after_case.*;
+    shadow.summary[m].median = before;
+    const was = caseValue(arena, &shadow, m);
+    const now = caseValue(arena, after_case, m);
+    const after = after_case.summary[m].median;
+    if (before <= 0 or after <= 0) return std.fmt.allocPrint(arena, "{s} -> {s}", .{ was, now }) catch "";
+    const ratio = if (after < before) before / after else after / before;
+    const direction = if (after < before) "less" else "more";
+    if (@abs(ratio - 1) < 0.03) return std.fmt.allocPrint(arena, "{s} -> {s} (unchanged)", .{ was, now }) catch "";
+    if (ratio >= 100) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.0}x {s})", .{ was, now, ratio, direction }) catch "";
+    if (ratio >= 10) return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.1}x {s})", .{ was, now, ratio, direction }) catch "";
+    return std.fmt.allocPrint(arena, "{s} -> {s} ({d:.2}x {s})", .{ was, now, ratio, direction }) catch "";
+}
+
+fn printChanges(doc: *agent.Doc, arena: std.mem.Allocator, workloads: []const Workload, previous: std.json.Value) void {
+    doc.section("Change since the previous run");
+    doc.p("compared with the bench.json the previous run left here ({s} build then)\n", .{if (jsonField(previous, "instrumented")) |x| (if (x == .bool and x.bool) "instrumented" else "plain") else "unknown"});
+    for (workloads) |*w| {
+        const old = previousWorkload(previous, w.name) orelse {
+            doc.p("- {s}: new workload\n", .{w.name});
+            continue;
+        };
+        const c = &w.cases[w.cases.len - 1];
+        doc.p("- {s} at {s}:", .{ w.name, sizeLabel(arena, c) });
+        var first = true;
+        for ([_]usize{ 0, 1, 4 }) |m| {
+            if (m == 1 and !counters.available) continue;
+            const before = previousMedian(old, c.label, metric_names[m]) orelse continue;
+            doc.p("{s} {s} {s}", .{ if (first) "" else ";", metricWords(metric_names[m]), changeWords(arena, m, before, c) });
+            first = false;
+        }
+        if (first) doc.raw(" no matching case in the previous run");
+        doc.raw("\n");
+        var grew = false;
+        for ([_][]const u8{ headlineName(), "alloc_bytes" }) |metric| {
+            const before = previousExponent(old, metric) orelse continue;
+            const now = growthOf(w, metric) orelse continue;
+            if (@abs(before - now.exponent) < 0.1) continue;
+            doc.p("{s}{s} n^{d:.2} -> n^{d:.2}", .{ if (grew) "; " else "  growth: ", metricWords(metric), before, now.exponent });
+            grew = true;
+        }
+        if (grew) doc.raw("\n");
+    }
+}
+
+const AgentContext = struct {
+    /// The bench.json of the previous run at the same output path.
+    previous: ?std.json.Value = null,
+    executable: []const u8,
+    /// The options given, to repeat in the commands printed.
+    flags: []const []const u8,
+    json_path: []const u8,
+    folded_dir: []const u8,
+    notes: []const []const u8,
+    total_ns: u64,
+};
+
+fn benchCommand(arena: std.mem.Allocator, ctx: *const AgentContext, workload: ?[]const u8) []const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    text.print(arena, "{s} bench", .{agent.shellWord(arena, ctx.executable)}) catch {};
+    if (workload) |name| text.print(arena, " {s}", .{agent.shellWord(arena, name)}) catch {};
+    for (ctx.flags) |f| text.print(arena, " {s}", .{agent.shellWord(arena, f)}) catch {};
+    text.appendSlice(arena, " --agent") catch {};
+    return text.items;
+}
+
+fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []const Workload, ctx: *const AgentContext) void {
+    var doc = agent.Doc.init(arena);
+    var ranked: std.ArrayList(Ranked) = .empty;
+    var major: usize = 0;
+    var minor: usize = 0;
+    var growing: usize = 0;
+    for (workloads) |*w| {
+        var grows = false;
+        for (w.ranked.items) |*f| {
+            if (f.severity == .info and f.growth != null) continue;
+            ranked.append(arena, .{ .w = w, .f = f }) catch {};
+            switch (f.severity) {
+                .major => major += 1,
+                .minor => minor += 1,
+                .info => {},
+            }
+            if (f.severity != .info) grows = true;
+        }
+        if (grows) growing += 1;
+    }
+    std.mem.sort(Ranked, ranked.items, {}, struct {
+        fn more(_: void, x: Ranked, y: Ranked) bool {
+            if (x.f.score != y.f.score) return x.f.score > y.f.score;
+            return @backingInt(x.f.severity) < @backingInt(y.f.severity);
+        }
+    }.more);
+
+    doc.p("# roc-star bench: {s} ({d} workload{s})\n", .{ std.fs.path.basename(ctx.executable), workloads.len, if (workloads.len == 1) "" else "s" });
+    if (major + minor > 0) {
+        const worst = ranked.items[0];
+        doc.p("verdict: {d} major and {d} minor finding{s} of super-linear growth in {d} of {d} workloads; worst: {s}: {s} grow as n^{d:.2} ({s})\n", .{
+            major,                       minor,                     if (major + minor == 1) "" else "s", growing, workloads.len, worst.w.name,
+            metricWords(worst.f.metric), worst.f.growth.?.exponent, worst.f.growth.?.class.words(),
+        });
+    } else if (ranked.items.len > 0) {
+        doc.p("verdict: no super-linear growth; where the time goes is listed below\n", .{});
+    } else doc.p("verdict: no super-linear growth in {d} workload{s}\n", .{ workloads.len, if (workloads.len == 1) "" else "s" });
+    doc.p("build: {s}; debug info: {s}; instruction counts: {s}; measured in {d:.1} s\n", .{
+        if (session.instrumented) "instrumented (--fuzz), numbers distorted" else "plain (no --fuzz)",
+        if (table.debug_info) "yes" else "no",
+        if (counters.available) "yes" else "no",
+        @as(f64, @floatFromInt(ctx.total_ns)) / 1e9,
+    });
+
+    doc.section("Findings");
+    if (ranked.items.len == 0) doc.raw("none\n");
+    for (ranked.items, 1..) |item, number| {
+        const w = item.w;
+        const f = item.f;
+        const largest = &w.cases[w.largest orelse w.cases.len - 1];
+        if (f.growth) |g| {
+            doc.p("### {d}. {s}: {s} grow as n^{d:.2} ({s}){s}\n", .{ number, w.name, metricWords(f.metric), g.exponent, g.class.words(), if (f.severity == .minor) " [minor]" else "" });
+            const m = metricIndex(f.metric);
+            const smallest = &w.cases[0];
+            doc.p("- evidence: {s} {s} at {s} -> {s} at {s} (n^{d:.2}, r2 {d:.2});", .{ metricWords(f.metric), caseValue(arena, smallest, m), sizeLabel(arena, smallest), caseValue(arena, largest, m), sizeLabel(arena, largest), g.exponent, g.r2 });
+            var first = true;
+            for (w.growth.items) |gr| {
+                if (std.mem.eql(u8, gr.metric, f.metric) or std.mem.eql(u8, gr.metric, "cycles") or std.mem.eql(u8, gr.metric, "realloc_moved_bytes")) continue;
+                doc.p("{s} {s} n^{d:.2}", .{ if (first) "" else ",", metricWords(gr.metric), gr.fit.exponent });
+                first = false;
+            }
+            doc.raw("\n");
+            // What the allocation growths say about the cause.
+            if (std.mem.eql(u8, f.metric, "alloc_bytes")) if (growthOf(w, "allocs")) |count_growth| {
+                const per = g.exponent - count_growth.exponent;
+                if (per >= 0.5) {
+                    doc.p("- reading: allocations grow as n^{d:.2} but bytes per allocation as n^{d:.2}: each step allocates (copies) something whose size grows with n, such as a whole list or string\n", .{ count_growth.exponent, per });
+                } else if (count_growth.exponent >= 1.5) {
+                    doc.p("- reading: the number of allocations itself grows as n^{d:.2}: something allocates inside a loop nested in another\n", .{count_growth.exponent});
+                }
+            };
+        } else {
+            doc.p("### {d}. {s}: where the time goes ({s}, {d} case{s}, no growth to fit)\n", .{ number, w.name, @tagName(w.kind), w.cases.len, if (w.cases.len == 1) "" else "s" });
+            doc.p("- evidence: {s} per run, {s} allocations, {s} requested at {s}\n", .{ caseValue(arena, largest, 0), caseValue(arena, largest, 3), caseValue(arena, largest, 4), sizeLabel(arena, largest) });
+        }
+        var earlier: ?usize = null;
+        for (ranked.items[0 .. number - 1], 1..) |prev, k| {
+            if (sameBlame(prev.f.blame, f.blame)) {
+                earlier = k;
+                break;
+            }
+        }
+        const unit: []const u8 = if (f.profile == .cpu) "CPU samples" else "requested bytes";
+        if (f.blame.len == 0) {
+            doc.raw("- blamed: no function carries a large part of it; see the self time under Workloads\n");
+        } else if (earlier) |k| {
+            doc.p("- blamed: the same functions as finding {d} ({s}: ", .{ k, unit });
+            for (f.blame, 0..) |x, i| doc.p("{s}{s} {d:.1}%", .{ if (i == 0) "" else ", ", agentName(arena, x.row), x.row.share_largest * 100 });
+            doc.raw(")\n");
+        } else {
+            if (f.growth != null) {
+                doc.p("- blamed (share of {s} at {s}; together they carry {d:.0}% of the growth):\n", .{ unit, sizeLabel(arena, largest), explained(f.blame) * 100 });
+            } else doc.p("- hot functions (inclusive share of {s} at {s}):\n", .{ unit, sizeLabel(arena, largest) });
+            for (f.blame) |x| {
+                doc.p("  - {s} at {s}: {d:.1}%", .{ agentName(arena, x.row), location(arena, x.row.module, x.line), x.row.share_largest * 100 });
+                if (f.growth != null) if (x.row.fit) |rf| doc.p(", grows as n^{d:.2}", .{rf.exponent});
+                if (x.path.len > 0) {
+                    doc.raw("; via ");
+                    for (x.path, 0..) |name, i| doc.p("{s}{s}", .{ if (i == 0) "" else " > ", name });
+                }
+                doc.raw("\n");
+                agentExcerpt(&doc, x.row, x.line);
+            }
+        }
+        doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, w.name)});
+    }
+
+    if (ctx.previous) |previous| printChanges(&doc, arena, workloads, previous);
+
+    doc.section("Workloads");
+    for (workloads) |*w| {
+        doc.p("### {s} ({s}, {d} case{s})\n", .{ w.name, @tagName(w.kind), w.cases.len, if (w.cases.len == 1) "" else "s" });
+        if (w.growth.items.len > 0) {
+            doc.raw("growth:");
+            var first = true;
+            for (w.growth.items) |g| {
+                if (std.mem.eql(u8, g.metric, "cycles") or std.mem.eql(u8, g.metric, "realloc_moved_bytes")) continue;
+                doc.p("{s} {s} n^{d:.2}", .{ if (first) "" else ",", metricWords(g.metric), g.fit.exponent });
+                first = false;
+            }
+            doc.raw("\n");
+        }
+        // At most three cases: the smallest, one in the middle, the largest.
+        var picks: [3]usize = .{ 0, w.cases.len / 2, w.cases.len - 1 };
+        var n_picks: usize = 3;
+        if (w.cases.len <= 3) {
+            for (0..w.cases.len) |i| picks[i] = i;
+            n_picks = w.cases.len;
+        }
+        doc.p("| case | time | {s}allocs | requested | peak live |\n|---|---:|{s}---:|---:|---:|\n", .{ if (counters.available) "instructions | " else "", if (counters.available) "---:|" else "" });
+        for (picks[0..n_picks]) |i| {
+            const c = &w.cases[i];
+            doc.p("| {s} | {s} | ", .{ sizeLabel(arena, c), caseValue(arena, c, 0) });
+            if (counters.available) doc.p("{s} | ", .{caseValue(arena, c, 1)});
+            doc.p("{s} | {s} | {s} |\n", .{ caseValue(arena, c, 3), caseValue(arena, c, 4), caseValue(arena, c, 5) });
+        }
+        if (w.cases.len > n_picks) doc.p("({d} of {d} cases shown; all are in the JSON report)\n", .{ n_picks, w.cases.len });
+        var largest: ?*const Case = null;
+        for (w.cases) |*c| if (c.cpu_total > 0) {
+            largest = c;
+        };
+        if (largest) |c| {
+            const pairs = selfTime(arena, table, c);
+            doc.p("self time at {s}:", .{sizeLabel(arena, c)});
+            var listed: usize = 0;
+            var copying = false;
+            for (pairs) |pr| {
+                if (listed == 3) break;
+                if (std.mem.startsWith(u8, pr.name, "<unnamed")) continue;
+                const name = if (std.mem.startsWith(u8, pr.name, "dev_wrappers.roc_builtins_")) pr.name["dev_wrappers.roc_builtins_".len..] else pr.name;
+                doc.p("{s} {s} {d:.1}%", .{ if (listed == 0) "" else ",", name, 100 * @as(f64, @floatFromInt(pr.w)) / @as(f64, @floatFromInt(c.cpu_total)) });
+                if (std.mem.eql(u8, name, "memmove") or std.mem.eql(u8, name, "memcpy")) copying = true;
+                listed += 1;
+            }
+            doc.raw(if (copying) " (memmove/memcpy: the time is spent copying bytes)\n" else "\n");
+        }
+    }
+
+    doc.section("Limits");
+    var limits: usize = 0;
+    if (session.instrumented) {
+        doc.raw("- build: instrumented (--fuzz): coverage counters and comparison tracing inflate every number, often several-fold; rebuild with `roc build --debug` to benchmark\n");
+        limits += 1;
+    }
+    if (!table.debug_info) {
+        doc.raw("- no debug info: functions are addresses; rebuild with --debug\n");
+        limits += 1;
+    }
+    for (workloads) |*w| {
+        for (w.growth.items) |g| {
+            if (std.mem.eql(u8, g.metric, "cycles") or std.mem.eql(u8, g.metric, "realloc_moved_bytes")) continue;
+            if (g.fit.r2 < 0.9) {
+                doc.p("- {s}: the fit of {s} is loose (r2 {d:.2}); treat n^{d:.2} as rough\n", .{ w.name, metricWords(g.metric), g.fit.r2, g.fit.exponent });
+                limits += 1;
+            }
+        }
+        if (w.kind == .workload and w.cases.len < 3) {
+            doc.p("- {s}: {d} sizes are too few to fit growth (needs 3)\n", .{ w.name, w.cases.len });
+            limits += 1;
+        }
+        for (w.cases) |*c| {
+            if (c.runs < 10) {
+                doc.p("- {s} / {s}: only {d} timed runs\n", .{ w.name, sizeLabel(arena, c), c.runs });
+                limits += 1;
+            }
+            if (c.summary[0].median < 5000) {
+                doc.p("- {s} / {s}: a run takes {s}, near the clock's 41.7 ns resolution; trust instructions over time\n", .{ w.name, sizeLabel(arena, c), agent.fmtDuration(arena, c.summary[0].median) });
+                limits += 1;
+                break;
+            }
+        }
+    }
+    for (ctx.notes) |n| {
+        const few_samples = std.mem.startsWith(u8, n, "cpu: ") and std.mem.indexOf(u8, n, " has only ") != null;
+        const mismatch = std.mem.startsWith(u8, n, "allocations: ") and std.mem.indexOf(u8, n, " saw ") != null;
+        if (few_samples or mismatch) {
+            doc.p("- {s}\n", .{n});
+            limits += 1;
+        }
+    }
+    var missing: std.ArrayList(u8) = .empty;
+    for (workloads) |*w| for (w.ranked.items) |f| for (f.blame) |x| {
+        if (x.row.kind != .roc or sourceText(x.row.module) != null) continue;
+        if (std.mem.indexOf(u8, missing.items, x.row.module) != null) continue;
+        missing.print(arena, "{s}{s}", .{ if (missing.items.len == 0) "" else ", ", x.row.module }) catch {};
+    };
+    if (missing.items.len > 0) {
+        doc.p("- no source found for {s} (searched 4 levels below the current and executable directories); pass --source-dir=DIR for excerpts\n", .{missing.items});
+        limits += 1;
+    }
+    if (limits == 0) doc.raw("none\n");
+
+    doc.section("Next commands");
+    var app_source: ?[]const u8 = null;
+    if (bench_sources) |map| for (map.values()) |s| {
+        if (std.mem.startsWith(u8, s.text, "app ") or std.mem.startsWith(u8, s.text, "app[")) app_source = s.path;
+    };
+    if (app_source) |path| {
+        const build = std.fmt.allocPrint(arena, "roc build {s} {s} --output={s}", .{ if (session.instrumented) "--fuzz" else "--debug", agent.shellWord(arena, path), agent.shellWord(arena, ctx.executable) }) catch "";
+        doc.command("rebuild after a change", build);
+    } else doc.p("- rebuild after a change: `roc build --debug APP.roc --output={s}`\n", .{agent.shellWord(arena, ctx.executable)});
+    doc.command("re-run every workload", benchCommand(arena, ctx, null));
+    doc.p("- full report: `{s}` (format {s}; per-case runs, profiles, stacks, sources); folded stacks: `{s}/`\n", .{ ctx.json_path, schema, ctx.folded_dir });
+    doc.emit();
+}
+
+// ---------------------------------------------------------------------------
 
 pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     host = adapter;
@@ -1071,16 +1750,18 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     session = profile_command.openSession(arena, &popts);
     profile_command.calibrateCounters();
 
-    const tty = std.c.isatty(1) != 0;
+    const tty = std.c.isatty(1) != 0 and !agent.enabled;
     var out: Out = .{ .arena = arena };
-    out.p("bench: {d} workload{s}, {s} build{s}\n", .{
-        workloads.items.len,
-        if (workloads.items.len == 1) "" else "s",
-        if (session.instrumented) "instrumented (--fuzz)" else "plain",
-        if (session.instrumented) ": NUMBERS ARE DISTORTED by coverage instrumentation and comparison tracing; rebuild without --fuzz to benchmark" else "",
-    });
-    writeFd(1, out.buf.items);
-    out.buf.clearRetainingCapacity();
+    if (!agent.enabled) {
+        out.p("bench: {d} workload{s}, {s} build{s}\n", .{
+            workloads.items.len,
+            if (workloads.items.len == 1) "" else "s",
+            if (session.instrumented) "instrumented (--fuzz)" else "plain",
+            if (session.instrumented) ": NUMBERS ARE DISTORTED by coverage instrumentation and comparison tracing; rebuild without --fuzz to benchmark" else "",
+        });
+        writeFd(1, out.buf.items);
+        out.buf.clearRetainingCapacity();
+    }
 
     armed = true;
     var raw = capture.RawStacks.init(gpa);
@@ -1106,8 +1787,10 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     const table = model.Table.create(arena, session.instrumented) catch fail("out of memory", .{});
     for (workloads.items) |*w| {
         for (w.cases) |*c| symbolize(arena, table, &raw, c) catch |err| fail("cannot symbolize: {s}", .{@errorName(err)});
-        analyse(arena, table, w) catch |err| fail("analysis failed: {s}", .{@errorName(err)});
     }
+    // Before the analysis, which names closures by their place in the source.
+    bench_sources = table.sources(arena, o.source_dirs.items, session.executable) catch null;
+    for (workloads.items) |*w| analyse(arena, table, w) catch |err| fail("analysis failed: {s}", .{@errorName(err)});
 
     // Notes.
     var notes: std.ArrayList([]const u8) = .empty;
@@ -1137,6 +1820,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     const json = buildJson(arena, table, workloads.items, &o, notes.items) catch |err| fail("cannot build bench.json: {s}", .{@errorName(err)});
     std.Io.Dir.createDirPath(.cwd(), io(), o.output) catch |err| fail("cannot create {s}: {s}", .{ o.output, @errorName(err) });
     const json_path = std.fs.path.join(arena, &.{ o.output, "bench.json" }) catch fail("out of memory", .{});
+    const previous = if (agent.enabled) loadPrevious(arena, json_path) else null;
     quality.atomicWrite(arena, json_path, json) catch |err| fail("cannot write {s}: {s}", .{ json_path, @errorName(err) });
     const folded_dir = std.fs.path.join(arena, &.{ o.output, "folded" }) catch fail("out of memory", .{});
     std.Io.Dir.createDirPath(.cwd(), io(), folded_dir) catch |err| fail("cannot create {s}: {s}", .{ folded_dir, @errorName(err) });
@@ -1160,6 +1844,25 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         } else |err| print("report app: {s}\n", .{@errorName(err)});
     }
 
+    if (agent.enabled) {
+        var flags: std.ArrayList([]const u8) = .empty;
+        for (2..argc) |i| {
+            const arg = std.mem.span(argv[i]);
+            if (!std.mem.startsWith(u8, arg, "-") or std.mem.startsWith(u8, arg, "--target=") or std.mem.eql(u8, arg, "--serve") or std.mem.eql(u8, arg, "--no-open")) continue;
+            flags.append(arena, arg) catch {};
+        }
+        printAgent(arena, table, workloads.items, &.{
+            .previous = previous,
+            .executable = std.mem.span(argv[0]),
+            .flags = flags.items,
+            .json_path = json_path,
+            .folded_dir = folded_dir,
+            .notes = notes.items,
+            .total_ns = total_ns,
+        });
+        table.deinit();
+        std.c._exit(0);
+    }
     for (workloads.items) |*w| printWorkload(&out, table, w);
     out.p("\nmeasured in {d:.1} s; wrote {s}, {d} folded stack files in {s}", .{ @as(f64, @floatFromInt(total_ns)) / 1e9, json_path, folded_files, folded_dir });
     if (app_written) out.p(", {s}", .{app_path});

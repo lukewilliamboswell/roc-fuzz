@@ -11,6 +11,7 @@ const profile_command = @import("perf/profile_command.zig");
 const bench_command = @import("perf/bench_command.zig");
 const perf = @import("perf/search.zig");
 const perf_budget = @import("perf/budget.zig");
+const agent = @import("perf/agent.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -746,6 +747,18 @@ fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
         executable_name,
         name,
     }) catch "skipped a bench workload\n";
+    if (agent.enabled) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        var doc = agent.Doc.init(arena.allocator());
+        const a = arena.allocator();
+        doc.p("# roc-star {s}: {s}\n", .{ command, name });
+        doc.p("verdict: skipped (exit {d}): {s} is a bench {s}, not a fuzz target; nothing was checked\n", .{ @as(u8, if (is_campaign) 0 else 2), agent.shellWord(a, name), @tagName(kind) });
+        doc.section("Next commands");
+        const bench = std.fmt.allocPrint(a, "{s} bench {s} --agent", .{ agent.shellWord(a, executable_name), agent.shellWord(a, name) }) catch "";
+        doc.command("measure it", bench);
+        doc.emit();
+        std.c._exit(if (is_campaign) 0 else 2);
+    }
     if (is_campaign) {
         writeOut(message);
         std.c._exit(0);
@@ -832,6 +845,9 @@ fn printHelp() void {
         \\  --no-detect-leaks   disable the invocation leak check
         \\  --allow-unreached-goals  report unreached goals without failing the run
         \\  --detailed          record bounded logical traces
+        \\  --agent             print one compact Markdown report on stdout for a coding agent, for
+        \\                      check, accept, run, explore, replay, minimize, reduce-corpus, profile,
+        \\                      bench and cost (also ROC_STAR_AGENT=1); files and exit codes do not change
         \\
     );
 }
@@ -1057,11 +1073,14 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     selected_name[name.asSlice().len] = 0;
     const argument = std.fmt.bufPrint(&target_argument, "--target={s}", .{name.asSlice()}) catch selectionError("fuzz target name is too long");
     quality.setTargetArgument(argument);
+    quality.setSelectorNeeded(count > 1);
     if (setenv("ROC_STAR_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
 }
 
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
+    agent.configure(argc, argv);
+    quality.setDisplayExecutable(executable_name);
     initHost();
     dispatchBench(argc, argv);
     selectTarget(argc, argv);
@@ -1073,7 +1092,8 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
         loadGoals();
         perf.costCommand(argc.*, argv.*);
         perf.prepareKeepCost(argc.*, argv.*);
-        if (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run")) perf.shareProgress();
+        // Agent output has no progress lines: the search reports into the log.
+        if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
     }
     quality.setPerformanceArguments(perf.forwardedArguments());
     dispatchQuality(argc, argv);

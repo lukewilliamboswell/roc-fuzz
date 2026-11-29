@@ -31,6 +31,7 @@ const report = @import("report.zig");
 const unwind = @import("unwind.zig");
 const assets = @import("assets.zig");
 const serve = @import("serve.zig");
+const agent = @import("agent.zig");
 
 pub const Counters = struct { allocs: u64, requested_bytes: u64 };
 
@@ -896,6 +897,12 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             quality.atomicWrite(arena, app_path, page) catch |err| print("report app: cannot write {s}: {s}\n", .{ app_path, @errorName(err) });
             app_written = true;
         } else |err| print("report app: {s}\n", .{@errorName(err)});
+    }
+    if (agent.enabled and !options.serve) {
+        var arguments: std.ArrayList([]const u8) = .empty;
+        for (2..argc) |i| arguments.append(arena, std.mem.span(argv[i])) catch {};
+        report.printAgentSummary(json, .{ .executable = std.mem.span(argv[0]), .arguments = arguments.items, .json_path = path });
+        std.c._exit(0);
     }
     report.printSummary(json);
 

@@ -3,6 +3,7 @@
 //! JSON model, so the report never depends on how the profile was captured.
 
 const std = @import("std");
+const agent = @import("agent.zig");
 const Allocator = std.mem.Allocator;
 
 const template = @embedFile("report.html");
@@ -764,6 +765,260 @@ fn summarize(arena: Allocator, out: *Out, st: Style, json: []const u8) !void {
             out.raw("\n");
         }
     }
+}
+
+// ---------------------------------------------------------------- agent
+
+pub const AgentInfo = struct {
+    /// The executable as the user named it.
+    executable: []const u8,
+    /// The arguments after `profile`, to repeat.
+    arguments: []const []const u8,
+    json_path: []const u8,
+};
+
+/// Where a profile's sample of a function lands most often: the line of
+/// its innermost frame, weighted.
+fn hotLines(arena: Allocator, model: *const Model, p: *const Profile) ![]u32 {
+    const n = model.functions.len;
+    const best = try arena.alloc(u32, n);
+    @memset(best, 0);
+    var weights: std.AutoHashMapUnmanaged(u64, f64) = .empty;
+    const top = try arena.alloc(f64, n);
+    @memset(top, 0);
+    for (p.weights) |w| {
+        const st = model.stacks[w.stack];
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var j = st.len;
+        while (j > 0) {
+            j -= 1;
+            const f = model.frame_fn[st[j]];
+            if ((try seen.getOrPut(arena, f)).found_existing) continue;
+            const line = model.frame_line[st[j]];
+            if (line == 0) continue;
+            const key = (@as(u64, f) << 32) | line;
+            const e = try weights.getOrPut(arena, key);
+            if (!e.found_existing) e.value_ptr.* = 0;
+            e.value_ptr.* += w.weight;
+            if (e.value_ptr.* > top[f]) {
+                top[f] = e.value_ptr.*;
+                best[f] = line;
+            }
+        }
+    }
+    return best;
+}
+
+const AgentSources = struct {
+    texts: ?std.json.Value,
+    paths: ?std.json.Value,
+
+    fn text(self: AgentSources, module: []const u8) ?[]const u8 {
+        return string(field(self.texts orelse return null, module));
+    }
+
+    fn location(self: AgentSources, arena: Allocator, module: []const u8, line: u32) []const u8 {
+        const path = string(field(self.paths orelse .null, module)) orelse module;
+        if (path.len == 0) return "?";
+        if (line == 0) return path;
+        return std.fmt.allocPrint(arena, "{s}:{d}", .{ path, line }) catch path;
+    }
+};
+
+fn agentExcerpt(arena: Allocator, out: *Out, sources: AgentSources, module: []const u8, line: u32) void {
+    const text = sources.text(module) orelse return;
+    var doc = agent.Doc.init(arena);
+    agent.excerpt(&doc, text, line, line);
+    out.raw(doc.buf.items);
+}
+
+/// A function's name for the agent: a closure by where it is.
+fn agentName(arena: Allocator, sources: AgentSources, f: Function) []const u8 {
+    if (std.mem.indexOfScalar(u8, f.name, '#') != null and std.mem.indexOfScalar(u8, f.name, ':') != null) {
+        const text = sources.text(f.module) orelse return "a closure";
+        const def = agent.enclosingDefinition(text, f.line) orelse return "a closure";
+        if (agent.closureField(agent.sourceLine(text, f.line) orelse "")) |name| return std.fmt.allocPrint(arena, "the `{s}` closure in {s}", .{ name, def }) catch def;
+        return std.fmt.allocPrint(arena, "the closure in {s}", .{def}) catch def;
+    }
+    return if (std.mem.startsWith(u8, f.name, "Builtin.")) f.name["Builtin.".len..] else f.name;
+}
+
+/// The agent report of a profile (see agent.zig): never fails; a profile
+/// that cannot be read prints a report saying so.
+pub fn printAgentSummary(profile_json: []const u8, info: AgentInfo) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out = Out{ .arena = arena };
+    agentSummary(arena, &out, profile_json, info) catch |err| {
+        out.print("\nroc-star: could not summarise the profile ({s}); the JSON is at {s}\n", .{ @errorName(err), info.json_path });
+    };
+    writeFd(1, out.buf.items);
+}
+
+fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) !void {
+    const model = try loadModel(arena, json);
+    const v = model.value;
+    const sources: AgentSources = .{ .texts = field(v, "sources"), .paths = field(v, "source_paths") };
+    const instrumented = if (field(v, "instrumented")) |x| x == .bool and x.bool else false;
+    const debug_info = if (field(v, "debug_info")) |x| x == .bool and x.bool else false;
+    const target = string(field(v, "target")) orelse "(unnamed target)";
+    const workload = field(v, "workload") orelse .null;
+    const n_inputs = number(field(workload, "inputs")) orelse 0;
+    var limits: std.ArrayList([]const u8) = .empty;
+
+    // The CPU profile to read: without the instrumentation's own samples
+    // when the build has it.
+    const cpu = if (instrumented) (model.profile("cpu_uninstrumented") orelse model.profile("cpu")) else model.profile("cpu");
+    var top_app: []u32 = &.{};
+    var fs: ?FnStats = null;
+    var lines: []u32 = &.{};
+    if (cpu) |p| if (p.weights.len > 0) {
+        fs = try functionStats(arena, &model, p);
+        lines = try hotLines(arena, &model, p);
+        const is_app = try arena.alloc(bool, model.functions.len);
+        for (model.functions, 0..) |f, i| is_app[i] = f.kind == .roc;
+        top_app = try topIndices(arena, fs.?.total, is_app, 6);
+    };
+
+    out.print("# roc-star profile: {s}\n", .{target});
+    out.print("verdict: profiled {d:.0} inputs from {s}", .{ n_inputs, string(field(workload, "source")) orelse "examples" });
+    if (top_app.len > 0) {
+        const f = model.functions[top_app[0]];
+        out.print("; hottest of your functions: {s} at {s}, {d:.1}% of CPU samples (inclusive)", .{ agentName(arena, sources, f), sources.location(arena, f.module, lines[top_app[0]]), 100 * fs.?.total[top_app[0]] / fs.?.sum });
+    } else if (cpu != null) out.raw("; no CPU sample landed in your code");
+    out.raw("\n");
+    out.print("build: {s}; debug info: {s}; CPU samples: {d:.0}\n", .{ if (instrumented) "instrumented (--fuzz)" else "plain (no --fuzz)", if (debug_info) "yes" else "no", if (cpu) |p| p.total else 0 });
+
+    out.raw("\n## Findings\n");
+    var number_: usize = 0;
+    if (top_app.len > 0) {
+        number_ += 1;
+        out.print("### {d}. CPU: your functions by inclusive share of samples{s}\n", .{ number_, if (instrumented) " (instrumentation samples removed)" else "" });
+        for (top_app, 0..) |i, rank| {
+            const f = model.functions[i];
+            out.print("- {s} at {s}: total {s}, self {s}\n", .{ agentName(arena, sources, f), sources.location(arena, f.module, lines[i]), fmtPct(try arena.alloc(u8, 16), fs.?.total[i], fs.?.sum), fmtPct(try arena.alloc(u8, 16), fs.?.self[i], fs.?.sum) });
+            if (rank < 3) agentExcerpt(arena, out, sources, f.module, lines[i]);
+        }
+        const self_top = try topIndices(arena, fs.?.self, null, 6);
+        out.raw("- hottest leaves (all code, self time):");
+        var listed: usize = 0;
+        for (self_top) |i| {
+            const name = model.functions[i].name;
+            if (listed == 4 or std.mem.startsWith(u8, name, "<unnamed")) continue;
+            out.print("{s} {s} {s}", .{ if (listed == 0) "" else ",", if (std.mem.startsWith(u8, name, "Builtin.")) name["Builtin.".len..] else name, fmtPct(try arena.alloc(u8, 16), fs.?.self[i], fs.?.sum) });
+            listed += 1;
+        }
+        out.raw("\n");
+    }
+    if (model.profile("alloc_bytes")) |p| if (p.weights.len > 0) {
+        number_ += 1;
+        // Site: the innermost frame of your code on the allocating stack.
+        var sites: std.AutoArrayHashMapUnmanaged(u64, f64) = .empty;
+        var sum: f64 = 0;
+        for (p.weights) |w| {
+            const s = model.stacks[w.stack];
+            if (s.len == 0) continue;
+            sum += w.weight;
+            var pick: usize = s[s.len - 1];
+            var j = s.len;
+            while (j > 0) {
+                j -= 1;
+                if (model.frame_kind[s[j]] == .roc) {
+                    pick = s[j];
+                    break;
+                }
+            }
+            const key = (@as(u64, model.frame_fn[pick]) << 32) | model.frame_line[pick];
+            const e = try sites.getOrPut(arena, key);
+            if (!e.found_existing) e.value_ptr.* = 0;
+            e.value_ptr.* += w.weight;
+        }
+        const allocs_total = if (model.profile("allocs")) |a| a.total else 0;
+        out.print("### {d}. Allocations: {s} requested in {d:.0} allocations; sites by bytes\n", .{ number_, fmtBytes(try arena.alloc(u8, 32), p.total), allocs_total });
+        const top = try topIndices(arena, sites.values(), null, 5);
+        for (top, 0..) |i, rank| {
+            if (sites.values()[i] < 0.01 * sum) continue;
+            const key = sites.keys()[i];
+            const f = model.functions[@intCast(key >> 32)];
+            const line: u32 = @truncate(key);
+            out.print("- {s} at {s}: {s} ({s})\n", .{ agentName(arena, sources, f), if (f.module.len > 0) sources.location(arena, f.module, line) else kindLabel(f.kind), fmtPct(try arena.alloc(u8, 16), sites.values()[i], sum), fmtBytes(try arena.alloc(u8, 32), sites.values()[i]) });
+            if (rank < 3 and f.kind == .roc) agentExcerpt(arena, out, sources, f.module, line);
+        }
+    };
+    const scaling = array(field(v, "scaling"));
+    var concerning: usize = 0;
+    for (scaling) |s| {
+        const k = number(field(s, "exponent")) orelse continue;
+        const r2 = number(field(s, "r2")) orelse 0;
+        if (k < 1.3 or r2 < 0.5 or std.mem.eql(u8, string(field(s, "metric")) orelse "", "cycles")) continue;
+        if (concerning == 0) {
+            number_ += 1;
+            out.print("### {d}. Scaling with input size: faster than linear (log-log fit over the inputs)\n", .{number_});
+        }
+        concerning += 1;
+        out.print("- {s} grows as size^{d:.2} (r2 {d:.2}, {s})\n", .{ string(field(s, "metric")) orelse "?", k, r2, shapeOf(k) });
+    }
+    if (concerning > 0) out.print("- find the worst input of each size: `{s} explore --maximize=instructions --agent`\n", .{agent.shellWord(arena, info.executable)});
+    if (field(v, "coverage")) |cov| {
+        var never: std.ArrayList([]const u8) = .empty;
+        for (array(field(cov, "functions"))) |f| {
+            if ((number(field(f, "edges_hit")) orelse 0) > 0) continue;
+            const module = string(field(f, "module")) orelse "";
+            if (isPlatformModule(module) or module.len == 0) continue;
+            try never.append(arena, string(field(f, "name")) orelse "?");
+        }
+        if (never.items.len > 0) {
+            number_ += 1;
+            out.print("### {d}. Coverage: {d} of your functions never ran on these inputs\n- ", .{ number_, never.items.len });
+            for (never.items[0..@min(12, never.items.len)], 0..) |n, i| out.print("{s}{s}", .{ if (i == 0) "" else ", ", n });
+            if (never.items.len > 12) out.print(", and {d} more", .{never.items.len - 12});
+            out.raw("\n");
+        }
+    }
+    const inputs = array(field(v, "inputs"));
+    if (inputs.len > 1) {
+        const metric: []const u8 = if (number(field(inputs[0], "instructions")) != null) "instructions" else "ns";
+        const vals = try arena.alloc(f64, inputs.len);
+        for (inputs, 0..) |r, i| vals[i] = number(field(r, metric)) orelse -1;
+        const top = try topIndices(arena, vals, null, 3);
+        number_ += 1;
+        out.print("### {d}. Costliest inputs by {s} (of {d})\n", .{ number_, metric, inputs.len });
+        for (top) |i| {
+            const r = inputs[i];
+            out.print("- {s}: {s} {s}, {s}, {s} allocations\n", .{ string(field(r, "name")) orelse "?", fmtField(try arena.alloc(u8, 32), metric, vals[i]), metric, fmtBytes(try arena.alloc(u8, 32), number(field(r, "size")) orelse 0), fmtCount(try arena.alloc(u8, 32), number(field(r, "allocs")) orelse 0) });
+        }
+    }
+    if (number_ == 0) out.raw("none\n");
+
+    if (instrumented) try limits.append(arena, "build: instrumented (--fuzz): coverage hooks inflate CPU time several-fold and shift shares; rebuild with `roc build --debug` for CPU numbers, keep --fuzz for coverage");
+    if (!debug_info) try limits.append(arena, "no debug info: functions show as addresses; rebuild with --debug");
+    if (cpu) |p| if (p.total < 200) try limits.append(arena, try std.fmt.allocPrint(arena, "only {d:.0} CPU samples: shares are rough; raise --time", .{p.total}));
+    if (n_inputs < 5) try limits.append(arena, "fewer than 5 inputs: no scaling fit; pass a corpus directory");
+    for (array(field(v, "notes"))) |n| if (string(n)) |s| {
+        if (std.mem.indexOf(u8, s, "DOES NOT match") != null) try limits.append(arena, "allocations: the profile's totals do not match the host counters (see notes in the JSON)");
+    };
+    if (field(v, "sources") == null and top_app.len > 0) try limits.append(arena, "no source found for your modules (searched 4 levels below the current and executable directories); pass --source-dir=DIR for excerpts");
+    out.raw("\n## Limits\n");
+    if (limits.items.len == 0) out.raw("none\n");
+    for (limits.items) |l| out.print("- {s}\n", .{l});
+
+    out.raw("\n## Next commands\n");
+    var rerun: std.ArrayList(u8) = .empty;
+    try rerun.print(arena, "{s} profile", .{agent.shellWord(arena, info.executable)});
+    for (info.arguments) |a| try rerun.print(arena, " {s}", .{agent.shellWord(arena, a)});
+    try rerun.appendSlice(arena, " --agent");
+    var app: []const u8 = "APP.roc";
+    if (sources.paths) |paths| if (paths == .object) {
+        var it = paths.object.iterator();
+        while (it.next()) |entry| {
+            const text = sources.text(entry.key_ptr.*) orelse continue;
+            if (std.mem.startsWith(u8, text, "app ")) app = string(entry.value_ptr.*) orelse app;
+        }
+    };
+    out.print("- rebuild after a change: `roc build {s} {s} --output={s}`\n", .{ if (instrumented) "--fuzz" else "--debug", agent.shellWord(arena, app), agent.shellWord(arena, info.executable) });
+    out.print("- re-run: `{s}`\n", .{rerun.items});
+    out.print("- full report: `{s}` (format roc-star-profile/0; frames, stacks, per-input metrics, sources)\n", .{info.json_path});
 }
 
 fn printSites(arena: Allocator, out: *Out, st: Style, model: *const Model, p: *const Profile, title: []const u8) !void {
