@@ -445,6 +445,14 @@ fn printFailureSuggestions() void {
 
 fn finishRocFailure() noreturn {
     perf.flushWitnesses();
+    if (bench_command.current_case) |name| {
+        // A bench case runs in a process of its own; the bench marks the
+        // case failed and goes on.
+        writeErr("[roc-star bench] the case that failed: ");
+        writeErr(name);
+        writeErr("\n");
+        std.c._exit(1);
+    }
     if (profile_command.current_name) |name| {
         writeErr("[roc-star profile] the input that failed: ");
         writeErr(name);
@@ -730,6 +738,11 @@ fn skipBenchTargets(argc: c_int, argv: [*][*:0]u8) void {
     const kind = benchKind(selected_target) orelse return;
     const allowed = [_][]const u8{ "examples", "show", "help", "--help", "-h" };
     for (allowed) |a| if (std.mem.eql(u8, command, a)) return;
+    // A command's own help is printed whatever the target.
+    for (2..@as(usize, @intCast(argc))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return;
+    }
     // libFuzzer worker protocol and raw flags are never a user's command.
     if (std.mem.startsWith(u8, command, "__") or (std.mem.startsWith(u8, command, "-") and !std.mem.startsWith(u8, command, "--"))) return;
     const name = std.mem.sliceTo(&selected_name, 0);
