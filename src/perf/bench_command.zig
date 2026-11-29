@@ -1678,6 +1678,14 @@ fn findings(arena: std.mem.Allocator, table: *const model.Table, w: *Workload, s
         if (!cpu_stacks.withheld()) for (w.functions.items) |r| {
             if (!(r.kind == .roc or r.kind == .builtin) or isWrapper(r)) continue;
             if (listed.items.len == 3) break;
+            // A wrapper whose share is nearly that of a function it holds
+            // says nothing more: name the inner one only.
+            const wraps = for (w.functions.items) |q| {
+                if (q.kind != .roc and q.kind != .builtin) continue;
+                if (std.mem.eql(u8, q.name, r.name) and std.mem.eql(u8, q.module, r.module)) continue;
+                if (r.share_largest - q.share_largest < 0.01 and r.share_largest >= q.share_largest and within(table, weights, q, r)) break true;
+            } else false;
+            if (wraps) continue;
             if (listed.items.len > 0) try text.appendSlice(arena, ", ");
             try text.print(arena, "{s} {d:.1}%", .{ try functionLabel(arena, r), r.share_largest * 100 });
             try listed.append(arena, .{ .row = r, .part = r.share_largest, .line = hotLine(table, weights, r), .path = try callPath(arena, table, weights, r) });
@@ -1686,7 +1694,7 @@ fn findings(arena: std.mem.Allocator, table: *const model.Table, w: *Workload, s
             .text = if (cpu_stacks.withheld())
                 try std.fmt.allocPrint(arena, "where the time goes is not known{s}", .{try attributionWords(arena, w, cpu_stacks, .cpu)})
             else
-                try std.fmt.allocPrint(arena, "most of the time is in {s} (inclusive share of CPU samples){s}", .{ text.items, if (cpu_stacks.caveat()) try attributionWords(arena, w, cpu_stacks, .cpu) else "" }),
+                try std.fmt.allocPrint(arena, "most of the time is in {s} (inclusive shares of CPU samples: a function's share includes what it calls, so shares of nested functions overlap){s}", .{ text.items, if (cpu_stacks.caveat()) try attributionWords(arena, w, cpu_stacks, .cpu) else "" }),
             .severity = .info,
             .score = 0,
             .metric = "",
