@@ -515,7 +515,7 @@ pub fn build(arena: std.mem.Allocator, input: Input) ![]u8 {
                 const entry = try fn_index.getOrPut(arena, .{ .name = f.name, .module = f.module });
                 if (!entry.found_existing) {
                     entry.value_ptr.* = function_cov.items.len;
-                    try function_cov.append(arena, .{ .name = f.name, .module = f.module, .line = f.decl_line, .kind = @tagName(symbols.kindForModule(f.module)), .edges = 0, .edges_hit = 0 });
+                    try function_cov.append(arena, .{ .name = f.name, .module = f.module, .line = f.decl_line, .kind = @tagName(symbols.kindForFrame(f.module, f.name)), .edges = 0, .edges_hit = 0 });
                 }
             }
             var out_frames: [symbols.max_frames_per_pc]symbols.Frame = undefined;

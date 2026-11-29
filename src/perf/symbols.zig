@@ -910,6 +910,65 @@ pub fn classifySymbol(name: []const u8) Kind {
     return .host;
 }
 
+/// The platform's `main.roc` and an app file named `main.roc` are both
+/// module `main` in debug info, so a `main` frame is the platform's only when
+/// it is one of these functions, an exported `roc_star_` wrapper, or a
+/// closure on one of their lines. The test below keeps the lists in step
+/// with platform/main.roc.
+pub const platform_main_functions = [_][]const u8{
+    "build_for_host",         "target_count_for_host", "selected",       "name_for_host",
+    "example_count_for_host", "example_for_host",      "goals_for_host", "run_for_host!",
+    "show_for_host",
+};
+pub const platform_main_lines = [_]u32{ 60, 63, 66, 69, 72, 75, 78, 81, 84 };
+
+/// The kind of a frame of `module` named `name`; see `platform_main_functions`.
+pub fn kindForFrame(module: []const u8, name: []const u8) Kind {
+    if (!std.mem.eql(u8, module, "main")) return kindForModule(module);
+    return if (isPlatformMain(name)) .platform else .roc;
+}
+
+pub fn isPlatformMain(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "roc_star_")) return true;
+    const bare = if (std.mem.startsWith(u8, name, "main.")) name[5..] else name;
+    for (platform_main_functions) |f| if (std.mem.eql(u8, bare, f)) return true;
+    // A closure: `main:LINE#N`.
+    if (std.mem.startsWith(u8, name, "main:")) {
+        const end = std.mem.indexOfScalar(u8, name, '#') orelse name.len;
+        const line = std.fmt.parseInt(u32, name[5..end], 10) catch return false;
+        for (platform_main_lines) |l| if (l == line) return true;
+    }
+    return false;
+}
+
+test "platform main functions match platform/main.roc" {
+    const a = std.testing.allocator;
+    const text = std.Io.Dir.cwd().readFileAlloc(std.testing.io, "platform/main.roc", a, .limited(1 << 20)) catch return error.SkipZigTest;
+    defer a.free(text);
+    var found: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var number: u32 = 0;
+    while (lines.next()) |line| {
+        number += 1;
+        if (line.len == 0 or line[0] == ' ' or line[0] == '\t' or line[0] == '#') continue;
+        const eq = std.mem.indexOf(u8, line, " = ") orelse continue;
+        const name = line[0..eq];
+        if (std.mem.indexOfAny(u8, name, " :") != null) continue;
+        try std.testing.expect(isPlatformMain(name));
+        var on_line = false;
+        for (platform_main_lines) |l| on_line = on_line or l == number;
+        try std.testing.expect(on_line);
+        found += 1;
+    }
+    try std.testing.expectEqual(platform_main_functions.len, found);
+    try std.testing.expectEqual(platform_main_lines.len, found);
+    try std.testing.expect(isPlatformMain("main:81#2"));
+    try std.testing.expect(!isPlatformMain("main:18#1"));
+    try std.testing.expect(!isPlatformMain("push"));
+    try std.testing.expectEqual(Kind.roc, kindForFrame("main", "push"));
+    try std.testing.expectEqual(Kind.platform, kindForFrame("Fuzz", "push"));
+}
+
 pub fn kindForModule(module: []const u8) Kind {
     if (std.mem.eql(u8, module, "Builtin")) return .builtin;
     if (std.mem.eql(u8, module, "<roc-generated>")) return .runtime;
@@ -1076,14 +1135,14 @@ const DwarfIndex = struct {
         var i: usize = 0;
         if (n == none) {
             // Roc CU code outside any subprogram DIE.
-            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = kindForModule(loc_module), .inlined = false };
+            out[0] = .{ .name = "<roc code>", .module = loc_module, .line = loc_line, .kind = kindForFrame(loc_module, ""), .inlined = false };
             return 1;
         }
         while (n != none and i < max_frames_per_pc) : (i += 1) {
             const node = d.nodes[n];
             const f = d.funcs[node.func];
             const module = if (loc_module.len != 0) loc_module else f.module;
-            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = kindForModule(module), .inlined = node.inlined };
+            out[i] = .{ .name = f.display, .module = module, .line = loc_line, .kind = kindForFrame(module, f.display), .inlined = node.inlined };
             loc_module = node.call_module;
             loc_line = node.call_line;
             n = node.parent;

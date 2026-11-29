@@ -1030,10 +1030,9 @@ fn isAnalysed(kind: symbols.Kind) bool {
 
 /// Harness frames: the platform glue every sample passes through.
 fn isHarness(name: []const u8, module: []const u8) bool {
-    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target", "main" };
+    const glue = [_][]const u8{ "Bench", "Fuzz", "Star", "Target" };
     for (glue) |m| if (std.mem.eql(u8, module, m)) return true;
-    _ = name;
-    return false;
+    return std.mem.eql(u8, module, "main") and symbols.isPlatformMain(name);
 }
 
 fn mergeWeights(arena: std.mem.Allocator, table: *model.Table, raw: *const capture.RawStacks, keys: []const u32, weights: []const u64) ![]const [2]u64 {

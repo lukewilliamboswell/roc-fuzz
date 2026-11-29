@@ -287,6 +287,13 @@ pub fn foldedText(arena: Allocator, model: *const Model, p: *const Profile) ![]u
 
 const platform_modules = [_][]const u8{ "Fuzz", "Star", "Target", "Arbitrary", "Binary", "Blast", "Circuit", "Engine", "Model", "Solve", "Term", "solver", "main", "Builtin" };
 
+/// A coverage function of the platform: by its recorded kind, which tells
+/// the platform's `main.roc` from an app file of that name, else its module.
+fn isPlatformFunction(f: std.json.Value) bool {
+    if (string(field(f, "kind"))) |kind| return std.mem.eql(u8, kind, "platform") or std.mem.eql(u8, kind, "builtin");
+    return isPlatformModule(string(field(f, "module")) orelse "");
+}
+
 fn isPlatformModule(m: []const u8) bool {
     for (platform_modules) |p| if (std.mem.eql(u8, p, m)) return true;
     return false;
@@ -680,7 +687,7 @@ fn summarize(arena: Allocator, out: *Out, st: Style, json: []const u8) !void {
         for (fns) |f| {
             if ((number(field(f, "edges_hit")) orelse 0) > 0) {
                 reached += 1;
-            } else if (!isPlatformModule(string(field(f, "module")) orelse "")) {
+            } else if (!isPlatformFunction(f)) {
                 try never.append(arena, string(field(f, "name")) orelse "?");
             }
         }
@@ -918,8 +925,8 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
         var never: std.ArrayList([]const u8) = .empty;
         for (array(field(cov, "functions"))) |f| {
             if ((number(field(f, "edges_hit")) orelse 0) > 0) continue;
-            const module = string(field(f, "module")) orelse "";
-            if (isPlatformModule(module) or module.len == 0) continue;
+            const module: []const u8 = string(field(f, "module")) orelse "";
+            if (isPlatformFunction(f) or module.len == 0) continue;
             try never.append(arena, string(field(f, "name")) orelse "?");
         }
         if (never.items.len > 0) {
