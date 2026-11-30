@@ -275,6 +275,68 @@
       .suite-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
       .suite-panel > h3:first-child { margin-top: 0; }
       .suite-panel > .suite-panel { border: 0; padding: 4px 0; }
+      .suite-benchmark { gap: 0; }
+      .bench-stat-line {
+        display: flex; flex-wrap: wrap; gap: 12px 28px; border-top: 1px solid var(--line); padding: 12px 0 14px;
+      }
+      .bench-stat { display: grid; min-width: 126px; gap: 2px; }
+      .bench-stat-label { font-size: 11px; color: var(--muted); }
+      .bench-stat-value { font: 600 14px/1.35 var(--mono); }
+      .bench-lens-bar {
+        display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+        border-bottom: 1px solid var(--line); margin-bottom: 22px;
+      }
+      .bench-lens-bar .tabs { margin: 0 0 -1px; border: 0; }
+      .bench-lens-bar .tab { color: var(--muted); padding: 10px 14px; }
+      .bench-lens-bar .tab.active { color: var(--ink); }
+      .bench-lens-bar .toolbar { margin: 0 0 4px; padding: 0; }
+      .suite-benchmark select {
+        max-width: 100%; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+        border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px;
+      }
+      .bench-split-main, .bench-attribution-split { display: grid; gap: 22px; align-items: start; }
+      .bench-split-main { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); }
+      .bench-attribution-split { grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr); }
+      .suite-benchmark .suite-panel { padding: 18px 20px; }
+      .suite-benchmark .suite-panel h2 {
+        font-size: 14.5px; margin: 0 0 4px; letter-spacing: 0; font-weight: 650;
+      }
+      .bench-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+      .bench-section-note, .bench-fit { color: var(--muted); font-size: 12.5px; margin: 5px 0 10px; }
+      .bench-segment {
+        display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px; border: 1px solid var(--line);
+        border-radius: 7px; background: var(--sel); width: fit-content;
+      }
+      .bench-segment button {
+        border: 1px solid transparent; background: none; padding: 3px 9px; font-size: 12px; color: var(--muted);
+      }
+      .bench-segment button.active { color: var(--ink); background: var(--panel); border-color: var(--line); font-weight: 600; }
+      .bench-segment button:hover { color: var(--ink); }
+      .bench-metric { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px; margin-top: 14px; }
+      .bench-metric .muted { margin: 0; font-size: 12px; }
+      .bench-case-list { display: grid; gap: 4px; margin-top: 12px; }
+      .bench-case-list button {
+        display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+        text-align: left; border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px;
+      }
+      .bench-case-list button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+      .bench-growth .suite-chart h3 { display: none; }
+      .bench-growth .suite-svg { height: clamp(220px, 23vw, 300px); }
+      .bench-growth .suite-lenses { gap: 4px; }
+      .suite-benchmark .suite-chart:has(.flame-svg) {
+        max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 6px;
+      }
+      .suite-benchmark .suite-chart:has(.flame-svg) > div { max-width: none; }
+      .suite-benchmark .suite-chart:has(.flame-svg) h3 { margin: 8px 10px; }
+      .bench-attribution-split .suite-svg { height: 160px; }
+      .bench-attribution-split .suite-table-wrap { font-size: 12px; }
+      .bench-parameters .suite-svg { height: 150px; }
+      .bench-model { padding-top: 5px; color: var(--muted); font-size: 12px; }
+      .bench-model summary { cursor: pointer; width: fit-content; }
+      .bench-source-panel .suite-source { border: 1px solid var(--line); border-radius: 7px; font-size: 12px; }
+      @media (max-width: 960px) {
+        .bench-split-main, .bench-attribution-split { grid-template-columns: minmax(0, 1fr); }
+      }
       .suite-chart { min-width: 0; }
       .suite-chart > div { overflow: auto; max-width: 900px; }
       .suite-chart .flame-svg { width: 100%; height: auto; }

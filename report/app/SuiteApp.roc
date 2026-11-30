@@ -3,6 +3,7 @@ import pf.Html
 import Api
 import Route
 import Decode
+import Fmt
 import SuiteView
 import BenchSuiteView
 import FuzzView
@@ -84,7 +85,15 @@ SuiteApp := [].{
 			Engine.element("nav", [Engine.class("suite-navigation"), Engine.attr("aria-label", "Suite navigation")], [
 				Engine.element("span", [Engine.class("suite-brand")], [Engine.text("roc-star")]),
 				Engine.text("/"),
-				SuiteApp.link(Suite, "Suite", location, cells),
+				Engine.when(page.map(|p| p == Suite),
+					|| SuiteApp.link(Suite, "Suite", location, cells),
+					|| SuiteApp.link(Suite, "← All checks", location, cells),
+				),
+				Engine.when(page.map(|p| p != Suite and p != Sql), || Html.span_s(answer.map(|content| {
+					target = Decode.first(Api.contents(content), "target")
+					name = Decode.text(target, "name")
+					if name.is_empty() { "" } else { "/  ${name}" }
+				}), [Engine.class("suite-current-target")]), || Engine.text("")),
 				Engine.when(page.map(|p| p == Sql), || Engine.text("/ Query data"), || Engine.text("")),
 			]),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
@@ -130,7 +139,12 @@ SuiteApp := [].{
 
 	header : Signal(ctx, Decode.Row) -> Elem(ctx)
 	header = |row| Html.div("suite-document-header", [
-		Html.p_s(row.map(|r| SuiteView.kind_name(Decode.text(r, "kind"))), [Engine.class("suite-kind")]),
+		Html.p_s(row.map(|r| {
+			kind = SuiteView.kind_name(Decode.text(r, "kind"))
+			module_ = Decode.text(r, "module_hint")
+			ms = Decode.number(r, "duration_ms") ?? 0
+			Str.join_with([kind, if module_.is_empty() { "" } else { "Module ${module_}" }, if ms <= 0 { "" } else { "${Fmt.fixed(ms / 1000, 1)} s" }].drop_if(Str.is_empty), " · ")
+		}), [Engine.class("suite-kind")]),
 		Html.div("suite-title-row", [
 			Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
 			SuiteView.badge(row),

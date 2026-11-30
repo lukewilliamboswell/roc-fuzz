@@ -19,13 +19,13 @@ BenchSource := [].{
 		Engine.when(
 			selected.map(|v| !v.name.is_empty()),
 			|| Html.section(
-				"Selected function",
-				"suite-panel",
+				"Source code",
+				"suite-panel bench-source-panel",
 				[
-					Engine.element("h3", [], [Engine.text_s(selected.map(|v| v.name))]),
+					Engine.element("h2", [], [Engine.text_s(selected.map(|v| "Source code (${v.module_})"))]),
 					Html.p_s(
 						selected.map(
-							|v| "${v.module_}${
+							|v| "${v.name}${
 								if v.line > 0 {
 									" · line ${v.line.to_str()}"
 								} else {
@@ -59,7 +59,10 @@ BenchSource := [].{
 					),
 				],
 			),
-			|| Engine.text(""),
+			|| Html.div("suite-panel bench-source-panel", [
+				Html.h2("Source code", ""),
+				Html.p("Select a function in the call stack or contribution chart to inspect its recorded source.", "muted"),
+			]),
 		)
 	}
 
@@ -67,12 +70,16 @@ BenchSource := [].{
 	selected_frame = |data, focused| {
 		key = DrawFlame.focus_key(focused)
 		frames = Decode.rows(data, "functions").concat(Decode.rows(data, "frames"))
-		chosen = frames.find_first(|r| !key.is_empty() and (Decode.text(r, "frame_id") == key or DrawFlame.frame_key(r) == key or Decode.text(r, "name") == key)) ?? []
+		sources = Dict.from_list(Decode.rows(data, "sources").map(|r| (Decode.text(r, "module"), Decode.text(r, "source_id"))))
+		chosen = if key.is_empty() {
+			frames.find_first(|r| sources.contains(Decode.text(r, "module")) and Decode.uint(r, "line") > 0) ?? []
+		} else {
+			frames.find_first(|r| Decode.text(r, "frame_id") == key or DrawFlame.frame_key(r) == key or Decode.text(r, "name") == key) ?? []
+		}
 		module_ = Decode.text(chosen, "module")
-		snapshot = Decode.rows(data, "sources").find_first(|r| !module_.is_empty() and Decode.text(r, "module") == module_) ?? []
 		decl = Decode.uint(chosen, "decl_line")
 		{
-			source: Decode.text(snapshot, "source_id"),
+			source: sources.get(module_) ?? "",
 			line: if decl > 0 {
 				decl
 			} else {

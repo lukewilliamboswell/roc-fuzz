@@ -22,7 +22,7 @@ BenchPlots := [].{
 	transform = |mode, x, y| match mode {
 		Linear => Ok((x, y))
 		NormalizedPerX => if x > 0 {
-			Ok((x, y / x))
+			Ok((log(x), y / x))
 		} else {
 			Err(Missing)
 		}
@@ -135,12 +135,16 @@ BenchPlots := [].{
 		x_of = |x| 66 + 500 * (x - lx) / (hx - lx)
 		y_of = |y| 213 - 194 * (y - ly) / (hy - ly)
 		tick = |value| Fmt.compact(if mode == Log10 { F64.pow(10, value) } else { value })
-		x_ticks = Chart.ticks(lx, hx).map(
-			|v| {
-				x = Draw.px(x_of(v))
-				"<path class=\"grid\" d=\"M ${x} 19 V 213\"/><text x=\"${x}\" y=\"231\" text-anchor=\"middle\">${tick(v)}</text>"
-			},
-		)
+		x_marks = if mode == NormalizedPerX {
+			Set.from_list(positions).to_list().sort_with(number_order).take_first(8)
+		} else {
+			Chart.ticks(lx, hx)
+		}
+		x_ticks = x_marks.map(|v| {
+			x = Draw.px(x_of(v))
+			label = if mode == NormalizedPerX { Fmt.compact(F64.pow(10, v)) } else { tick(v) }
+			"<path class=\"grid\" d=\"M ${x} 19 V 213\"/><text x=\"${x}\" y=\"231\" text-anchor=\"middle\">${label}</text>"
+		})
 		y_ticks = Chart.ticks(ly, hy).map(
 			|v| {
 				y = Draw.px(y_of(v))
@@ -217,10 +221,20 @@ BenchPlots := [].{
 		} else {
 			""
 		}
+		fitted_cases = cases.keep_if(|c| Decode.text(c.row, "in_fit") == "1" and Decode.uint(c.row, "probe_seq") == 0 and Decode.text(c.row, "failed_reason").is_empty())
+		path = fitted_cases.fold([], |points, c| match Decode.number(c.metric, "median") {
+			Ok(value) => points.concat(boundary(c.x, value))
+			Err(_) => points
+		})
+		line = if path.len() > 1 and Set.from_list(fitted_cases.map(|c| c.x)).len() == fitted_cases.len() {
+			"<polyline points=\"${coords(path)}\" fill=\"none\" stroke=\"var(--c0)\" stroke-width=\"1.8\"/>"
+		} else {
+			""
+		}
 		marks = cases.fold([], |rs, r| rs.concat(BenchPlots.case_mark(r, metric, boundary, selected)))
 		axis = Decode.text((cases.first().map_ok(|r| r.row)) ?? [], "axis_name")
 		pre = "<defs><clipPath id=\"bench-scaling-clip\"><rect x=\"66\" y=\"19\" width=\"500\" height=\"194\"/></clipPath><pattern id=\"bench-scaling-floor\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\"><path d=\"M 0 5 L 5 0\" stroke=\"var(--muted)\" opacity=\"0.3\"/></pattern></defs>"
-		drawn = "${pre}${Str.join_with(x_ticks.concat(y_ticks), "")}<g clip-path=\"url(#bench-scaling-clip)\">${floor}${band}${corridor}${Str.join_with(guides, "")}${cliff}${Str.join_with(marks.map(|m| m.svg), "")}</g><text x=\"316\" y=\"254\" text-anchor=\"middle\">${
+		drawn = "${pre}${Str.join_with(x_ticks.concat(y_ticks), "")}<g clip-path=\"url(#bench-scaling-clip)\">${floor}${band}${corridor}${Str.join_with(guides, "")}${cliff}${line}${Str.join_with(marks.map(|m| m.svg), "")}</g><text x=\"316\" y=\"254\" text-anchor=\"middle\">${
 			Fmt.xml(
 				if axis.is_empty() {
 					"Size"
@@ -629,7 +643,7 @@ hit = |id, label, x, y, width, height, half_x, half_y| {
 	y: (y * 10000 / height.to_f64()).round_to_u64_try() ?? 0,
 }
 
-expect BenchPlots.transform(NormalizedPerX, 32, 96) == Ok((32, 3))
+expect BenchPlots.transform(NormalizedPerX, 100, 300).map_ok(|(x, y)| (Fmt.fixed(x, 2), y)) == Ok(("2.00", 3))
 expect BenchPlots.transform(Log10, 0, 96) == Err(Missing)
 expect BenchPlots.ceiling("Quadratic", 16, 5, 32) == Ok(20)
 expect BenchPlots.seed_values("[{\"seed\":33,\"failed\":null,\"metrics\":{\"ns\":{\"median\":123}}}]", "ns") == [{ seed: "33", median: 123 }]
