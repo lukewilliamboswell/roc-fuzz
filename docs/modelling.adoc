@@ -4,7 +4,8 @@ A fuzz target usually checks one call. A cache, an index or a protocol breaks
 in a sequence of calls, and the sequence that breaks it is rarely the one its
 tests make. The `Model` module describes such a component once, as a state
 machine with rules, and checks it two ways: a search of every sequence in a
-small world under `roc test`, and a fuzz target over a large one.
+small world, and a fuzz target over a large one. A `Star.suite` can run both
+and keep their evidence together.
 
 Two runnable examples go with this chapter. `examples/queueModel.roc` is a
 first model in under 60 lines. `examples/indexModel/` models a radix tree
@@ -115,6 +116,33 @@ search = |subject| Model.explore(subject, { depth: 100, key: |state| state.refer
 
 Over six keys chosen to part at bits 0, 1, 62 and 63, the index search visits
 729 states and reaches 11 of 11 goals.
+
+== Save the search in a suite report
+
+Use `Model.explore_target` to give the search a name and include it with the
+fuzz target. The report records the exploration horizon, transition counts,
+and the traces for goals and violations. Provide `state_fields` to see which
+fields changed at each step.
+
+[source,roc]
+----
+search_target = Model.explore_target({
+    name: "queue-search",
+    machine,
+    options: { depth: 20, key: |state| state },
+    show_state: |state| Str.inspect(state),
+    show_event: |event| Str.inspect(event),
+    state_fields: |state| [{ key: "items", value: Str.inspect(state.items) }],
+})
+
+target = Star.suite([search_target, fuzz_target])
+----
+
+Build the application and run `TARGET suite --only=model --db=model.sqlite`.
+Open it with `TARGET serve model.sqlite`. Check whether the search was
+`Exhausted` or `Bounded` before interpreting an unreached goal. A goal
+unreached after exhaustion is unreachable in this model. A bounded search
+can still reach it at a greater depth.
 
 === Grade a test you already have
 

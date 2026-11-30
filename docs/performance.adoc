@@ -16,6 +16,52 @@ functions and source lines, and give the results in two views: an interactive
 report for you, in a browser, and `--agent`, a Markdown report for a coding
 agent. Without either, they print a summary on the console.
 
+[#inspect-a-suite-report]
+== Run a suite and open its report
+
+Put proofs, model searches, properties and workloads in `Star.suite`. The
+executable's `suite` command runs Solve, Model, Fuzz, Profile, then Bench.
+Each target finishes before the next one starts. Profile uses the property's
+declared examples and the corpus collected by the campaign.
+
+[source,sh]
+----
+roc build --debug my_suite.roc --output=my-suite
+./my-suite suite --db=results.sqlite
+./my-suite serve results.sqlite
+----
+
+On an ordinary build, Fuzz checks the declared examples and their baselines.
+Build with `--fuzz` to search for new inputs and collect coverage. To
+measure without coverage instrumentation, use a plain build for the Bench and
+Profile stages. `--only=solve,model` selects disciplines and `--target=NAME`
+selects one named target. `--time=SECONDS` sets the fuzz campaign duration and
+`--timeout=SECONDS` bounds each target. Use `suite --serve` to open the report
+while the suite is running. Choose a new path for each report. Without
+`--db`, the executable names the file for you in the working directory.
+
+Start on the suite page to see what finished, what failed, and which
+measurements have caveats. Open a target to see its evidence. Instruction
+counts use a process-wide counter on macOS and a user-space thread counter on
+Linux. The report uses wall time where counters are unavailable. A single
+measurement has unknown dispersion.
+
+The finished `results.sqlite` is the shareable artifact, including captured
+inputs and source text. Open it with the executable's `serve` command, or
+inspect it directly with SQL.
+
+[source,sql]
+----
+SELECT seq_order, kind, name, status, trust_level, duration_ms
+FROM v_suite_overview
+ORDER BY seq_order;
+----
+
+Use `sqlite3 -readonly results.sqlite` or the report's SQL tab to run the
+query. Finished targets remain in the database if a later worker crashes.
+The server listens on `127.0.0.1`. Use `--port=N` to choose the port and
+`--no-open` to print the URL.
+
 == Write a workload
 
 `Bench.workload` takes the cases to run, a `setup` that builds the input for
@@ -345,13 +391,11 @@ builtins and the allocator. Time in `memmove` or `memcpy` is time spent copying.
 
 === Open the report
 
-`bench` writes its results under `.roc-star/bench`, or the directory given
-with `--output`:
+For a shareable interactive report, run `TARGET suite --only=bench` and open
+its SQLite database with `TARGET serve`. The standalone `bench` command
+writes its results under `.roc-star/bench` or the directory given with
+`--output`.
 
-`bench.app.html`:: The report as one file that opens from disk. Its first page
-has a card for each workload with its leading finding. A workload's page shows
-cost against size, the functions ordered by growth, a flame graph for each
-case, and the statistics of the runs.
 `bench.json`:: Every case, run, profile and stack, in format `roc-star-bench/0`.
 `folded/`:: Folded stacks for each case, for other flame graph tools, named
 `WORKLOAD.CASE.PROFILE.folded` with every byte other than a letter, digit, `-`
@@ -420,11 +464,10 @@ reports:
 * how cost scales with input size across the inputs;
 * on a `--fuzz` build, which edges, lines and functions the inputs reached.
 
-It writes `profile.app.html`, the report as one file, `profile.json` in format
-`roc-star-profile/0`, and folded stacks, under `.roc-star/profile` or
-`--output`. `--serve` keeps the executable running and opens the report served
-by it, the same way as for `bench`: there you can see an input decoded and
-profile it again on its own. Each re-profile runs in a child process.
+It writes `profile.json` in format `roc-star-profile/0` and folded stacks
+under `.roc-star/profile` or `--output`. `--serve` keeps the executable
+running so you can see an input decoded and profile it again on its own.
+Each re-profile runs in a child process.
 
 To search for inputs that cost more than the ones you have, use the
 cost-guided search on a `--fuzz` build, `TARGET explore --maximize=METRIC`.

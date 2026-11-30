@@ -63,6 +63,33 @@ truth value, and `Solve.several(Solve.u8, 8)` for a fixed number of them as a
 list. A narrow range in a wide type is cheap: `Solve.u64_in(0, 999_999)`
 computes like a `U64` but gives the solver only 20 bits to choose.
 
+== Save the answer in a suite report
+
+Use `Solve.prove_target` to run a named claim with a suite. The report keeps
+the verdict, solver effort and any counterexample. Supply `variable_names`
+in the same order as the variable declaration to label the values.
+
+[source,roc]
+----
+import star.Star
+
+proof = Solve.prove_target({
+    name: "wrapping addition",
+    vars: Solve.u8,
+    claim: |n| n.plus_wrap(1).minus_wrap(1).eq(n),
+    variable_names: ["n"],
+})
+
+target = Star.suite([proof])
+----
+
+`Solve.find_target` saves a satisfying assignment, and
+`Solve.enumerate_target` saves multiple assignments. Use `Solve.group`
+with claim specifications to collect related questions under one target.
+Build the application and run `TARGET suite --only=solve --db=solve.sqlite`,
+then open it with `TARGET serve solve.sqlite`. Compare conflicts with the
+budget before expanding a claim that is close to `GaveUp`.
+
 == Read the answer
 
 [cols="1,3",options="header"]

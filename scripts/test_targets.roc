@@ -74,7 +74,18 @@ main! = |raw_args| {
 				Ok(url) => prepare_platform_tests!(work, selected, url.to_str(), suite_root)?
 				Err(NoValue) => selected.map(|item| rebase(item, Path.join(suite_root, Path.display(item.path))))
 			}
-			run_operation!(cli_options.operation, settings, roc, cases, notes, work)
+			run_operation!(cli_options.operation, settings, roc, cases, notes, work)?
+			if cli_options.operation == All and cli_options.selected.is_empty() and cli_options.path_prefix == Err(NoValue) {
+				fixture_root = match cli_options.platform_url {
+					Ok(_) => work
+					Err(NoValue) => suite_root
+				}
+				fixture = Path.join(fixture_root, "tests/targets/fixtures/suiteVerification.roc")
+				if Path.is_file!(fixture)? {
+					suite_report_step!(settings.verbose, roc, fixture, work)?
+				}
+			}
+			Ok({})
 		},
 	)
 }
@@ -430,6 +441,43 @@ suite_step! = |stage, roc, item, work, outcomes, members| {
 		}
 	}
 	Ok({})
+}
+
+## Build an ordinary fixture for the heterogeneous run and an instrumented
+## fixture for the filtered campaign. Check both actual artifacts with SQLite.
+suite_report_step! = |verbose, roc, fixture, work| {
+	directory = Path.join(work, "suite-report")
+	Path.create_all!(directory)?
+	plain = Path.join(directory, "plain")
+	instrumented = Path.join(directory, "instrumented")
+	plain_db = Path.join(directory, "plain.sqlite")
+	instrumented_db = Path.join(directory, "instrumented.sqlite")
+	verifier = Path.join(directory, "suite-artifact")
+	zig = Script.command("zig")
+	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(plain)}")], 0)?
+	run_quiet!(verbose, roc, ["build", "--debug", "--fuzz", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(instrumented)}")], 0)?
+	for (binary, database, options) in [(plain, plain_db, []), (instrumented, instrumented_db, ["--only=fuzz", "--target=counter-walk", "--time=1"])] {
+		args = ["suite", "--timeout=30", OsStr.from_str("--db=${Path.display(database)}")].concat(options)
+		output = Script.command(Path.to_os_str(binary)).output!(args, directory)?
+		if output.status != Exited(0) {
+			return Err(StepFailed("suite report fixture failed\n${tail(output)}"))
+		}
+	}
+	run_quiet!(verbose, zig, [
+		"build-exe",
+		"--dep",
+		"report_db",
+		"-cflags",
+		"-O2",
+		"--",
+		"src/sqlite/report_sqlite.c",
+		"-Mroot=tests/native/suite_artifact.zig",
+		"-Mreport_db=src/report_db.zig",
+		"-lc",
+		OsStr.from_str("-femit-bin=${Path.display(verifier)}"),
+	], 0)?
+	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db)], 0)?
+	Script.pass!("Suite reporting passed against both fixture builds.")
 }
 
 ## A case that is expected to fail must fail the way a target failure does.

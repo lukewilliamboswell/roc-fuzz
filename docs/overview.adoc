@@ -16,12 +16,15 @@ different question about the same code, and their results feed one another:
   campaign must have reached, and *trace rules* and *allocation measurements*
   check behavior that the returned value does not show.
 . A stateful component breaks in sequences of calls. A *model* describes it as
-  a state machine with rules, searches a small world exhaustively under
-  `roc test`, and fuzzes the same machine over a large one.
+  a state machine with rules, searches a small world, and fuzzes the same
+  machine over a large one.
 . Some properties of fixed-width integer arithmetic can be *proved* for every
   value, or refuted with the values that break them.
 . *Campaigns* run these targets for longer, keep a corpus of useful inputs,
   and leave a report that CI can keep as evidence.
+. A suite runs verification and performance targets in series and keeps their
+  evidence in one SQLite file. See
+  xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
 
 This chapter explains what each technique is for and where it stops, then
 what a fuzz target is. xref:getting-started.adoc#fuzz-your-first-function[Fuzz your first function]
