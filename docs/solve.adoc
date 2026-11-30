@@ -1,7 +1,7 @@
 [#prove-facts-about-integer-arithmetic]
 = Prove facts about integer arithmetic
 
-A single pair of `U32` values has 2^64^ — over 18 quintillion — combinations.
+A single pair of `U32` values has `2^64` — over 18 quintillion — combinations.
 Hand-written examples and even long fuzz runs can sample only a tiny fraction
 of that space, so an integer overflow, sign mistake, or off-by-one error can
 easily hide in a handful of edge cases out of billions.
@@ -42,7 +42,7 @@ question is built from three plain ideas:
 
 * *Free variables* are placeholders that stand for *any* integer of a chosen
   bit width, not one concrete number. Declaring `{ lo: Solve.u32, hi: Solve.u32 }.Solve`
-  tells the solver to reason over all 2^64^ pairs at once.
+  tells the solver to reason over all `2^64` pairs at once.
 * *Terms* (`Solve.Uint`) are symbolic expressions built from free variables and
   constants, such as `(v.lo + v.hi) // 2`. Evaluating arithmetic on `Solve.Uint`
   does not compute one answer; it builds a description of the calculation.
@@ -83,7 +83,7 @@ production and builds symbolic `Solve.Uint` terms inside `Solve.prove`. Write
 arithmetic helpers without fixed concrete annotations when you can, and the
 function you prove is the exact function you ship.
 
-The answer above covers all 2^64^ pairs of `U32`s and pinpoints one where
+The answer above covers all `2^64` pairs of `U32`s and pinpoints one where
 `lo + hi` overflows (`1 + 4_294_967_295`). Change the body to
 `lo + (hi - lo) // 2`, and the exact same claim returns `Ok(Proved)`. The
 complete runnable version — both proved and cross-checked against compiled
