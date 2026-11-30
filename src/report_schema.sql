@@ -402,7 +402,7 @@ CREATE TABLE model_runs (
     mode TEXT NOT NULL,
     verdict TEXT NOT NULL,
     extent TEXT,
-    depth_limit INTEGER,
+    depth_limit, -- INTEGER or decimal TEXT beyond I64
     max_depth_reached INTEGER,
     total_states INTEGER,
     total_steps INTEGER,
@@ -495,16 +495,16 @@ CREATE TABLE solve_claims (
     name TEXT NOT NULL,
     query_kind TEXT NOT NULL,
     verdict TEXT NOT NULL,
-    wall_ns INTEGER NOT NULL,
-    free_variables INTEGER NOT NULL,
-    input_bits INTEGER NOT NULL,
-    solver_variables INTEGER NOT NULL,
-    clauses INTEGER NOT NULL,
-    conflicts INTEGER NOT NULL,
-    conflict_budget INTEGER NOT NULL,
-    decisions INTEGER NOT NULL,
-    propagations INTEGER NOT NULL,
-    restarts INTEGER NOT NULL,
+    wall_ns INTEGER,
+    free_variables INTEGER,
+    input_bits INTEGER,
+    solver_variables INTEGER,
+    clauses INTEGER,
+    conflicts INTEGER,
+    conflict_budget NOT NULL, -- INTEGER or decimal TEXT beyond I64
+    decisions INTEGER,
+    propagations INTEGER,
+    restarts INTEGER,
     assumptions_json TEXT,
     error_message TEXT
 );
@@ -638,7 +638,7 @@ SELECT c.claim_id, c.target_id, t.name AS target_name, c.name AS claim_name, c.v
        c.input_bits, c.solver_variables, c.clauses,
        ROUND(CAST(c.clauses AS REAL) / NULLIF(c.solver_variables, 0), 2) AS clause_var_ratio,
        c.conflicts, c.conflict_budget,
-       ROUND(100.0 * c.conflicts / NULLIF(c.conflict_budget, 0), 2) AS budget_pct,
+       ROUND(100.0 * c.conflicts / NULLIF(CAST(c.conflict_budget AS REAL), 0), 2) AS budget_pct,
        ROUND(CAST(c.propagations AS REAL) / NULLIF(c.decisions, 0), 1) AS props_per_decision
 FROM solve_claims c
 JOIN targets t ON t.target_id = c.target_id;

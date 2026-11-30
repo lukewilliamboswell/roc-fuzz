@@ -34,16 +34,28 @@ pub const Database = struct {
 
     /// Reserve a new file without replacing a previous suite's results.
     pub fn create(path: [:0]const u8) Error!Database {
-        if (std.mem.eql(u8, path, ":memory:")) return error.DatabaseOpen;
-        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+        if (path.len == 0 or path[path.len - 1] == '/' or
+            std.mem.eql(u8, path, ":memory:") or std.mem.indexOfScalar(u8, path, 0) != null)
+            return error.DatabaseOpen;
+
+        // A symlink in a parent is normal on macOS (/tmp, /var). Resolve
+        // directories before asking SQLite to reject links in the filename.
+        const allocator = std.heap.c_allocator;
+        const parent = try allocator.dupeSentinel(u8, std.fs.path.dirname(path) orelse ".", 0);
+        defer allocator.free(parent);
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = std.c.realpath(parent, &resolved_buffer) orelse return error.DatabaseOpen;
+        const destination = try std.fs.path.joinZ(allocator, &.{ std.mem.span(resolved), std.fs.path.basename(path) });
+        defer allocator.free(destination);
+        const fd = std.c.open(destination.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, @as(c_uint, 0o600));
         if (fd < 0) return switch (std.c.errno(fd)) {
             .EXIST => error.DatabaseExists,
             else => error.DatabaseOpen,
         };
         _ = std.c.close(fd);
-        errdefer _ = std.c.unlink(path.ptr);
+        errdefer _ = std.c.unlink(destination.ptr);
 
-        const db = try open(path, sqlite.open_readwrite);
+        const db = try open(destination, sqlite.open_readwrite | sqlite.open_nofollow);
         errdefer db.close();
         try db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;");
         try db.setJournalMode("PRAGMA journal_mode=WAL", "wal");
@@ -79,7 +91,7 @@ pub const Database = struct {
 
     fn open(path: [:0]const u8, mode: c_int) Error!Database {
         var handle: ?*sqlite.Db = null;
-        const rc = sqlite.sqlite3_open_v2(path, &handle, mode | sqlite.open_nofollow, null);
+        const rc = sqlite.sqlite3_open_v2(path, &handle, mode, null);
         errdefer if (handle) |db| {
             _ = sqlite.sqlite3_close_v2(db);
         };
@@ -531,4 +543,50 @@ test "a writer exiting mid-transaction leaves committed telemetry readable" {
     try std.testing.expectEqualStrings("finished", targets.column(0).text);
     try std.testing.expectEqualStrings("verified", targets.column(1).text);
     try std.testing.expectEqual(.done, try targets.step());
+}
+
+test "normal directory aliases work without replacing an existing database" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const root_z = try allocator.dupeSentinel(u8, root, 0);
+    defer allocator.free(root_z);
+    const alias = try std.fs.path.joinZ(allocator, &.{ root, "alias" });
+    defer allocator.free(alias);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(root_z, alias));
+    defer _ = std.c.unlink(alias);
+    const path = try std.fs.path.joinZ(allocator, &.{ alias, "suite.sqlite" });
+    defer allocator.free(path);
+    {
+        const writer = try Database.create(path);
+        defer writer.close();
+        try std.testing.expectError(error.DatabaseExists, Database.create(path));
+        try writer.finish();
+    }
+    const reader = try Database.openReadOnly(path);
+    defer reader.close();
+    try dir.dir.access(std.testing.io, "suite.sqlite", .{});
+}
+
+test "an invalid Solve claim records the problem with unavailable solver metrics" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testPath(dir);
+    defer std.testing.allocator.free(path);
+    const db = try Database.create(path);
+    defer db.close();
+    try db.exec("INSERT INTO targets(seq_order,name,kind) VALUES(1,'bad-range','solve')");
+    try db.run(
+        "INSERT INTO solve_claims(target_id,name,query_kind,verdict,conflict_budget,error_message) VALUES(1,'bad-range','prove','Problem',?,'BadRange')",
+        .{std.math.maxInt(u64)},
+    );
+    const claim = try db.prepare("SELECT verdict,conflict_budget,clauses,budget_pct FROM v_solve_pressure");
+    defer claim.finalize();
+    try std.testing.expectEqual(.row, try claim.step());
+    try std.testing.expectEqualStrings("Problem", claim.column(0).text);
+    try std.testing.expectEqualStrings("18446744073709551615", claim.column(1).text);
+    try std.testing.expectEqual(Value.null_value, claim.column(2));
+    try std.testing.expectEqual(Value.null_value, claim.column(3));
 }
