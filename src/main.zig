@@ -1391,7 +1391,10 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     }
     // Only a kept input reaches a goal. Its counters stay set until the next
     // input, which is when libFuzzer reads them.
-    if (status == 0) quality.healthGoalsReached(goal_tracker.reached(), input) else goal_tracker.begin();
+    if (status == 0) {
+        quality.healthGoalsReached(goal_tracker.reached(), input);
+        quality.healthObserveRegions(engine);
+    } else goal_tracker.begin();
     current_input_ptr = null;
     current_input_len = 0;
     return if (status == 0) 0 else -1;

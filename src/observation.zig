@@ -23,7 +23,7 @@ pub const Error = error{
     InvalidRule,
 };
 
-pub const Stats = struct {
+pub const Stats = extern struct {
     allocs: u64 = 0,
     reallocs: u64 = 0,
     deallocs: u64 = 0,
@@ -389,19 +389,25 @@ pub const Engine = struct {
         return self.depth == 0 and self.metric_valid;
     }
 
+    /// Return a zero-based view without copying the region inventory.
+    /// Name bytes remain valid until the engine is reset.
+    pub fn observationAt(self: *const Engine, index: usize) Observation {
+        std.debug.assert(index < self.region_count);
+        const region = &self.regions[index];
+        return .{
+            .id = region.id,
+            .parent_id = region.parent_id,
+            .name = region.name.slice(),
+            .occurrence = region.occurrence,
+            .complete = region.complete,
+            .stats = if (region.complete) region.stats else self.statsNow(region),
+        };
+    }
+
     /// Views borrow their names from the engine; free only the returned slice.
     pub fn observations(self: *const Engine, allocator: std.mem.Allocator) ![]Observation {
         const result = try allocator.alloc(Observation, self.region_count);
-        for (self.regions[0..self.region_count], result) |*region, *observation| {
-            observation.* = .{
-                .id = region.id,
-                .parent_id = region.parent_id,
-                .name = region.name.slice(),
-                .occurrence = region.occurrence,
-                .complete = region.complete,
-                .stats = if (region.complete) region.stats else self.statsNow(region),
-            };
-        }
+        for (result, 0..) |*observation, i| observation.* = self.observationAt(i);
         return result;
     }
 

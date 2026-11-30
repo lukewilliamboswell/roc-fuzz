@@ -5,6 +5,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const suite_wire = @import("suite_wire.zig");
+const fuzz_regions = @import("fuzz_regions.zig");
+const observation = @import("observation.zig");
 /// Public so the native fixture can switch on agent output as a target does.
 pub const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
@@ -114,6 +116,8 @@ pub const GoalRecord = extern struct {
     witness_saved: u64 = 0,
 };
 var worker_health: ?*Health = null;
+var worker_regions: ?*fuzz_regions.Reservoir = null;
+var region_prng = std.Random.DefaultPrng.init(0xb4e3_72c9_da62_80f6);
 var worker_leaks = true;
 var goal_directory: ?[]const u8 = null;
 
@@ -516,23 +520,80 @@ pub fn replaceEntry(allocator: Allocator, prior: ?Baseline, target: []const u8, 
     return .{ .format = baseline_format, .target = target, .entries = try entries.toOwnedSlice(allocator) };
 }
 
-fn mapHealth(allocator: Allocator, path: []const u8, create: bool) !*Health {
+const HealthMode = enum { attach, ordinary, with_regions };
+const ExplorationHealth = extern struct { health: Health, regions: fuzz_regions.Reservoir };
+const HealthMapping = struct {
+    health: *Health,
+    regions: ?*fuzz_regions.Reservoir,
+
+    fn unmap(self: HealthMapping) void {
+        const size: usize = if (self.regions != null) @sizeOf(ExplorationHealth) else @sizeOf(Health);
+        _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
+    }
+};
+
+fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMapping {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, if (create) "w+b" else "r+b") orelse return error.CannotOpenSharedHealth;
+    const file = std.c.fopen(path_z.ptr, if (mode == .attach) "r+b" else "w+b") orelse return error.CannotOpenSharedHealth;
     defer _ = std.c.fclose(file);
     const fd = fileno(file);
-    if (create and std.c.ftruncate(fd, @sizeOf(Health)) != 0) return error.CannotSizeSharedHealth;
-    const ptr = std.c.mmap(null, @sizeOf(Health), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    const size: usize = if (mode == .attach) blk: {
+        const length = std.c.lseek(fd, 0, std.c.SEEK.END);
+        if (length < 0) return error.CannotSizeSharedHealth;
+        break :blk switch (length) {
+            @sizeOf(Health) => @sizeOf(Health),
+            @sizeOf(ExplorationHealth) => @sizeOf(ExplorationHealth),
+            else => return error.UnsupportedSharedHealth,
+        };
+    } else if (mode == .with_regions) @sizeOf(ExplorationHealth) else @sizeOf(Health);
+    if (mode != .attach and std.c.ftruncate(fd, @intCast(size)) != 0) return error.CannotSizeSharedHealth;
+    const ptr = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
     if (ptr == std.c.MAP_FAILED) return error.CannotMapSharedHealth;
     const health: *Health = @ptrCast(@alignCast(ptr));
-    if (create) health.* = .{} else if (health.version != 1) return error.UnsupportedSharedHealth;
-    return health;
+    const regions: ?*fuzz_regions.Reservoir = if (size == @sizeOf(ExplorationHealth)) blk: {
+        const extended: *ExplorationHealth = @fieldParentPtr("health", health);
+        break :blk &extended.regions;
+    } else null;
+    const mapping: HealthMapping = .{ .health = health, .regions = regions };
+    errdefer mapping.unmap();
+    if (mode == .attach) {
+        if (health.version != 1) return error.UnsupportedSharedHealth;
+    } else {
+        health.* = .{};
+        if (regions) |collector| collector.* = .{};
+    }
+    return mapping;
 }
 
 /// Attach only in a worker. The supervisor owns the mapped file and its lifetime.
 pub fn attachHealth(path: []const u8) !void {
-    worker_health = try mapHealth(std.heap.c_allocator, path, false);
+    const mapping = try mapHealth(std.heap.c_allocator, path, .attach);
+    worker_health = mapping.health;
+    worker_regions = mapping.regions;
+}
+
+/// Only suite exploration maps a region inventory. The caller has checked
+/// that this input was accepted and completed every region.
+pub fn healthObserveRegions(engine: *const observation.Engine) void {
+    const regions = worker_regions orelse return;
+    regions.observe(engine, region_prng.random());
+}
+
+fn emitRegionSummaries(collector: ?*const fuzz_regions.Reservoir) void {
+    const regions = collector orelse return;
+    const interrupted = regions.interrupted();
+    if (regions.accepted_inputs == 0 and !interrupted) return;
+    var rows: [fuzz_regions.region_capacity]fuzz_regions.Summary = undefined;
+    for (std.enums.values(fuzz_regions.Scope)) |scope| {
+        suite_wire.emit(.fuzz_region_summary, .{
+            .scope_kind = @tagName(scope),
+            .regions = regions.summaries(scope, &rows),
+            .accepted_inputs = regions.accepted_inputs,
+            .dropped_observations = regions.dropped_observations,
+            .interrupted_capture = interrupted,
+        });
+    }
 }
 
 pub fn healthAttempt(input: []const u8) void {
@@ -1387,8 +1448,9 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     const result_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}.json", .{ report_dir, index });
     try writeFile(allocator, input_path, example.bytes);
     const shared_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}.shared", .{ report_dir, index });
-    const health = try mapHealth(allocator, shared_path, true);
-    defer _ = std.c.munmap(@ptrCast(@alignCast(health)), @sizeOf(Health));
+    const mapping = try mapHealth(allocator, shared_path, .ordinary);
+    defer mapping.unmap();
+    const health = mapping.health;
     const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", shared_path };
     const log_start = try logSize(log_path);
     const started = monotonicMilliseconds();
@@ -1463,8 +1525,9 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         try writeFile(allocator, seed_path, example.bytes);
     }
     const shared_path = try std.fs.path.join(allocator, &.{ report_dir, "original-run.shared" });
-    const health = try mapHealth(allocator, shared_path, true);
-    defer _ = std.c.munmap(@ptrCast(@alignCast(health)), @sizeOf(Health));
+    const mapping = try mapHealth(allocator, shared_path, if (suite_wire.active()) .with_regions else .ordinary);
+    defer mapping.unmap();
+    const health = mapping.health;
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(allocator, &.{ executable, "__quality-explore", shared_path, options.corpus });
     try argv.appendSlice(allocator, options.exploration_options);
@@ -1491,6 +1554,7 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
     };
     const termination = try runChildObserved(allocator, argv.items, log_path, options.campaign_deadline_ms, &progress);
     emitModelStats(health);
+    emitRegionSummaries(mapping.regions);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     var report = ExplorationReport{
         .attempted = @atomicLoad(u64, &health.attempted, .acquire),
@@ -2956,4 +3020,30 @@ test "the goal summary names each goal once and reads well at any size" {
     }
     const none = try goalSummary(allocator, .{ .status = "unreached", .required = false, .declared = 2, .reached = 0, .unreached = &.{ "a|b", "c" }, .inventory = &.{ .{ .name = "a|b" }, .{ .name = "c" } } });
     try std.testing.expectEqualStrings("\n## Goals\n\nReached 0 of 2 declared goals. Unreached goals do not change this outcome.\n\nNever reached (2):\n\n- a\\|b\n- c\n", none);
+}
+
+test "only the extended health file carries a shared region reservoir" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const plain_path = try std.fs.path.join(allocator, &.{ root, "plain.shared" });
+    defer allocator.free(plain_path);
+    const suite_path = try std.fs.path.join(allocator, &.{ root, "suite.shared" });
+    defer allocator.free(suite_path);
+
+    const plain = try mapHealth(allocator, plain_path, .ordinary);
+    defer plain.unmap();
+    const plain_worker = try mapHealth(allocator, plain_path, .attach);
+    defer plain_worker.unmap();
+    try std.testing.expect(plain.regions == null);
+    try std.testing.expect(plain_worker.regions == null);
+
+    const suite = try mapHealth(allocator, suite_path, .with_regions);
+    defer suite.unmap();
+    const suite_worker = try mapHealth(allocator, suite_path, .attach);
+    defer suite_worker.unmap();
+    suite_worker.regions.?.accepted_inputs = 17;
+    try std.testing.expectEqual(@as(u64, 17), suite.regions.?.accepted_inputs);
 }

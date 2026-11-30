@@ -32,6 +32,7 @@ pub const Tag = enum(u32) {
     run_measurement,
     fuzz_frontier = 24,
     model_fuzz,
+    fuzz_region_summary = 26,
 };
 
 pub fn attach() !void {
