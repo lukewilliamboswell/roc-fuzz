@@ -852,12 +852,16 @@ Solve := [].{
 	## `group`. Each query has its own conflict budget and result.
 	ClaimSpec :: (U64 => U8)
 
+	## Named claim, variable declarations and conflict budget for a suite proof.
 	ProofTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
 
+	## Named search for one satisfying assignment, optionally near proposed values.
 	FindTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, budget : U64 ?? default_budget, variable_names : List(Str) ?? [], proposed : List(U64) ?? [] }
 
+	## Named search for up to `limit` satisfying assignments.
 	EnumerateTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, limit : U64, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
 
+	## Named query with extra claims, selected assumptions and a proposed assignment.
 	AskTarget(v) := {
 		name : Str,
 		vars : Vars(v),

@@ -17,12 +17,15 @@ on:
 # Each job states the permissions it needs.
 permissions: {}
 
+env:
+  ROC_RELEASE_VERSION: '0.1.0'
+
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('release-{0}', github.repository) || format('release-validate-{0}-{1}', github.repository, github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  # One run uses one compiler: the tag is resolved here and passed to every job.
+  # Build the assets once with one resolved nightly.
   resolve:
     name: Resolve the latest Roc nightly
     runs-on: ubuntu-24.04
@@ -141,7 +144,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      test_matrix: ${{ steps.bundles.outputs.test_matrix }}
+      test_matrix: ${{ steps.compatibility.outputs.matrix }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -242,6 +245,18 @@ jobs:
         with:
           bundle_glob: dist/*.tar.zst
           test_os_json: '["ubuntu-22.04", "macos-26"]'
+
+      - name: Select compatibility checks for each target
+        id: compatibility
+        env:
+          TARGETS: ${{ steps.bundles.outputs.test_matrix }}
+          INCLUDE_NUMBERED: ${{ github.event_name != 'workflow_dispatch' || needs.validate.outputs.is_prerelease != 'true' }}
+        run: |
+          matrix=$(jq -ce --arg numbered "$ROC_RELEASE_VERSION" --argjson include "$INCLUDE_NUMBERED" '
+            if type != "array" or length == 0 then error("No release test targets") else
+              [.[] | (. + {compiler: "nightly"}), (if $include then . + {compiler: $numbered} else empty end)]
+            end' <<< "$TARGETS")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
       # The bundle's filename is its content hash and the tag is the version,
       # so the final URL is known before anything is published.
@@ -380,7 +395,7 @@ jobs:
   # examples against it. The files are unchanged; only the download location
   # differs for the duration of the test.
   test:
-    name: Test the release assets (${{ matrix.os }})
+    name: Test the release assets (${{ matrix.os }}, Roc ${{ matrix.compiler }})
     needs: [resolve, validate, build]
     runs-on: ${{ matrix.os }}
     permissions:
@@ -405,9 +420,27 @@ jobs:
         uses: ./.github/actions/setup-shared-suite
 
       - name: Install the Roc nightly this run resolved
+        if: matrix.compiler == 'nightly'
         uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@acc5efdcd929b38e665cd3ae6e694d1c4887f9c7 # acc5efd
         with:
           nightly-tag: ${{ needs.resolve.outputs.nightly-tag }}
+
+      - name: Install the numbered Roc release
+        if: matrix.compiler != 'nightly'
+        uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf # main
+        with:
+          version: ${{ matrix.compiler }}
+          cache: 'false'
+
+      - name: Record the compiler under test
+        env:
+          COMPILER: ${{ matrix.compiler }}
+        run: |
+          version=$(roc version)
+          if [[ "$COMPILER" != nightly ]]; then
+            test "$version" = "Roc compiler version $COMPILER"
+          fi
+          echo "$version" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Download the bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -442,6 +475,7 @@ jobs:
           RP_REPOSITORY: ${{ github.repository }}
           RP_NAME: roc-star
           RP_COMPILER: roc
+          XDG_CACHE_HOME: ${{ runner.temp }}/roc-shared-archive-cache
           RP_OUTPUT: ${{ github.workspace }}/.release/shared-suite
           RP_DIRECTORY: ${{ runner.temp }}/shared-suite-evidence
           SHARED_TESTER: ${{ steps.shared-suite.outputs.executable }}
@@ -455,7 +489,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: shared-suite-${{ matrix.os }}
+          name: shared-suite-${{ matrix.os }}-${{ matrix.compiler }}
           path: ${{ runner.temp }}/shared-suite-evidence
           if-no-files-found: warn
 
@@ -573,6 +607,10 @@ jobs:
         with:
           name: release-notes
           path: notes
+
+      - name: Record numbered Roc compatibility in the release notes
+        if: needs.validate.outputs.is_prerelease != 'true'
+        run: printf '\nThe release examples also passed with Roc %s on each supported target.\n' "$ROC_RELEASE_VERSION" >> notes/release-notes.md
 
       # The shared action stages a draft at the tested commit, downloads every
       # asset back and compares it with the tested file, and only then

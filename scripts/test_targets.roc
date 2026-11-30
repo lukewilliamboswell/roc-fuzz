@@ -463,19 +463,24 @@ suite_report_step! = |verbose, roc, fixture, work| {
 			return Err(StepFailed("suite report fixture failed\n${tail(output)}"))
 		}
 	}
-	run_quiet!(verbose, zig, [
-		"build-exe",
-		"--dep",
-		"report_db",
-		"-cflags",
-		"-O2",
-		"--",
-		"src/sqlite/report_sqlite.c",
-		"-Mroot=tests/native/suite_artifact.zig",
-		"-Mreport_db=src/report_db.zig",
-		"-lc",
-		OsStr.from_str("-femit-bin=${Path.display(verifier)}"),
-	], 0)?
+	run_quiet!(
+		verbose,
+		zig,
+		[
+			"build-exe",
+			"--dep",
+			"report_db",
+			"-cflags",
+			"-O2",
+			"--",
+			"src/sqlite/report_sqlite.c",
+			"-Mroot=tests/native/suite_artifact.zig",
+			"-Mreport_db=src/report_db.zig",
+			"-lc",
+			OsStr.from_str("-femit-bin=${Path.display(verifier)}"),
+		],
+		0,
+	)?
 	run_quiet!(verbose, Script.command(Path.to_os_str(verifier)), [Path.to_os_str(plain_db), Path.to_os_str(instrumented_db)], 0)?
 	Script.pass!("Suite reporting passed against both fixture builds.")
 }

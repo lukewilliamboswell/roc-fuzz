@@ -673,8 +673,8 @@ put a `roc` field in that header. The build job fills both in after it has made
 the bundle, translates the note's headings and source blocks to GitHub Markdown
 with `scripts/render_release_notes.roc`, and appends links to the bundle's SBOM
 documents and, under *Compilers*, the output of `roc version` and
-`roc-stable version`. That record is the release's statement of what it was
-built and tested with. Notes that never use `+{platform-url}+`, or that leave a
+`roc-stable version`. Final release notes also name the numbered Roc compiler
+that passed the release examples. Notes that never use `+{platform-url}+`, or that leave a
 placeholder unresolved, fail the build.
 
 The committed file keeps its placeholders and is never rewritten after the
@@ -696,7 +696,9 @@ version. The workflow:
 . builds the examples archive with the real release URL, the SBOM, the
   documentation archive, the manual and the rendered notes;
 . on each target, serves the bundle on a loopback address and runs the archived
-  examples against it, with an empty package cache;
+  examples against it with the latest Roc nightly and Roc 0.1.0 in separate
+  jobs with fresh package caches. Both jobs must pass before publishing a final
+  release. Pull requests exercise both compilers as part of the dry run;
 . attests the tested bundle, its SBOM documents and the examples archive; and
 . publishes from a job that checks out nothing and runs no repository script.
   roc-automation's `actions/publish-release` stages a draft release at the
@@ -714,8 +716,8 @@ choosing a version:
 roc bump --old <previous release bundle URL> platform/main.roc
 ----
 
-A release candidate is the same dispatch with an `X.Y.Z-rcN` version. It goes
-through every step above, holds the same assets, and is published as a
+A release candidate is the same dispatch with an `X.Y.Z-rcN` version. It uses
+the nightly compatibility check, holds the same kinds of assets, and is published as a
 prerelease that is never the latest release. Nightly compatibility and the
 documentation site ignore it. Fix what a candidate turns up on `trunk` and
 publish `-rc2`; a candidate is immutable like any other release.
