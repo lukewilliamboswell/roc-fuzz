@@ -24,6 +24,10 @@ pub const RawProfile = struct {
 
 pub const InputRow = struct {
     name: []const u8,
+    source_kind: []const u8 = "corpus_accepted",
+    ns_median: f64 = 0,
+    ns_iqr: f64 = 0,
+    insns_median: ?f64 = null,
     size: u64,
     accepted: bool,
     ns: u64,

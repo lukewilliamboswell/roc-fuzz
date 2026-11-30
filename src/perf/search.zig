@@ -580,6 +580,7 @@ const State = struct {
     last_print_ms: u64 = 0,
     printed: f64 = 0,
     history: std.ArrayList(Improvement) = .empty,
+    class_seen: [size_classes]bool = @splat(false),
     class_cost: [size_classes]f64 = @splat(0),
     class_len: [size_classes]usize = @splat(0),
 };
@@ -592,6 +593,7 @@ var reservoir_len: usize = 0;
 var rng = std.Random.DefaultPrng.init(0x5eed);
 
 var searching = false;
+var suite_frontier = false;
 var start_ms: u64 = 0;
 var execs: u64 = 0;
 var confirmations: u64 = 0;
@@ -612,6 +614,8 @@ extern "c" fn atexit(f: *const fn () callconv(.c) void) c_int;
 /// the feedback counters, seed the corpus with the previous worst inputs and
 /// arrange the end-of-search summary.
 pub fn startSearch(corpus: []const u8) void {
+    suite_frontier = std.c.getenv("ROC_STAR_SUITE_REPORTER") != null;
+    if (suite_frontier) for (budget.list[0..budget.count]) |b| addSpec(.{ .metric = b.metric, .per_byte = b.per_byte });
     if (spec_count == 0) return;
     searching = true;
     start_ms = nowMs();
@@ -676,11 +680,24 @@ pub fn observe(input: []const u8, costs: Costs) void {
     for (specs[0..spec_count], 0..) |s, i| {
         const st = &states[i];
         var v = specValue(s, costs, len);
-        if (!s.per_byte) {
+        if (!s.per_byte or suite_frontier) {
             const c = sizeClass(len);
-            if (v > st.class_cost[c]) {
-                st.class_cost[c] = v;
+            var class_value = v;
+            if (suite_frontier and v > st.class_cost[c] and noisy(s.metric)) {
+                if (confirmed == null) {
+                    confirmed = confirm(input, costs, 3);
+                    confirmations += 1;
+                }
+                class_value = specValue(s, confirmed.?, len);
+            }
+            if (!st.class_seen[c] or class_value > st.class_cost[c]) {
+                st.class_seen[c] = true;
+                st.class_cost[c] = class_value;
                 st.class_len[c] = len;
+                if (suite_frontier) {
+                    var path_buffer: [4200]u8 = undefined;
+                    if (frontierPath(&path_buffer, s, c)) |path| writeAtomic(path, input);
+                }
             }
         }
         if (!(v > st.best) and !(feedback and v >= st.threshold)) continue;
@@ -877,6 +894,8 @@ fn lessF64(_: void, a: f64, b: f64) bool {
 const SummaryEntry = struct {
     metric: []const u8,
     per_byte: bool,
+    per_byte_floor: u64,
+    budget_limit: ?u64,
     worst: f64,
     input: []const u8,
     input_length: usize,
@@ -894,7 +913,24 @@ const SummaryEntry = struct {
     /// worst-case exponent is fitted to.
     worst_by_size: []const SizePoint,
 };
-const SizePoint = struct { input_length: usize, cost: f64 };
+const SizePoint = struct {
+    input_length: usize,
+    cost: f64,
+    typical_median: ?f64 = null,
+    input: ?[]const u8 = null,
+};
+
+fn frontierPath(buffer: []u8, spec: Spec, class: usize) ?[]const u8 {
+    var name: [64]u8 = undefined;
+    return std.fmt.bufPrint(buffer, "{s}/{s}.class-{d}.bin", .{ worst_dir, specName(&name, spec), class }) catch null;
+}
+
+fn ceiling(spec: Spec) ?u64 {
+    for (budget.list[0..budget.count]) |b| {
+        if (b.metric == spec.metric and b.per_byte == spec.per_byte) return b.limit;
+    }
+    return null;
+}
 
 const SummaryJson = struct {
     format: []const u8 = "roc-star-worst-summary/0",
@@ -960,12 +996,29 @@ fn summaryAtExit() callconv(.c) void {
             progress("    growth claim size^{d:.2}: {s}\n", .{ c, if (holds) |h| (if (h) "holds" else "FAILS") else "not judged (too few size classes or a poor fit)" });
         }
         var points: std.ArrayList(SizePoint) = .empty;
-        if (!s.per_byte) for (st.class_cost, st.class_len) |c, l| {
-            if (c > 0) points.append(gpa, .{ .input_length = l, .cost = c }) catch {};
+        if (!s.per_byte or suite_frontier) for (st.class_cost, st.class_len, st.class_seen, 0..) |c, l, seen, class| {
+            if (!seen or (!suite_frontier and c == 0)) continue;
+            var typical_median: ?f64 = null;
+            var input: ?[]const u8 = null;
+            if (suite_frontier) {
+                var n: usize = 0;
+                for (reservoir[0..reservoir_len]) |sample| {
+                    if (sizeClass(sample.len) != class) continue;
+                    values[n] = specValue(s, sample.costs, sample.len);
+                    n += 1;
+                }
+                std.mem.sort(f64, values[0..n], {}, lessF64);
+                if (n != 0) typical_median = values[n / 2];
+                var path_buffer_class: [4200]u8 = undefined;
+                if (frontierPath(&path_buffer_class, s, class)) |candidate| input = gpa.dupe(u8, candidate) catch null;
+            }
+            points.append(gpa, .{ .input_length = l, .cost = c, .typical_median = typical_median, .input = input }) catch {};
         };
         entries.append(gpa, .{
             .metric = metricFlag(s.metric),
             .per_byte = s.per_byte,
+            .per_byte_floor = budget.per_byte_floor,
+            .budget_limit = ceiling(s),
             .worst = st.best,
             .input = gpa.dupe(u8, path) catch "",
             .input_length = len,

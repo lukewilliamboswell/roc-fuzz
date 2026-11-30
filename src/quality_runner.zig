@@ -4,6 +4,7 @@
 //! one new process. Baselines contain complete observations, never sampled costs.
 const std = @import("std");
 const builtin = @import("builtin");
+const suite_wire = @import("suite_wire.zig");
 /// Public so the native fixture can switch on agent output as a target does.
 pub const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
@@ -19,6 +20,7 @@ pub const max_goals = 1024;
 pub const max_goal_name_bytes = 128;
 const max_json_len = 32 * 1024 * 1024;
 const max_breadcrumb_len = 64 * 1024;
+const model_histogram_bins = 64 + 18 * 8;
 
 pub const Example = struct { name: []const u8, revision: []const u8, bytes: []const u8 };
 pub const Capture = enum { normal, detailed };
@@ -80,6 +82,11 @@ pub const Health = extern struct {
     attempted: u64 = 0,
     accepted: u64 = 0,
     rejected: u64 = 0,
+    decode_rejected: u64 = 0,
+    model_mode: u64 = 0,
+    model_outside: u64 = 0,
+    model_max_steps: u64 = 0,
+    model_trace_bins: [model_histogram_bins]u64 = @splat(0),
     input_sequence: u64 = 0,
     input_length: u64 = 0,
     input_captured: u64 = 0,
@@ -531,6 +538,10 @@ pub fn attachHealth(path: []const u8) !void {
 pub fn healthAttempt(input: []const u8) void {
     const health = worker_health orelse return;
     _ = @atomicRmw(u64, &health.input_sequence, .Add, 1, .acq_rel);
+    _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .acq_rel);
+    health.breadcrumb_length = 0;
+    health.breadcrumb_truncated = 0;
+    _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .release);
     _ = @atomicRmw(u64, &health.attempted, .Add, 1, .monotonic);
     const captured = @min(input.len, health.input.len);
     health.input_length = input.len;
@@ -541,8 +552,56 @@ pub fn healthAttempt(input: []const u8) void {
 }
 
 pub fn healthFinish(accepted: bool) void {
+    healthFinishStatus(if (accepted) 0 else 2);
+}
+
+pub fn healthFinishStatus(status: u8) void {
     const health = worker_health orelse return;
-    _ = @atomicRmw(u64, if (accepted) &health.accepted else &health.rejected, .Add, 1, .release);
+    if (status == 1) _ = @atomicRmw(u64, &health.decode_rejected, .Add, 1, .monotonic);
+    _ = @atomicRmw(u64, if (status == 0) &health.accepted else &health.rejected, .Add, 1, .release);
+}
+
+/// Exact counts for short traces and eight buckets per doubling thereafter.
+pub fn healthModel(tag: u8, steps: u32) void {
+    const health = worker_health orelse return;
+    const mode: u64 = switch (tag) {
+        24 => 1,
+        25 => 2,
+        26, 27 => 3,
+        else => return,
+    };
+    health.model_mode = mode;
+    if (tag == 27) {
+        health.model_outside += 1;
+        return;
+    }
+    health.model_max_steps = @max(health.model_max_steps, steps);
+    const bin: usize = if (steps < 64) steps else blk: {
+        const level = std.math.log2_int(u32, steps);
+        const shift: u5 = @intCast(level - 3);
+        break :blk 64 + (@as(usize, level) - 6) * 8 + ((steps >> shift) & 7);
+    };
+    health.model_trace_bins[@min(bin, model_histogram_bins - 1)] += 1;
+}
+
+fn emitModelStats(health: *const Health) void {
+    if (!suite_wire.active()) return;
+    const mode = switch (health.model_mode) {
+        1 => "walk_fuzz",
+        2 => "apply_fuzz",
+        3 => "step_fuzz",
+        else => return,
+    };
+    const Bin = struct { minimum: u64, inputs: u64 };
+    var bins: [model_histogram_bins]Bin = undefined;
+    var used: usize = 0;
+    for (health.model_trace_bins, 0..) |inputs, i| {
+        if (inputs == 0) continue;
+        const minimum: u64 = if (i < 64) i else (8 + @as(u64, (i - 64) % 8)) << @as(u6, @intCast(3 + (i - 64) / 8));
+        bins[used] = .{ .minimum = minimum, .inputs = inputs };
+        used += 1;
+    }
+    suite_wire.emit(.model_fuzz, .{ .mode = mode, .outside = health.model_outside, .max_trace = health.model_max_steps, .bins = bins[0..used] });
 }
 
 /// Bounded original-run evidence. Diagnostic replay must use a separate record.
@@ -554,6 +613,22 @@ pub fn breadcrumb(bytes: []const u8) void {
     health.breadcrumb_truncated = @intFromBool(bytes.len > captured);
     @memcpy(health.breadcrumb[0..captured], bytes[0..captured]);
     _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .release);
+}
+
+pub fn breadcrumbAppend(bytes: []const u8) void {
+    const health = worker_health orelse return;
+    _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .acq_rel);
+    defer _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .release);
+    const used: usize = @intCast(health.breadcrumb_length);
+    const offset = if (used == 0) 1 else used;
+    if (offset + bytes.len + 1 > health.breadcrumb.len) {
+        health.breadcrumb_truncated = 1;
+        return;
+    }
+    if (used == 0) health.breadcrumb[0] = '[' else health.breadcrumb[used - 1] = ',';
+    @memcpy(health.breadcrumb[offset..][0..bytes.len], bytes);
+    health.breadcrumb[offset + bytes.len] = ']';
+    health.breadcrumb_length = offset + bytes.len + 1;
 }
 
 const ChildResult = struct {
@@ -658,9 +733,133 @@ pub fn setTargetArgument(argument: []const u8) void {
 }
 
 fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64) !ChildResult {
+    return runChildObserved(allocator, argv, log_path, deadline_ms, null);
+}
+
+const CoverageProgress = struct {
+    health: *Health,
+    offset: u64,
+    allocator: Allocator,
+    tally: *const GoalTally,
+    witnesses: []const u8,
+    initial_corpus: []const [32]u8,
+    required: bool,
+    first_reported: [max_goals]bool = @splat(false),
+    line: [4096]u8 = undefined,
+    len: usize = 0,
+    cov_edges: ?u64 = null,
+    cov_features: ?u64 = null,
+    corpus_units: ?u64 = null,
+    corpus_bytes: ?u64 = null,
+    exec_per_sec: ?u64 = null,
+    peak_rss_mb: ?u64 = null,
+    last_tick: ?u64 = null,
+    tick_index: u64 = 0,
+
+    fn emit(self: *CoverageProgress, fd: c_int, elapsed_ms: u64, final: bool) void {
+        if (!suite_wire.active()) return;
+        if (!final and self.last_tick != null and elapsed_ms - self.last_tick.? < 1000) return;
+        self.last_tick = elapsed_ms;
+        var chunk: [4096]u8 = undefined;
+        // Read at most 64 KiB at each tick, leaving long logs for later ticks.
+        for (0..16) |_| {
+            const got = std.c.pread(fd, &chunk, chunk.len, @intCast(self.offset));
+            if (got <= 0) break;
+            self.offset += @intCast(got);
+            for (chunk[0..@intCast(got)]) |byte| {
+                if (byte == '\n') {
+                    self.parse(self.line[0..self.len]);
+                    self.len = 0;
+                } else if (self.len < self.line.len) {
+                    self.line[self.len] = byte;
+                    self.len += 1;
+                }
+            }
+        }
+        const rejected = @atomicLoad(u64, &self.health.rejected, .acquire);
+        const decode_rejected = @min(rejected, @atomicLoad(u64, &self.health.decode_rejected, .acquire));
+        var reached: u64 = 0;
+        const goal_count = @min(max_goals, @atomicLoad(u64, &self.health.goal_count, .acquire));
+        for (self.health.goals[0..@intCast(goal_count)], 0..) |*goal, i| {
+            const inputs = @atomicLoad(u64, &goal.inputs, .acquire);
+            if (inputs == 0) continue;
+            reached += 1;
+            if (i >= self.tally.goals.len or self.first_reported[i]) continue;
+            self.first_reported[i] = true;
+            const digest = std.fmt.bytesToHex(goal.first_sha256, .lower);
+            if (goal.witness_saved != 0) {
+                const path = goalWitnessPath(self.allocator, self.witnesses, i) catch continue;
+                emitSuiteWitness(self.allocator, path);
+            }
+            suite_wire.emit(.fuzz_goal, .{
+                .name = self.tally.goals[i].name,
+                .required = self.required,
+                .reached = true,
+                .inputs = inputs,
+                .first = .{
+                    .source = if (containsDigest(self.initial_corpus, goal.first_sha256)) "corpus" else "exploration",
+                    .attempt = goal.first_attempt,
+                    .elapsed_ms = elapsed_ms,
+                    .input_sha256 = &digest,
+                },
+            });
+        }
+        suite_wire.emit(.fuzz_tick, .{
+            .tick_idx = self.tick_index,
+            .elapsed_ms = elapsed_ms,
+            .attempted = @atomicLoad(u64, &self.health.attempted, .acquire),
+            .accepted = @atomicLoad(u64, &self.health.accepted, .acquire),
+            .decode_rejected = decode_rejected,
+            .property_rejected = rejected - decode_rejected,
+            .goals_reached = reached,
+            .cov_edges = self.cov_edges,
+            .cov_features = self.cov_features,
+            .corpus_units = self.corpus_units,
+            .corpus_bytes = self.corpus_bytes,
+            .exec_per_sec = self.exec_per_sec,
+            .peak_rss_mb = self.peak_rss_mb,
+        });
+        self.tick_index += 1;
+    }
+
+    fn parse(self: *CoverageProgress, line: []const u8) void {
+        if (std.mem.startsWith(u8, line, "#")) {
+            self.cov_edges = logNumber(line, " cov: ", "") orelse self.cov_edges;
+            self.cov_features = logNumber(line, " ft: ", "") orelse self.cov_features;
+            self.corpus_units = logNumber(line, " corp: ", "") orelse self.corpus_units;
+            if (std.mem.indexOf(u8, line, " corp: ")) |at| {
+                const rest = line[at + " corp: ".len ..];
+                if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                    self.corpus_bytes = logNumber(rest[slash..], "/", "size") orelse self.corpus_bytes;
+                }
+            }
+            self.exec_per_sec = logNumber(line, " exec/s: ", "") orelse self.exec_per_sec;
+            self.peak_rss_mb = logNumber(line, " rss: ", "") orelse self.peak_rss_mb;
+        } else {
+            self.exec_per_sec = logNumber(line, "stat::average_exec_per_sec:", "") orelse self.exec_per_sec;
+            self.peak_rss_mb = logNumber(line, "stat::peak_rss_mb:", "") orelse self.peak_rss_mb;
+        }
+    }
+
+    fn logNumber(line: []const u8, label: []const u8, format: []const u8) ?u64 {
+        const at = std.mem.indexOf(u8, line, label) orelse return null;
+        const text = std.mem.trimStart(u8, line[at + label.len ..], " \t");
+        const end = std.mem.indexOfNone(u8, text, "0123456789") orelse text.len;
+        const number = std.fmt.parseInt(u64, text[0..end], 10) catch return null;
+        if (format.len == 0 or end == text.len) return number;
+        return number *| switch (text[end]) {
+            'K', 'k' => @as(u64, 1024),
+            'M', 'm' => @as(u64, 1024 * 1024),
+            'G', 'g' => @as(u64, 1024 * 1024 * 1024),
+            else => @as(u64, 1),
+        };
+    }
+};
+
+fn runChildObserved(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64, progress: ?*CoverageProgress) !ChildResult {
     const log_z = try allocator.dupeSentinel(u8, log_path, 0);
     defer allocator.free(log_z);
-    const log = std.c.fopen(log_z.ptr, "ab") orelse return error.CannotCreateLog;
+    const log = std.c.fopen(log_z.ptr, "a+b") orelse return error.CannotCreateLog;
     defer _ = std.c.fclose(log);
     const output = std.Io.File{ .handle = fileno(log), .flags = .{ .nonblocking = false } };
     var forwarded: std.ArrayList([]const u8) = .empty;
@@ -672,10 +871,11 @@ fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8
         try forwarded.appendSlice(allocator, argv[1..]);
     }
     const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
-    var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = 0 });
+    const enclosed_by_suite = suite_wire.active();
+    var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = if (enclosed_by_suite) null else 0 });
     const process_group = child.id.?;
     defer {
-        _ = std.c.kill(-process_group, .KILL);
+        if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
         child.kill(io());
     }
     const started = monotonicMilliseconds();
@@ -685,17 +885,23 @@ fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8
         if (pid > 0) {
             // No pipes or progress handles were created. waitpid has reaped it.
             child.id = null;
-            try stopProcessGroup(process_group);
+            if (!enclosed_by_suite) try stopProcessGroup(process_group);
+            if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, true);
             const bits: u32 = @bitCast(status);
             if (std.c.W.IFEXITED(bits)) return .{ .exit_code = std.c.W.EXITSTATUS(bits) };
             if (std.c.W.IFSIGNALED(bits)) return .{ .signal = @backingInt(std.c.W.TERMSIG(bits)) };
             return .{ .signal = 0 };
         }
-        if (pid < 0) return error.CannotWaitForChild;
+        if (pid < 0) {
+            if (std.posix.errno(pid) == .INTR) continue;
+            return error.CannotWaitForChild;
+        }
+        if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, false);
         if (deadline_ms) |deadline| if (monotonicMilliseconds() - started >= deadline) {
-            _ = std.c.kill(-process_group, .KILL);
+            if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
             child.kill(io());
-            try stopProcessGroup(process_group);
+            if (!enclosed_by_suite) try stopProcessGroup(process_group);
+            if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, true);
             return .{ .timed_out = true };
         };
         const pause = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
@@ -721,6 +927,8 @@ const ExampleReport = struct {
     input_sha256: []const u8,
     input_path: []const u8,
     outcome: []const u8,
+    duration_ms: ?u64 = null,
+    breadcrumbs: ?std.json.Value = null,
     termination: ChildResult,
     finding_kind: ?[]const u8 = null,
     log: LogSpan = .{},
@@ -872,7 +1080,7 @@ fn worstCaseSummary(allocator: Allocator, options: []const []const u8) !?[]const
         if (std.mem.startsWith(u8, option, "--maximize=") or std.mem.startsWith(u8, option, "--max-growth=")) searching = true;
         if (valueAfter(option, "--worst-dir=")) |value| directory = value;
     }
-    if (!searching) return null;
+    if (!searching and !suite_wire.active()) return null;
     const path = try std.fs.path.join(allocator, &.{ directory, "summary.json" });
     _ = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return null;
     return path;
@@ -1183,15 +1391,21 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     defer _ = std.c.munmap(@ptrCast(@alignCast(health)), @sizeOf(Health));
     const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", shared_path };
     const log_start = try logSize(log_path);
+    const started = monotonicMilliseconds();
     const termination = try runChild(allocator, &argv, log_path, options.timeout_ms);
+    emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
-    var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
+    var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .duration_ms = if (suite_wire.active()) monotonicMilliseconds() - started else null, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
     if (health.observation_initialized != 0) if (adapter.original_snapshot) |snapshot| {
         const snapshot_json = try snapshot(allocator, &health.observation_storage);
         const trace_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}-original-trace.json", .{ report_dir, index });
         try atomicWrite(allocator, trace_path, snapshot_json);
         report.diagnostics = (try std.json.parseFromSlice(std.json.Value, allocator, snapshot_json, .{})).value;
     };
+    if (suite_wire.active() and health.breadcrumb_length != 0 and health.breadcrumb_sequence % 2 == 0) {
+        const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
+        report.breadcrumbs = std.json.parseFromSliceLeaky(std.json.Value, allocator, health.breadcrumb[0..count], .{ .allocate = .alloc_always }) catch null;
+    }
     if (!termination.passed()) return report;
     const bytes = readFile(allocator, result_path, max_json_len) catch {
         report.outcome = "incomplete_observations";
@@ -1266,7 +1480,17 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
     }
     try argv.append(allocator, "--print-final-stats");
     const log_start = try logSize(log_path);
-    const termination = try runChild(allocator, argv.items, log_path, options.campaign_deadline_ms);
+    var progress: CoverageProgress = .{
+        .health = health,
+        .offset = log_start,
+        .allocator = allocator,
+        .tally = &tally,
+        .witnesses = witnesses,
+        .initial_corpus = corpus,
+        .required = !options.allow_unreached_goals,
+    };
+    const termination = try runChildObserved(allocator, argv.items, log_path, options.campaign_deadline_ms, &progress);
+    emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     var report = ExplorationReport{
         .attempted = @atomicLoad(u64, &health.attempted, .acquire),
@@ -1401,7 +1625,72 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     try atomicWrite(allocator, summary_path, summary);
 }
 
+fn emitSuiteWitness(allocator: Allocator, path: []const u8) void {
+    const bytes = readFile(allocator, path, max_input_len) catch return;
+    suite_wire.emitRaw(.fuzz_witness, bytes);
+}
+
+fn emitSuiteFrontier(allocator: Allocator, path: []const u8) !void {
+    const bytes = try readFile(allocator, path, max_json_len);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{});
+    const entries = parsed.object.get("entries") orelse return error.MissingFrontierEntries;
+    for (entries.array.items) |entry| {
+        const metric = entry.object.get("metric").?.string;
+        const per_byte = entry.object.get("per_byte").?.bool;
+        const name = if (per_byte) try std.fmt.allocPrint(allocator, "{s}-per-byte", .{metric}) else metric;
+        const points = entry.object.get("worst_by_size").?.array.items;
+        for (points) |point| {
+            const input = point.object.get("input") orelse .null;
+            var digest: ?[]const u8 = null;
+            if (input == .string) {
+                if (readFile(allocator, input.string, max_input_len)) |raw| {
+                    suite_wire.emitRaw(.fuzz_witness, raw);
+                    digest = try hash(allocator, raw);
+                    allocator.free(raw);
+                } else |_| {}
+            }
+            suite_wire.emit(.fuzz_frontier, .{
+                .metric = name,
+                .per_byte = per_byte,
+                .per_byte_floor = entry.object.get("per_byte_floor") orelse std.json.Value{ .integer = 32 },
+                .budget_limit = entry.object.get("budget_limit") orelse .null,
+                .size_class_bytes = point.object.get("input_length").?,
+                .typical_median = point.object.get("typical_median") orelse .null,
+                .worst_value = point.object.get("cost").?,
+                .input_sha256 = digest,
+            });
+        }
+    }
+}
+
 fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+    if (suite_wire.active()) {
+        for (report.examples) |example| emitSuiteWitness(allocator, example.input_path);
+        for (report.goals.inventory) |goal| {
+            if (goal.first) |first| if (first.input_path) |path| emitSuiteWitness(allocator, path);
+        }
+        if (report.exploration.original_input) |path| emitSuiteWitness(allocator, path);
+        if (report.exploration.worst_case_summary) |path| try emitSuiteFrontier(allocator, path);
+        var report_json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, try json(allocator, report), .{});
+        var evidence: std.json.ObjectMap = .empty;
+        for ([_][]const u8{ "trace", "breadcrumbs" }, [_]?[]const u8{ report.exploration.original_trace, report.exploration.breadcrumbs }) |key, path_opt| {
+            const path = path_opt orelse continue;
+            const bytes = readFile(allocator, path, max_json_len) catch continue;
+            const data = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{}) catch continue;
+            try evidence.put(allocator, key, data);
+        }
+        try report_json.object.put(allocator, "suite_finding_evidence", .{ .object = evidence });
+        suite_wire.emit(.fuzz_report, report_json);
+        const status: u8 = if (commandIs(report.outcome, "passed"))
+            (if (commandIs(report.baseline_status, "improved")) 5 else 0)
+        else if (commandIs(report.outcome, "inconclusive"))
+            1
+        else if (commandIs(report.outcome, "infrastructure_error"))
+            3
+        else
+            2;
+        suite_wire.emit(.verdict, status);
+    }
     try writeReportFiles(allocator, report, report_dir);
     if (!commandIs(report.command, "measure")) try printConsole(allocator, report, report_dir);
 }
@@ -1964,6 +2253,10 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         var valid = true;
         for (examples, 0..) |example, index| {
             const result = try runExample(allocator, executable, example, index, report_dir, log_path, options, adapter, null);
+            if (suite_wire.active()) {
+                emitSuiteWitness(allocator, result.input_path);
+                suite_wire.emit(.fuzz_example, result);
+            }
             try example_reports.append(allocator, result);
             tally.example(result, example.bytes.len);
             if (!commandIs(result.outcome, "passed")) valid = false else try accepted.append(allocator, .{ .name = example.name, .revision = example.revision, .input_sha256 = result.input_sha256, .observations = result.observations.? });

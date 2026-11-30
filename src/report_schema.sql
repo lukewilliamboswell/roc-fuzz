@@ -292,7 +292,8 @@ CREATE TABLE fuzz_examples (
     finding_kind TEXT,
     trace_rules_passed INTEGER,
     capture_complete INTEGER,
-    dropped_events INTEGER
+    dropped_events INTEGER,
+    UNIQUE (target_id, name)
 );
 
 CREATE TABLE fuzz_regions (
@@ -330,7 +331,8 @@ CREATE TABLE fuzz_goals (
     first_source TEXT,
     first_attempt INTEGER,
     first_elapsed_ms INTEGER,
-    witness_id INTEGER REFERENCES witnesses(witness_id)
+    witness_id INTEGER REFERENCES witnesses(witness_id),
+    UNIQUE (target_id, name)
 );
 
 CREATE TABLE fuzz_trace_events (
@@ -387,7 +389,7 @@ CREATE TABLE fuzz_worst_frontier (
     per_byte_floor INTEGER NOT NULL DEFAULT 32,
     budget_limit REAL,
     size_class_bytes INTEGER NOT NULL,
-    typical_median REAL NOT NULL,
+    typical_median REAL,
     worst_value REAL NOT NULL,
     witness_id INTEGER REFERENCES witnesses(witness_id),
     PRIMARY KEY (target_id, metric, size_class_bytes)
@@ -410,6 +412,13 @@ CREATE TABLE model_runs (
     trace_len_p50 REAL,
     trace_len_max INTEGER,
     paired_target_id INTEGER REFERENCES targets(target_id)
+);
+
+CREATE TABLE model_trace_histogram (
+    target_id INTEGER NOT NULL REFERENCES model_runs(target_id),
+    minimum INTEGER NOT NULL,
+    inputs INTEGER NOT NULL,
+    PRIMARY KEY (target_id, minimum)
 );
 
 CREATE TABLE model_depth_frontier (
