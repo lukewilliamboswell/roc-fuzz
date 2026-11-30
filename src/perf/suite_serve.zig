@@ -1,0 +1,393 @@
+//! Read-only endpoints over one suite database snapshot per request.
+
+const std = @import("std");
+const db = @import("../report_db.zig");
+const serve = @import("serve.zig");
+
+const Query = struct { key: []const u8, statement: [:0]const u8 };
+const eql = std.mem.eql;
+
+fn scoped(comptime key: []const u8, comptime table: []const u8, comptime order: []const u8) Query {
+    return .{ .key = key, .statement = "SELECT * FROM " ++ table ++ " WHERE target_id=?1 ORDER BY " ++ order };
+}
+
+fn forCases(comptime key: []const u8, comptime table: []const u8, comptime order: []const u8) Query {
+    return .{ .key = key, .statement = "SELECT detail.* FROM " ++ table ++ " AS detail JOIN bench_cases USING(case_id) WHERE target_id=?1 ORDER BY " ++ order };
+}
+
+fn forClaims(comptime key: []const u8, comptime table: []const u8, comptime order: []const u8) Query {
+    return .{ .key = key, .statement = "SELECT detail.* FROM " ++ table ++ " AS detail JOIN solve_claims USING(claim_id) WHERE target_id=?1 ORDER BY " ++ order };
+}
+
+const overview = [_]Query{
+    .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" },
+    .{ .key = "targets", .statement = "SELECT * FROM targets ORDER BY seq_order" },
+    .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
+    .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
+    .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
+    .{ .key = "bench_points", .statement = "SELECT b.target_id,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric ORDER BY b.target_id,b.case_index" },
+    .{ .key = "fuzz_points", .statement = "SELECT target_id,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks ORDER BY target_id,tick_idx" },
+    .{ .key = "model_points", .statement = "SELECT target_id,depth,new_states FROM model_depth_frontier ORDER BY target_id,depth" },
+    .{ .key = "profile_points", .statement = "SELECT target_id,byte_len,ns_median FROM profile_inputs ORDER BY target_id,input_id" },
+    .{ .key = "solve_points", .statement = "SELECT target_id,claim_id,conflicts,conflict_budget FROM solve_claims ORDER BY target_id,claim_id" },
+};
+
+const bench = [_]Query{
+    scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
+    forCases("params", "bench_case_params", "case_id,param_name"),
+    forCases("metrics", "bench_case_metrics", "case_id,metric"),
+    scoped("growth", "bench_growth_fits", "fit_id"),
+    scoped("functions", "bench_function_growth", "series,share_largest DESC,frame_id"),
+    scoped("alloc_sites", "bench_alloc_sites", "site_id"),
+};
+const fuzz = [_]Query{
+    scoped("progress", "fuzz_progress_ticks", "tick_idx"),
+    scoped("examples", "fuzz_examples", "example_id"),
+    scoped("regions", "fuzz_regions", "region_id"),
+    scoped("goals", "fuzz_goals", "goal_id"),
+    scoped("trace_events", "fuzz_trace_events", "scope_kind,example_id,seq"),
+    scoped("trace_rules", "fuzz_trace_rules", "rule_id"),
+    scoped("findings", "fuzz_findings", "finding_id"),
+    scoped("frontier", "fuzz_worst_frontier", "metric,size_class_bytes"),
+};
+const model = [_]Query{
+    scoped("run", "model_runs", "target_id"),
+    scoped("frontier", "model_depth_frontier", "depth"),
+    scoped("rules", "model_rules", "rule_id"),
+    scoped("events", "model_events", "event_name"),
+    scoped("traces", "model_trace_steps", "trace_id,step_idx"),
+    scoped("edges", "model_abstract_edges", "edge_id"),
+    .{ .key = "companion", .statement = "SELECT t.* FROM targets t JOIN model_runs m ON t.target_id=m.paired_target_id WHERE m.target_id=?1" },
+};
+const solve = [_]Query{
+    scoped("claims", "solve_claims", "claim_id"),
+    forClaims("variables", "solve_variables", "claim_id,var_order"),
+    forClaims("blast_ops", "solve_blast_ops", "claim_id,clauses_added DESC,op_name,width_bits"),
+    forClaims("eval_nodes", "solve_eval_nodes", "claim_id,node_id"),
+};
+const profile = [_]Query{
+    scoped("inputs", "profile_inputs", "input_id"),
+    scoped("weights", "profile_weights", "series,stack_id"),
+    scoped("lines", "profile_coverage_lines", "source_id,line"),
+    scoped("functions", "profile_coverage_functions", "frame_id"),
+    .{ .key = "sources", .statement = "SELECT source_id,path,module,mtime_mismatch FROM source_files WHERE source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1) ORDER BY path" },
+    .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1) ORDER BY stack_id" },
+    .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1) ORDER BY frame_id" },
+};
+
+const runs = [_]Query{.{
+    .key = "runs",
+    .statement = "SELECT r.run_idx,r.ns,r.instructions,r.cycles,1.0*r.instructions/nullif(r.cycles,0) AS ipc,1.0*r.cycles/nullif(r.ns,0) AS effective_ghz FROM bench_run_samples r JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND r.case_id=?2 ORDER BY r.run_idx",
+}};
+
+const flame_cte =
+    \\WITH w AS (
+    \\ SELECT w.stack_id, sum(CASE WHEN w.case_id=?2 THEN w.weight ELSE 0 END) AS a,
+    \\ sum(CASE WHEN w.case_id=?3 THEN w.weight ELSE 0 END) AS b
+    \\ FROM bench_profile_weights w JOIN bench_cases c USING(case_id)
+    \\ WHERE c.target_id=?1 AND w.case_id IN (?2,?3) AND w.series=?4 GROUP BY w.stack_id
+    \\), totals AS (SELECT sum(a) a,sum(b) b FROM w), shares AS (
+    \\ SELECT stack_id,w.a AS weight,w.b AS diff_weight,
+    \\ coalesce(1.0*w.a/nullif(totals.a,0),0) AS share_a,
+    \\ coalesce(1.0*w.b/nullif(totals.b,0),0) AS share_b FROM w CROSS JOIN totals
+    \\)
+;
+const flame = [_]Query{
+    .{ .key = "weights", .statement = flame_cte ++ " SELECT *,CASE WHEN ?3>0 THEN 100*(share_b-share_a) END AS delta_pp FROM shares ORDER BY stack_id" },
+    .{ .key = "stacks", .statement = flame_cte ++ " SELECT s.* FROM stacks s JOIN w USING(stack_id) ORDER BY stack_id" },
+    .{ .key = "frames", .statement = flame_cte ++ " SELECT * FROM frames WHERE frame_id IN (SELECT j.value FROM w JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j) ORDER BY frame_id" },
+};
+
+const witness = [_]Query{.{
+    .key = "witness",
+    .statement = "SELECT witness_id,sha256,byte_len,shown_text,lower(hex(substr(raw_bytes,1,256))) AS hex_preview FROM witnesses WHERE witness_id=?1",
+}};
+const source = [_]Query{.{ .key = "source", .statement = "SELECT * FROM source_files WHERE source_id=?1" }};
+const target = scoped("target", "targets", "target_id");
+const target_lookup = "SELECT kind FROM targets WHERE target_id=?1";
+
+const max_query_bytes = 8 * 1024 * 1024;
+const max_read_rows = 200_000;
+const max_sql_rows = 5000;
+
+fn valueJson(j: *std.json.Stringify, value: db.Value) !void {
+    switch (value) {
+        .null_value => try j.write(null),
+        .integer => |v| try j.write(v),
+        .real => |v| if (std.math.isFinite(v)) try j.write(v) else try j.write(null),
+        .text => |v| if (std.unicode.utf8ValidateSlice(v)) try j.write(v) else try j.write(null),
+        .blob => |v| {
+            var hex: [512]u8 = undefined;
+            const n = @min(v.len, hex.len / 2);
+            for (v[0..n], 0..) |byte, i| {
+                hex[i * 2] = "0123456789abcdef"[byte >> 4];
+                hex[i * 2 + 1] = "0123456789abcdef"[byte & 15];
+            }
+            try j.write(.{ .blob_bytes = v.len, .hex_preview = hex[0 .. n * 2] });
+        },
+    }
+}
+
+const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0, series: ?[]const u8 = null };
+
+fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json.Stringify, query: Query, params: Params, count: u8) !usize {
+    var statement = try database.prepare(query.statement);
+    defer statement.finalize();
+    if (count >= 1) try statement.bindInt(1, params.target_id);
+    if (count >= 2) try statement.bindInt(2, params.case_id);
+    if (count >= 3) try statement.bindInt(3, params.diff_case);
+    if (count >= 4) try statement.bindText(4, params.series orelse "cpu");
+    try j.objectField(query.key);
+    try j.beginArray();
+    const columns = statement.columns();
+    var rows: usize = 0;
+    while (try statement.step() == .row) : (rows += 1) {
+        if (rows >= max_read_rows or out.written().len > max_query_bytes) return error.ResultTooLarge;
+        try j.beginObject();
+        for (0..columns) |column| {
+            try j.objectField(statement.columnName(column));
+            try valueJson(j, statement.column(column));
+        }
+        try j.endObject();
+    }
+    try j.endArray();
+    if (out.written().len > max_query_bytes) return error.ResultTooLarge;
+    return rows;
+}
+
+fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query, params: Params, count: u8, include_target: bool) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try j.beginObject();
+    if (include_target) _ = try queryRows(database, &out, &j, target, params, 1);
+    for (queries) |query| {
+        const rows = try queryRows(database, &out, &j, query, params, count);
+        if (rows == 0 and (eql(u8, query.key, "witness") or eql(u8, query.key, "source"))) return error.NotFound;
+    }
+    try j.endObject();
+    return out.written();
+}
+
+fn userQuery(arena: std.mem.Allocator, database: db.Database, body: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    const input = if (std.mem.startsWith(u8, trimmed, "{"))
+        (std.json.parseFromSlice(struct { sql: []const u8 }, arena, trimmed, .{}) catch return error.BadSqlRequest).value.sql
+    else
+        trimmed;
+    if (input.len == 0 or std.mem.indexOfScalar(u8, input, 0) != null) return error.BadSqlRequest;
+    const sql = try arena.dupeSentinel(u8, input, 0);
+    const start = serve.nowNs();
+    var statement = try database.prepareUserQuery(sql);
+    defer statement.finalize();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try j.beginObject();
+    try j.objectField("columns");
+    try j.beginArray();
+    const columns = statement.columns();
+    for (0..columns) |column| try j.write(statement.columnName(column));
+    try j.endArray();
+    try j.objectField("rows");
+    try j.beginArray();
+    var rows: usize = 0;
+    var truncated = false;
+    while (try statement.step() == .row) : (rows += 1) {
+        if (rows >= max_sql_rows or out.written().len > max_query_bytes) {
+            truncated = true;
+            break;
+        }
+        try j.beginArray();
+        for (0..columns) |column| try valueJson(&j, statement.column(column));
+        try j.endArray();
+    }
+    try j.endArray();
+    try j.objectField("truncated");
+    try j.write(truncated);
+    try j.objectField("elapsed_ms");
+    try j.write((serve.nowNs() -| start) / std.time.ns_per_ms);
+    try j.endObject();
+    return out.written();
+}
+
+fn isDiscipline(kind: []const u8, discipline: []const u8) bool {
+    if (eql(u8, discipline, "bench")) return eql(u8, kind, "bench_workload") or eql(u8, kind, "bench_scenario");
+    if (eql(u8, discipline, "model")) return eql(u8, kind, "model_explore");
+    return eql(u8, kind, discipline);
+}
+
+fn targetMatches(database: db.Database, target_id: i64, discipline: []const u8) !bool {
+    var statement = try database.prepare(target_lookup);
+    defer statement.finalize();
+    try statement.bindInt(1, target_id);
+    if (try statement.step() != .row) return false;
+    return switch (statement.column(0)) {
+        .text => |kind| isDiscipline(kind, discipline),
+        else => false,
+    };
+}
+
+fn rawWitness(arena: std.mem.Allocator, database: db.Database, witness_id: i64) !serve.Response {
+    var statement = try database.prepare("SELECT raw_bytes FROM witnesses WHERE witness_id=?1");
+    defer statement.finalize();
+    try statement.bindInt(1, witness_id);
+    if (try statement.step() != .row) return error.NotFound;
+    const bytes = switch (statement.column(0)) {
+        .blob => |value| value,
+        else => return error.InvalidWitness,
+    };
+    return .{
+        .content_type = "application/octet-stream",
+        .extra_headers = "Content-Disposition: attachment\r\n",
+        .body = try arena.dupe(u8, bytes),
+    };
+}
+
+fn caseBelongs(database: db.Database, target_id: i64, case_id: i64) !bool {
+    var statement = try database.prepare("SELECT 1 FROM bench_cases WHERE target_id=?1 AND case_id=?2");
+    defer statement.finalize();
+    try statement.bindInt(1, target_id);
+    try statement.bindInt(2, case_id);
+    return try statement.step() == .row;
+}
+
+fn parseId(raw: []const u8) ?i64 {
+    if (raw.len == 0) return null;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return null;
+    const id = std.fmt.parseInt(i64, raw, 10) catch return null;
+    return if (id > 0) id else null;
+}
+
+fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: serve.Request) !serve.Response {
+    if (eql(u8, api, "suite")) return .{ .body = try slice(arena, database, &overview, .{}, 0, false) };
+    var path = std.mem.splitScalar(u8, api, '/');
+    const discipline = path.next() orelse return error.NotFound;
+    const id = parseId(path.next() orelse return error.NotFound) orelse return error.BadId;
+    const suffix = path.next() orelse "";
+    if (path.next() != null) return error.NotFound;
+    var params: Params = .{ .target_id = id };
+    if (eql(u8, discipline, "witness")) {
+        if (eql(u8, suffix, "raw")) return rawWitness(arena, database, id);
+        if (suffix.len != 0) return error.NotFound;
+        return .{ .body = try slice(arena, database, &witness, params, 1, false) };
+    }
+    if (eql(u8, discipline, "source") and suffix.len == 0) return .{ .body = try slice(arena, database, &source, params, 1, false) };
+    if (!try targetMatches(database, id, discipline)) return error.NotFound;
+    if (eql(u8, discipline, "bench") and suffix.len > 0) {
+        params.case_id = parseId(serve.queryParam(arena, req.query, "case") orelse "") orelse return error.BadId;
+        if (!try caseBelongs(database, id, params.case_id)) return error.NotFound;
+        if (eql(u8, suffix, "runs")) return .{ .body = try slice(arena, database, &runs, params, 2, false) };
+        if (!eql(u8, suffix, "flame")) return error.NotFound;
+        params.series = serve.queryParam(arena, req.query, "series") orelse "cpu";
+        if (serve.queryParam(arena, req.query, "diff_case")) |diff| {
+            params.diff_case = parseId(diff) orelse return error.BadId;
+            if (!try caseBelongs(database, id, params.diff_case)) return error.NotFound;
+        }
+        return .{ .body = try slice(arena, database, &flame, params, 4, false) };
+    }
+    if (suffix.len > 0) return error.NotFound;
+    const queries: []const Query = if (eql(u8, discipline, "bench")) &bench else if (eql(u8, discipline, "fuzz")) &fuzz else if (eql(u8, discipline, "model")) &model else if (eql(u8, discipline, "solve")) &solve else if (eql(u8, discipline, "profile")) &profile else return error.NotFound;
+    return .{ .body = try slice(arena, database, queries, params, 1, true) };
+}
+
+const State = struct {
+    path: [:0]const u8,
+
+    fn handle(ctx: *anyopaque, arena: std.mem.Allocator, api: []const u8, req: serve.Request) serve.Response {
+        const self: *State = @ptrCast(@alignCast(ctx));
+        const sql = eql(u8, api, "sql");
+        if (sql and !req.isPost()) return serve.methodNotAllowed(arena, "POST");
+        if (!sql and !req.isGet()) return serve.methodNotAllowed(arena, "GET, HEAD");
+        const database = db.Database.openReadOnly(self.path) catch return serve.errorJson(arena, 503, "The suite database is unavailable.");
+        defer database.close();
+        if (sql) {
+            const body = userQuery(arena, database, req.body) catch |err| return serve.errorJson(arena, 400, switch (err) {
+                error.BadSqlRequest => "Enter one read-only SQL query.",
+                else => if (arena.dupe(u8, database.message())) |message| message else |_| "SQL query failed.",
+            });
+            return .{ .body = body };
+        }
+        database.exec("BEGIN") catch return serve.errorJson(arena, 503, "Could not read the suite snapshot.");
+        defer database.exec("ROLLBACK") catch {};
+        return read(arena, database, api, req) catch |err| switch (err) {
+            error.NotFound => serve.errorJson(arena, 404, "No matching suite data."),
+            error.BadId => serve.errorJson(arena, 400, "Supply a positive numeric ID."),
+            error.ResultTooLarge => serve.errorJson(arena, 413, "This slice is too large. Use a narrower SQL query."),
+            else => serve.errorJson(arena, 500, "Could not read the suite data."),
+        };
+    }
+
+    fn later(_: *anyopaque, _: std.mem.Allocator, _: u32) ?serve.Response {
+        return null;
+    }
+    fn tick(_: *anyopaque) void {}
+    fn fds(_: *anyopaque, _: *std.ArrayList(c_int), _: std.mem.Allocator) void {}
+};
+
+pub fn run(path: []const u8, options: serve.Options) noreturn {
+    const z_path = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch std.c._exit(2);
+    const database = db.Database.openReadOnly(z_path) catch {
+        serve.print("roc-star: cannot open suite database {s}\n", .{path});
+        std.c._exit(2);
+    };
+    database.close();
+    var state: State = .{ .path = z_path };
+    serve.run(.{
+        .ctx = &state,
+        .handle = State.handle,
+        .later = State.later,
+        .tick = State.tick,
+        .fds = State.fds,
+        .shutdown = State.tick,
+        .what = path,
+        .initial_route = "/suite",
+    }, options);
+}
+
+test "suite endpoints read independent slices and preserve raw witnesses" {
+    const arena = std.heap.page_allocator;
+    // Use a fresh writeable test DB and read through the same snapshot setup
+    // as the HTTP handler. This exercises route SQL against the built schema.
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fmt.allocPrintSentinel(arena, ".zig-cache/tmp/{s}/report.sqlite", .{dir.sub_path}, 0);
+    defer arena.free(path);
+    const writer = try db.Database.create(path);
+    defer writer.close();
+    try writer.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\  (1,1,'solve','solve','verified'), (2,2,'model','model_explore','verified'),
+        \\  (3,3,'fuzz','fuzz','verified'), (4,4,'bench','bench_workload','verified'),
+        \\  (5,5,'profile','profile','verified');
+    );
+    const id = try writer.storeWitness(&.{ 'r', 0, 255 }, "an input");
+    const witness_path = try std.fmt.allocPrint(arena, "witness/{d}", .{id});
+    defer arena.free(witness_path);
+    const raw_path = try std.fmt.allocPrint(arena, "{s}/raw", .{witness_path});
+    defer arena.free(raw_path);
+    var state: State = .{ .path = path };
+    var reply_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer reply_arena.deinit();
+    const reply = reply_arena.allocator();
+    const get: serve.Request = .{ .method = "GET", .path = "", .target = "", .query = "", .keep_alive = true };
+    for ([_][]const u8{ "suite", "solve/1", "model/2", "fuzz/3", "bench/4", "profile/5", witness_path }) |api| {
+        const response = State.handle(&state, reply, api, get);
+        try std.testing.expectEqual(@as(u16, 200), response.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, reply, response.body, .{});
+        try std.testing.expect(parsed.value.object.count() > 0);
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 'r', 0, 255 }, State.handle(&state, reply, raw_path, get).body);
+    try std.testing.expectEqual(@as(u16, 404), State.handle(&state, reply, "bench/1", get).status);
+    try std.testing.expectEqual(@as(u16, 405), State.handle(&state, reply, "sql", get).status);
+
+    var sql = get;
+    sql.method = "POST";
+    sql.body = "SELECT count(target_id) AS n FROM targets";
+    const result = State.handle(&state, reply, "sql", sql);
+    if (result.status != 200) std.debug.print("SQL response: {s}n", .{result.body});
+
+    try std.testing.expectEqual(@as(u16, 200), result.status);
+    const decoded = try std.json.parseFromSlice(std.json.Value, reply, result.body, .{});
+    try std.testing.expectEqual(@as(i64, 5), decoded.value.object.get("rows").?.array.items[0].array.items[0].integer);
+    sql.body = "DELETE FROM targets";
+    try std.testing.expectEqual(@as(u16, 400), State.handle(&state, reply, "sql", sql).status);
+}

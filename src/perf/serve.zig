@@ -112,7 +112,12 @@ pub const App = struct {
     shutdown: *const fn (ctx: *anyopaque) void,
     /// What is served, for the console: "the profile of T".
     what: []const u8,
+    initial_route: []const u8 = "",
 };
+
+pub fn runSuite(path: []const u8, options: Options) noreturn {
+    @import("suite_serve.zig").run(path, options);
+}
 
 pub const Options = struct { port: ?u16 = null, open_browser: bool = true };
 
@@ -748,7 +753,10 @@ pub fn run(app: App, options: Options) noreturn {
     var server: Server = .{ .app = app, .port = port, .token = &token_buf };
 
     var url_buf: [128]u8 = undefined;
-    const url = std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/#token={s}", .{ port, &token_buf }, 0) catch unreachable;
+    const url = if (app.initial_route.len == 0)
+        std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/#token={s}", .{ port, &token_buf }, 0) catch unreachable
+    else
+        std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}/#{s}?token={s}", .{ port, app.initial_route, &token_buf }, 0) catch unreachable;
     print("\nserving {s} at\n  {s}\n", .{ app.what, url });
     if (!assets.embedded) print("  the report app is not embedded in this platform build: the page says so\n", .{});
     print("  the token in the URL is this run's access key: only a page opened with it can use the server\n", .{});
