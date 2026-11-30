@@ -454,6 +454,7 @@ suite_report_step! = |verbose, roc, fixture, work| {
 	instrumented_db = Path.join(directory, "instrumented.sqlite")
 	verifier = Path.join(directory, "suite-artifact")
 	zig = Script.command("zig")
+	host = Project.host_target!()?
 	run_quiet!(verbose, roc, ["build", "--debug", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(plain)}")], 0)?
 	run_quiet!(verbose, roc, ["build", "--debug", "--fuzz", Path.to_os_str(fixture), OsStr.from_str("--output=${Path.display(instrumented)}")], 0)?
 	for (binary, database, options) in [(plain, plain_db, []), (instrumented, instrumented_db, ["--only=fuzz", "--target=counter-walk", "--time=1"])] {
@@ -468,6 +469,8 @@ suite_report_step! = |verbose, roc, fixture, work| {
 		zig,
 		[
 			"build-exe",
+			"-target",
+			OsStr.from_str(host.spec().zig_target),
 			"--dep",
 			"report_db",
 			"-cflags",
