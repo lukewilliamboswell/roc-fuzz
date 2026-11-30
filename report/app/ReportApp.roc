@@ -12,6 +12,8 @@ import Fmt
 import Stats
 import Detail
 import Live
+import Route
+import SuiteApp
 
 ## The roc-star report of a profile or a bench run. The page is served by
 ## the target itself (`TARGET profile --serve`, `TARGET bench --serve`), by
@@ -47,6 +49,12 @@ ReportApp := [Report].{
 		ReportApp.Report,
 		{
 			doc: Engine.cell(Loading),
+			suite_location: Engine.cell(Route.parse("")),
+			suite_cache: Engine.cell([]),
+			suite_refresh: Engine.cell(0.U64),
+			suite_active: Engine.cell(""),
+			suite_secondary: Engine.cell(""),
+			suite_focus: Engine.cell(""),
 			## The full profile while a re-profile of some inputs is shown.
 			full: Engine.cell(NoFull),
 			tab: Engine.cell("flame"),
@@ -110,7 +118,26 @@ ReportApp := [Report].{
 	cell_set = ReportApp.store.cells()
 
 	program : Engine.Program
-	program = Engine.program_store({ storage_keys: [], max_inflight: 32 }, |boot| ReportApp.store.with_initial(ReportApp.cell_set.token, Live.token_of(boot.url)), |_boot| ReportApp.view({}))
+	program = Engine.program_store(
+		{ storage_keys: [], max_inflight: 32 },
+		|boot| {
+			cells = ReportApp.cell_set
+			ReportApp.store.with_initial(cells.token, Live.token_of(boot.url)).with_initial(cells.suite_location, Route.parse(boot.url))
+		},
+		|boot| if Route.is_suite(boot.url) {
+			cells = ReportApp.cell_set
+			SuiteApp.view({
+				location: cells.suite_location,
+				cache: cells.suite_cache,
+				refresh: cells.suite_refresh,
+				active: cells.suite_active,
+				secondary: cells.suite_secondary,
+				focus: cells.suite_focus,
+			})
+		} else {
+			ReportApp.view({})
+		},
+	)
 
 	## A call to the running target's API, with the page's token.
 	get = |token, url| Engine.http_body({ url, headers: [(Live.token_header, token)], cache: NoStore })

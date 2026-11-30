@@ -16,6 +16,23 @@ import Bench
 import BenchView
 import BenchDraw
 import Live
+import Chart
+import Route
+import Decode
+import SuiteView
+import ReportTable
+import SqlView
+import Api
+import SliceUi
+import ModelView
+import FuzzView
+import WitnessView
+import SolveView
+import ProfileView
+import SourceView
+import DrawFlame
+import BenchSuiteView
+import SuiteApp
 
 main : Engine.Program
 main = ReportApp.program

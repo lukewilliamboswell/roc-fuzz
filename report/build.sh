@@ -36,7 +36,7 @@ done
 (cd "$here/app" && "$ROC" check main.roc)
 
 if [ "$test" = yes ]; then
-	for m in Scan Profile Flame Fmt Stats Draw Detail Bench BenchDraw BenchView Live; do
+	for m in Scan Profile Flame Fmt Stats Draw Detail Bench BenchDraw BenchView Live Route Decode; do
 		"$ROC" test "$here/app/$m.roc"
 	done
 	case "$(uname -s)-$(uname -m)" in

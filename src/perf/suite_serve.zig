@@ -19,17 +19,27 @@ fn forClaims(comptime key: []const u8, comptime table: []const u8, comptime orde
     return .{ .key = key, .statement = "SELECT detail.* FROM " ++ table ++ " AS detail JOIN solve_claims USING(claim_id) WHERE target_id=?1 ORDER BY " ++ order };
 }
 
+fn glyph(comptime key: []const u8, comptime select: []const u8, comptime order: []const u8) Query {
+    return .{
+        .key = key,
+        .statement = "WITH points AS (" ++ select ++ "), ordered AS (" ++
+            " SELECT *,row_number() OVER (PARTITION BY target_id ORDER BY " ++ order ++ ") AS pos," ++
+            " count(*) OVER (PARTITION BY target_id) AS total FROM points)" ++
+            " SELECT * FROM ordered WHERE pos=1 OR pos=total OR pos%max(1,(total+30)/31)=0 ORDER BY target_id,pos",
+    };
+}
+
 const overview = [_]Query{
     .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" },
     .{ .key = "targets", .statement = "SELECT * FROM targets ORDER BY seq_order" },
     .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
     .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
-    .{ .key = "bench_points", .statement = "SELECT b.target_id,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric ORDER BY b.target_id,b.case_index" },
-    .{ .key = "fuzz_points", .statement = "SELECT target_id,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks ORDER BY target_id,tick_idx" },
-    .{ .key = "model_points", .statement = "SELECT target_id,depth,new_states FROM model_depth_frontier ORDER BY target_id,depth" },
-    .{ .key = "profile_points", .statement = "SELECT target_id,byte_len,ns_median FROM profile_inputs ORDER BY target_id,input_id" },
-    .{ .key = "solve_points", .statement = "SELECT target_id,claim_id,conflicts,conflict_budget FROM solve_claims ORDER BY target_id,claim_id" },
+    glyph("bench_points", "SELECT b.target_id,b.case_id,b.case_index,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric", "case_index,case_id"),
+    glyph("fuzz_points", "SELECT target_id,tick_idx,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks", "tick_idx"),
+    glyph("model_points", "SELECT target_id,depth,new_states FROM model_depth_frontier", "depth"),
+    glyph("profile_points", "SELECT target_id,input_id,byte_len,ns_median FROM profile_inputs", "byte_len,input_id"),
+    glyph("solve_points", "SELECT target_id,claim_id,conflicts,conflict_budget FROM solve_claims", "claim_id"),
 };
 
 const bench = [_]Query{
@@ -37,8 +47,8 @@ const bench = [_]Query{
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
     scoped("growth", "bench_growth_fits", "fit_id"),
-    scoped("functions", "bench_function_growth", "series,share_largest DESC,frame_id"),
-    scoped("alloc_sites", "bench_alloc_sites", "site_id"),
+    .{ .key = "functions", .statement = "SELECT g.*,f.name,f.module,f.line,f.kind FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 ORDER BY g.series,g.share_largest DESC,g.frame_id" },
+    .{ .key = "alloc_sites", .statement = "SELECT a.*,f.name,f.module,f.line,f.kind FROM bench_alloc_sites a LEFT JOIN frames f USING(frame_id) WHERE a.target_id=?1 ORDER BY a.site_id" },
 };
 const fuzz = [_]Query{
     scoped("progress", "fuzz_progress_ticks", "tick_idx"),
@@ -61,7 +71,7 @@ const model = [_]Query{
 };
 const solve = [_]Query{
     scoped("claims", "solve_claims", "claim_id"),
-    forClaims("variables", "solve_variables", "claim_id,var_order"),
+    forClaims("variables", "solve_variables", "claim_id,solution_index,var_order"),
     forClaims("blast_ops", "solve_blast_ops", "claim_id,clauses_added DESC,op_name,width_bits"),
     forClaims("eval_nodes", "solve_eval_nodes", "claim_id,node_id"),
 };
@@ -302,6 +312,8 @@ const State = struct {
         if (sql) {
             const body = userQuery(arena, database, req.body) catch |err| return serve.errorJson(arena, 400, switch (err) {
                 error.BadSqlRequest => "Enter one read-only SQL query.",
+                error.InvalidQuery => "Submit one read-only SELECT without parameters.",
+                error.QueryTimeout => "Query exceeded the two-second limit.",
                 else => if (arena.dupe(u8, database.message())) |message| message else |_| "SQL query failed.",
             });
             return .{ .body = body };
@@ -359,6 +371,15 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         \\  (3,3,'fuzz','fuzz','verified'), (4,4,'bench','bench_workload','verified'),
         \\  (5,5,'profile','profile','verified');
     );
+    try writer.exec(
+        \\INSERT INTO bench_cases(case_id,target_id,case_index,label,runs,warmup_runs,wall_ns,cpu_runs,cpu_wall_ns,start_offset_ms)
+        \\ VALUES(1,4,0,'small',1,0,10,1,10,0),(2,4,1,'large',1,0,20,1,20,0);
+        \\INSERT INTO bench_run_samples(case_id,run_idx,ns,instructions,cycles) VALUES (1,0,10,40,20);
+        \\INSERT INTO frames(frame_id,name,module,line,kind) VALUES (1,'test','Main',1,'roc');
+        \\INSERT INTO stacks(stack_id,depth,frame_ids_json) VALUES (1,1,'[1]');
+        \\INSERT INTO bench_profile_weights(case_id,series,stack_id,weight) VALUES (1,'cpu',1,10),(2,'cpu',1,20);
+        \\INSERT INTO source_files(source_id,module,path,sha256,content) VALUES (1,'Main','Main.roc','test-sha','hello');
+    );
     const id = try writer.storeWitness(&.{ 'r', 0, 255 }, "an input");
     const witness_path = try std.fmt.allocPrint(arena, "witness/{d}", .{id});
     defer arena.free(witness_path);
@@ -375,13 +396,24 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         const parsed = try std.json.parseFromSlice(std.json.Value, reply, response.body, .{});
         try std.testing.expect(parsed.value.object.count() > 0);
     }
+    var flame_req = get;
+    flame_req.query = "case=1&series=cpu&diff_case=2";
+    const diff = State.handle(&state, reply, "bench/4/flame", flame_req);
+    try std.testing.expectEqual(@as(u16, 200), diff.status);
+    try std.testing.expect(std.mem.indexOf(u8, diff.body, "\"delta_pp\":0") != null);
+    var runs_req = get;
+    runs_req.query = "case=1";
+    const samples = State.handle(&state, reply, "bench/4/runs", runs_req);
+    try std.testing.expectEqual(@as(u16, 200), samples.status);
+    try std.testing.expect(std.mem.indexOf(u8, samples.body, "\"ipc\":2") != null);
+    try std.testing.expectEqual(@as(u16, 200), State.handle(&state, reply, "source/1", get).status);
     try std.testing.expectEqualSlices(u8, &.{ 'r', 0, 255 }, State.handle(&state, reply, raw_path, get).body);
     try std.testing.expectEqual(@as(u16, 404), State.handle(&state, reply, "bench/1", get).status);
     try std.testing.expectEqual(@as(u16, 405), State.handle(&state, reply, "sql", get).status);
 
     var sql = get;
     sql.method = "POST";
-    sql.body = "SELECT count(target_id) AS n FROM targets";
+    sql.body = "SELECT count(*) AS n FROM targets";
     const result = State.handle(&state, reply, "sql", sql);
     if (result.status != 200) std.debug.print("SQL response: {s}n", .{result.body});
 
