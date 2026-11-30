@@ -12,6 +12,9 @@ Api := [].{
 	post_sql : Str, Str -> Engine.Ask(Engine.Response, Engine.HttpFailure)
 	post_sql = |token, query| Engine.http({ url: "/api/sql", method: "POST", headers: [("content-type", "text/plain; charset=utf-8"), (Live.token_header, token)], body: query, cache: NoStore })
 
+	post_json : Str, Str, Str -> Engine.Ask(Engine.Response, Engine.HttpFailure)
+	post_json = |token, url, body| Engine.http({ url, method: "POST", headers: [("content-type", "application/json"), (Live.token_header, token)], body, cache: NoStore })
+
 	answer : Try(Engine.Response, Engine.HttpFailure) -> Try(Str, Str)
 	answer = |result| match result {
 		Ok(response) => if response.status >= 200 and response.status < 300 {

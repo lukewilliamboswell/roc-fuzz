@@ -35,6 +35,7 @@ import SourceView
 import DrawFlame
 import BenchSuiteView
 import SuiteApp
+import ProbeView
 
 main : Engine.Program
 main = ReportApp.program

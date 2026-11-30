@@ -8,13 +8,14 @@ import ReportTable
 import SliceUi
 import SourceView
 import WitnessView
+import ProbeView
 
 ProfileView := [].{
 	col = ReportTable.column
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, U64), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token_, input, source, focus| Engine.state(ProfileView.blank_brush, |brush| {
+	view = |data, token_, probe, input, source, focus| Engine.state(ProfileView.blank_brush, |brush| {
 		document = data.lift()
 		token = token_.lift()
 		items = document.map(|d| Decode.rows(d, "inputs"))
@@ -23,6 +24,11 @@ ProfileView := [].{
 			Brushed(ids) => rows.keep_if(|r| ids.contains(Decode.text(r, "input_id")))
 		})
 		selection = SliceUi.selected(visible, "input_id", input)
+		probe_inputs = { chosen: selection, visible, filter: brush.signal().map(|s| s.filter) }.Engine.Signal.map(|r| {
+			rows = if r.filter == All { [r.chosen] } else { r.visible }
+			rows.map(|row| Decode.uint(row, "witness_id")).keep_if(|id| id > 0)
+		})
+		target = document.map(|d| Decode.uint(Decode.first(d, "target"), "target_id"))
 		sources = document.map(|d| Decode.rows(d, "sources"))
 		snapshot = SliceUi.selected(sources, "source_id", source).map(|r| Decode.text(r, "source_id"))
 		functions = document.map(ProfileView.app_functions)
@@ -54,6 +60,7 @@ ProfileView := [].{
 				SliceUi.detail("Selected input", selection, [ProfileView.col("name", "Name"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("ns_iqr", "Middle 50% width (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")]),
 				WitnessView.view(token, selection.map(|r| Decode.text(r, "witness_id"))),
 			]),
+			ProbeView.profile(token, target, probe_inputs, probe.lift()),
 			Engine.when(document.map(|d| !Decode.rows(d, "weights").is_empty()), || Engine.state("cpu", |series| Html.section("Profile stacks", "suite-panel", [
 				Html.div("toolbar", [
 					Html.select(Engine.const("Profile series"), series.signal(), document.lift().map(ProfileView.series_keys), { key: |s| s, label: |s| s.replace_each("_", " ") }, [], series.set_value(|held, change| match change { Chose(s) => s, NotOffered => held })),

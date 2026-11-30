@@ -50,6 +50,22 @@ Route := [].{
 	link : Route.Page, Str -> Str
 	link = |page, token| "#${Route.path(page)}?token=${token}"
 
+	profile_probe : U64, U64, Str -> Str
+	profile_probe = |target_id, id, token| "${Route.link(Profile(target_id), token)}&probe=${id.to_str()}"
+
+	probe_id : Route.Location -> U64
+	probe_id = |loc| match loc.page {
+		Profile(_) => U64.from_str((loc.query.find_first(|(key, _)| key == "probe").map_ok(|(_, value)| value)) ?? "") ?? 0
+		_ => 0
+	}
+
+	api : Route.Location -> Str
+	api = |loc| {
+		id = Route.probe_id(loc)
+		path_ = "/api${Route.path(loc.page)}"
+		if id == 0 { path_ } else { "${path_}?probe=${id.to_str()}" }
+	}
+
 	is_suite : Str -> Bool
 	is_suite = |url| Route.parse(url).page != Unknown
 

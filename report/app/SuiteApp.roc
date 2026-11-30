@@ -10,9 +10,10 @@ import ModelView
 import SolveView
 import ProfileView
 import SqlView
+import ProbeView
 
 SuiteApp := [].{
-	Entry : { page : Route.Page, token : Str, revision : U64, content : Api.Load }
+	Entry : { path : Str, token : Str, revision : U64, content : Api.Load }
 
 	Cells(st) : {
 		location : Engine.Cell(st, Route.Location),
@@ -24,7 +25,7 @@ SuiteApp := [].{
 	}
 
 	lookup : List(SuiteApp.Entry), Route.Location -> Try(SuiteApp.Entry, [Missing])
-	lookup = |cache, location| cache.find_first(|entry| entry.page == location.page and entry.token == location.token).map_err(|_| Missing)
+	lookup = |cache, location| cache.find_first(|entry| entry.path == Route.api(location) and entry.token == location.token).map_err(|_| Missing)
 
 	clear : SuiteApp.Cells(st), Route.Location -> List(Engine.Write(st))
 	clear = |cells, location| [
@@ -63,11 +64,11 @@ SuiteApp := [].{
 		location = cells.location.signal()
 		token = location.map(|loc| loc.token)
 		page = location.map(|loc| loc.page)
-		path = page.map(|p| "/api${Route.path(p)}")
+		path = location.map(Route.api)
 		answer = location.map2(cells.cache.signal(), |loc, stored| (SuiteApp.lookup(stored, loc).map_ok(|entry| entry.content)) ?? Waiting)
 		request = { loc: location, cache: cells.cache.signal(), refresh: cells.refresh.signal() }.Engine.Signal.map(|r| {
-			loaded = SuiteApp.lookup(r.cache, r.loc).map_ok(|entry| entry.revision == r.refresh or !SuiteApp.running(entry.content)) ?? False
-			{ page: r.loc.page, token: r.loc.token, revision: r.refresh, needed: !loaded and r.loc.page != Sql and r.loc.page != Unknown }
+			loaded = SuiteApp.lookup(r.cache, r.loc).map_ok(|entry| entry.revision == r.refresh) ?? False
+			{ path: Route.api(r.loc), token: r.loc.token, revision: r.refresh, needed: !loaded and r.loc.page != Sql and r.loc.page != Unknown }
 		})
 		discipline = page.map(|p| match p { Suite => "suite", Sql => "sql", Bench(_) => "bench", Fuzz(_) => "fuzz", Model(_) => "model", Solve(_) => "solve", Profile(_) => "profile", Unknown => "unknown" })
 		Html.div("suite-report", [
@@ -76,15 +77,15 @@ SuiteApp := [].{
 				Err(_) => []
 			})),
 			Engine.watch(Engine.const({}), |_| [Engine.interval(2000)], Engine.react_by(answer, |content, _, _| if SuiteApp.running(content) { [cells.refresh.update(|n| n + 1)] } else { [] })),
-			Engine.keep_current(request, |r| if r.needed { [Api.get(r.token, "/api${Route.path(r.page)}")] } else { [] }, Engine.react(|r, result| {
-				entry = { page: r.page, token: r.token, revision: r.revision, content: Api.loaded(result) }
-				[cells.cache.update(|xs| xs.keep_if(|e| e.page != r.page or e.token != r.token).append(entry))]
+			Engine.keep_current(request, |r| if r.needed { [Api.get(r.token, r.path)] } else { [] }, Engine.react(|r, result| {
+				entry = { path: r.path, token: r.token, revision: r.revision, content: Api.loaded(result) }
+				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
 			Html.div("suite-navigation tabs", [
 				SuiteApp.link(Suite, "Suite", location, cells),
 				SuiteApp.link(Sql, "SQL", location, cells),
 			]),
-			Engine.remount_on(page, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
+			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
 				if kind == "sql" {
 					SqlView.view(token)
 				} else if kind == "unknown" {
@@ -94,11 +95,14 @@ SuiteApp := [].{
 						target_header = document.map(|d| Decode.first(d, "target"))
 						detail = match kind {
 							"suite" => SuiteView.view(document, token)
-							"bench" => BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus)
+							"bench" => Html.div("suite-lenses", [
+								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), |_| [cells.refresh.update(|n| n + 1)]),
+								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
+							])
 							"fuzz" => FuzzView.view(document, token, cells.active)
 							"model" => ModelView.view(document, cells.active, cells.secondary)
 							"solve" => SolveView.view(document, cells.active, cells.secondary)
-							_ => ProfileView.view(document, token, cells.active, cells.secondary, cells.focus)
+							_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus)
 						}
 						Html.div("suite-document", [
 							Engine.when(target_header.map(|r| !r.is_empty()), || SuiteApp.header(target_header), || Engine.text("")),
