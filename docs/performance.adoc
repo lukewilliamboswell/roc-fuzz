@@ -39,6 +39,9 @@ selects one named target. `--time=SECONDS` sets the fuzz campaign duration and
 `--timeout=SECONDS` bounds each target. For benchmark sweeps, `--sentinel`
 remeasures the smallest case at the end to check for timing drift. Use
 `--source-dir=DIR` to add a source lookup root for the Bench and Profile views.
+On a fuzz build, `--shrink-findings` also tries to minimize a captured
+campaign failure and saves a smaller witness when it reproduces the same
+kind of finding.
 Use `suite --serve` to open the report
 while the suite is running. Choose a new path for each report. Without
 `--db`, the executable names the file for you in the working directory.

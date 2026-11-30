@@ -76,7 +76,7 @@ const model = [_]Query{
     scoped("edges", "model_abstract_edges", "edge_id"),
     .{ .key = "companion", .statement = "SELECT t.*,f.mode,f.outside_rejects,f.trace_len_p50,f.trace_len_max FROM targets t" ++
         " JOIN model_runs m ON t.target_id=m.paired_target_id LEFT JOIN model_runs f ON f.target_id=t.target_id WHERE m.target_id=?1" },
-    .{ .key = "companion_histogram", .statement = "SELECT h.* FROM model_trace_histogram h JOIN model_runs m ON m.paired_target_id=h.target_id WHERE m.target_id=?1 ORDER BY minimum", .requires_table = "model_trace_histogram" },
+    .{ .key = "companion_histogram", .statement = "SELECT h.minimum,CASE WHEN h.minimum<64 THEN h.minimum ELSE h.minimum+(1 << (CAST(log2(h.minimum) AS INTEGER)-3))-1 END AS maximum,h.inputs AS count FROM model_trace_histogram h JOIN model_runs m ON m.paired_target_id=h.target_id WHERE m.target_id=?1 ORDER BY minimum", .requires_table = "model_trace_histogram" },
     .{ .key = "companion_goals", .statement = "SELECT g.* FROM fuzz_goals g JOIN model_runs m ON m.paired_target_id=g.target_id WHERE m.target_id=?1 ORDER BY name" },
 };
 const solve = [_]Query{
@@ -602,6 +602,11 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         \\INSERT INTO bench_profile_weights(case_id,series,stack_id,weight) VALUES (1,'cpu',1,10),(2,'cpu',1,20);
         \\INSERT INTO source_files(source_id,module,path,sha256,content) VALUES (1,'Main','Main.roc','test-sha','hello');
     );
+    try writer.exec(
+        \\INSERT INTO model_runs(target_id,mode,verdict,extent,paired_target_id)
+        \\ VALUES (2,'bfs_search','Holds','Exhausted',3),(3,'walk_fuzz','passed','Fuzzing',NULL);
+        \\INSERT INTO model_trace_histogram(target_id,minimum,inputs) VALUES (3,63,3),(3,64,5);
+    );
     const id = try writer.storeWitness(&.{ 'r', 0, 255 }, "an input");
     const witness_path = try std.fmt.allocPrint(arena, "witness/{d}", .{id});
     defer arena.free(witness_path);
@@ -618,6 +623,13 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
         const parsed = try std.json.parseFromSlice(std.json.Value, reply, response.body, .{});
         try std.testing.expect(parsed.value.object.count() > 0);
     }
+    const model_body = State.handle(&state, reply, "model/2", get);
+    try std.testing.expectEqual(@as(u16, 200), model_body.status);
+    const model_read = try std.json.parseFromSlice(std.json.Value, reply, model_body.body, .{});
+    const model_bins = model_read.value.object.get("companion_histogram").?.array.items;
+    try std.testing.expectEqual(@as(i64, 63), model_bins[0].object.get("maximum").?.integer);
+    try std.testing.expectEqual(@as(i64, 71), model_bins[1].object.get("maximum").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), model_bins[1].object.get("count").?.integer);
     var flame_req = get;
     flame_req.query = "case=1&series=cpu&diff_case=2";
     const diff = State.handle(&state, reply, "bench/4/flame", flame_req);

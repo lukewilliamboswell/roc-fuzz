@@ -1174,6 +1174,7 @@ const Options = struct {
     no_detect_leaks: bool = false,
     allow_unreached_goals: bool = false,
     allow_increase: bool = false,
+    suite_shrink: bool = false,
     corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
@@ -1194,6 +1195,10 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
     var has_runs = false;
     while (next < argc) : (next += 1) {
         const arg = std.mem.span(argv[next]);
+        if (suite_wire.active() and commandIs(arg, "--suite-shrink")) {
+            options.suite_shrink = true;
+            continue;
+        }
         if (valueAfter(arg, "--report-dir=")) |v| {
             if (options.report_dir != null or v.len == 0) return error.InvalidReportDirectory;
             options.report_dir = v;
@@ -1694,7 +1699,41 @@ fn emitSuiteWitness(allocator: Allocator, path: []const u8) void {
     suite_wire.emitRaw(.fuzz_witness, bytes);
 }
 
-fn emitSuiteFrontier(allocator: Allocator, path: []const u8) !void {
+const SuiteWitnessPreview = struct {
+    executable: []const u8,
+    output: []const u8,
+    log: []const u8,
+    seen: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+
+    fn prepare(allocator: Allocator, report_dir: []const u8) !SuiteWitnessPreview {
+        return .{
+            .executable = std.process.executablePathAlloc(io(), allocator) catch display_executable,
+            .output = try std.fs.path.join(allocator, &.{ report_dir, "shown-witness.txt" }),
+            .log = try std.fs.path.join(allocator, &.{ report_dir, "shown-witness.log" }),
+        };
+    }
+
+    fn emit(preview: *SuiteWitnessPreview, allocator: Allocator, input: []const u8) ![]const u8 {
+        const gpa = std.heap.c_allocator;
+        const raw = try readFile(gpa, input, max_input_len);
+        defer gpa.free(raw);
+        const digest = try hashBytes(raw);
+        const hex = try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+        const seen = try preview.seen.getOrPut(allocator, digest);
+        if (seen.found_existing) return hex;
+        suite_wire.emitRaw(.fuzz_witness, raw);
+        const result = runChild(allocator, &.{ preview.executable, "__quality-worker", input, preview.output, "show" }, preview.log, 1000) catch return hex;
+        if (!result.passed()) return hex;
+        const shown = readFile(gpa, preview.output, 8 * 1024 * 1024) catch return hex;
+        defer gpa.free(shown);
+        if (shown.len != 0 and std.unicode.utf8ValidateSlice(shown)) {
+            suite_wire.emit(.fuzz_witness_text, .{ .sha256 = hex, .shown_text = shown });
+        }
+        return hex;
+    }
+};
+
+fn emitSuiteFrontier(allocator: Allocator, path: []const u8, preview: *SuiteWitnessPreview) !void {
     const bytes = try readFile(allocator, path, max_json_len);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{});
     const entries = parsed.object.get("entries") orelse return error.MissingFrontierEntries;
@@ -1706,13 +1745,7 @@ fn emitSuiteFrontier(allocator: Allocator, path: []const u8) !void {
         for (points) |point| {
             const input = point.object.get("input") orelse .null;
             var digest: ?[]const u8 = null;
-            if (input == .string) {
-                if (readFile(allocator, input.string, max_input_len)) |raw| {
-                    suite_wire.emitRaw(.fuzz_witness, raw);
-                    digest = try hash(allocator, raw);
-                    allocator.free(raw);
-                } else |_| {}
-            }
+            if (input == .string) digest = preview.emit(allocator, input.string) catch null;
             suite_wire.emit(.fuzz_frontier, .{
                 .metric = name,
                 .per_byte = per_byte,
@@ -1729,12 +1762,17 @@ fn emitSuiteFrontier(allocator: Allocator, path: []const u8) !void {
 
 fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
     if (suite_wire.active()) {
-        for (report.examples) |example| emitSuiteWitness(allocator, example.input_path);
+        var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
+        for (report.examples) |example| _ = preview.emit(allocator, example.input_path) catch null;
         for (report.goals.inventory) |goal| {
-            if (goal.first) |first| if (first.input_path) |path| emitSuiteWitness(allocator, path);
+            if (goal.first) |first| if (first.input_path) |path| {
+                _ = preview.emit(allocator, path) catch null;
+            };
         }
-        if (report.exploration.original_input) |path| emitSuiteWitness(allocator, path);
-        if (report.exploration.worst_case_summary) |path| try emitSuiteFrontier(allocator, path);
+        if (report.exploration.finding_kind != null) if (report.exploration.original_input) |path| {
+            _ = preview.emit(allocator, path) catch null;
+        };
+        if (report.exploration.worst_case_summary) |path| try emitSuiteFrontier(allocator, path, &preview);
         var report_json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, try json(allocator, report), .{});
         var evidence: std.json.ObjectMap = .empty;
         for ([_][]const u8{ "trace", "breadcrumbs" }, [_]?[]const u8{ report.exploration.original_trace, report.exploration.breadcrumbs }) |key, path_opt| {
@@ -2423,7 +2461,49 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
     // campaign must. That is missing evidence, never a finding.
     if (commandIs(report.outcome, "passed") and report.goals.required and commandIs(report.goals.status, "unreached")) report.outcome = "inconclusive";
     try saveReport(allocator, report, report_dir);
+    if (options.suite_shrink) emitSuiteShrink(allocator, executable, report_dir, report.exploration) catch {};
     return if (commandIs(report.outcome, "passed")) 0 else 1;
+}
+
+fn emitSuiteShrink(allocator: Allocator, executable: []const u8, report_dir: []const u8, exploration_report: ExplorationReport) !void {
+    const kind = exploration_report.finding_kind orelse return;
+    if (!commandIs(kind, "roc_crash") and !commandIs(kind, "assertion") and !commandIs(kind, "performance_budget") and !commandIs(kind, "leak")) return;
+    if (!exploration_report.original_input_complete or (exploration_report.original_input_length orelse 0) == 0) return;
+    const input = exploration_report.original_input orelse return;
+    const original_hash = exploration_report.original_input_sha256 orelse return;
+    const output = try std.fs.path.join(allocator, &.{ report_dir, "minimized.bin" });
+    const shrink_report = try std.fs.path.join(allocator, &.{ report_dir, "minimize" });
+    const start = monotonicMilliseconds();
+    const result = findingCommand(allocator, executable, .{
+        .command = "minimize",
+        .arguments = &.{ input, output },
+        .time_seconds = 1,
+        .timeout_ms = 1000,
+        .report_dir = shrink_report,
+    }) catch 2;
+    const duration = monotonicMilliseconds() - start;
+    var minimized_hash: ?[]const u8 = null;
+    var steps: ?usize = null;
+    if (result == 0) {
+        const bytes = readFile(allocator, output, max_input_len) catch null;
+        if (bytes != null and bytes.?.len < exploration_report.original_input_length.?) {
+            const verification_output = try std.fs.path.join(allocator, &.{ report_dir, "minimized-result.json" });
+            const verification_log = try std.fs.path.join(allocator, &.{ report_dir, "minimized-replay.log" });
+            const verdict = try runChild(allocator, &.{ executable, "__quality-worker", output, verification_output, "run" }, verification_log, 1000);
+            const span: LogSpan = .{ .length = try logSize(verification_log) };
+            const same_kind = commandIs((try classifyFinding(allocator, verification_log, span, verdict)) orelse "", kind);
+            if (same_kind) {
+                var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
+                minimized_hash = preview.emit(allocator, output) catch null;
+                const log = try std.fs.path.join(allocator, &.{ shrink_report, "run.log" });
+                if (readFile(allocator, log, max_json_len)) |contents| {
+                    const completed = std.mem.count(u8, contents, "CRASH_MIN: step completed");
+                    if (completed > 0) steps = completed;
+                } else |_| {}
+            }
+        }
+    }
+    suite_wire.emit(.fuzz_shrink, .{ .original_sha256 = original_hash, .minimized_sha256 = minimized_hash, .steps = steps, .duration_ms = duration });
 }
 
 fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter) !u8 {

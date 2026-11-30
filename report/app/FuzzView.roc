@@ -28,6 +28,7 @@ FuzzView := [].{
 				Html.h2("Findings", ""),
 				Html.p_s(selected.map(|r| "${Decode.text(r, "finding_kind")} · ${Decode.text(r, "message")}"), [Engine.class("banner warn")]),
 				SliceUi.pick(findings.map(|rs| rs.map(|r| r.append(("saved_witness", FuzzView.finding_witness(r))))), "saved_witness", "message", "Finding evidence", witness),
+				Html.unsafe_html("div", [], selected.map(FuzzView.reduction)),
 				SliceUi.detail("Evidence and shrinking", selected, [FuzzView.col("original_bytes", "Original bytes"), FuzzView.col("minimized_bytes", "Minimized bytes"), FuzzView.col("shrink_steps", "Shrink steps"), FuzzView.col("shrink_duration_ms", "Shrink time (ms)"), FuzzView.col("input_captured", "Input captured"), FuzzView.col("trace_complete", "Complete trace"), FuzzView.col("dropped_trace_events", "Dropped trace events")]),
 				Engine.when(selected.map(|r| !["", "[]"].contains(Decode.text(r, "breadcrumbs_json"))), || Html.pre_s(selected.map(|r| Decode.text(r, "breadcrumbs_json")), [Engine.class("suite-source")]), || Engine.text("")),
 			]), || Engine.text("")),
@@ -55,10 +56,21 @@ FuzzView := [].{
 				Html.h3("Peak live bytes and baselines", ""),
 				Engine.each(regions.map(|rs| rs.take_first(30)), |r| Decode.text(r, "region_id"), |r| Html.unsafe_html("div", [], r.field(DrawFuzz.region))),
 			]), || Engine.text("")),
-			ReportTable.named("Region budgets", [FuzzView.col("name", "Region"), FuzzView.col("scope_kind", "Scope"), FuzzView.col("requested_bytes", "Requested bytes"), FuzzView.col("baseline_requested_bytes", "Baseline bytes"), FuzzView.col("baseline_status", "Baseline status")], data.map(|d| Decode.rows(d, "regions"))),
+			ReportTable.named("Region budgets", [FuzzView.col("name", "Region"), FuzzView.col("scope_kind", "Scope"), FuzzView.col("requested_bytes", "Requested bytes"), FuzzView.col("baseline_requested_bytes", "Baseline bytes"), FuzzView.col("baseline_status", "Baseline status"), FuzzView.col("observed_inputs", "Observed inputs"), FuzzView.col("sampled_inputs", "Retained samples")], data.map(|d| Decode.rows(d, "regions"))),
 			ReportTable.named("Trace events", [FuzzView.col("seq", "Step"), FuzzView.col("event_kind", "Kind"), FuzzView.col("region_name", "Region"), FuzzView.col("name", "Event")], data.map(|d| Decode.rows(d, "trace_events"))),
 			ReportTable.named("Trace rules", [FuzzView.col("region_name", "Region"), FuzzView.col("rule_kind", "Rule"), FuzzView.col("arg_a", "Event"), FuzzView.col("passed", "Passed")], data.map(|d| Decode.rows(d, "trace_rules"))),
 		])
+	}
+
+	reduction : Decode.Row -> Str
+	reduction = |finding| {
+		original = Decode.number(finding, "original_bytes") ?? 0
+		remaining = Decode.number(finding, "minimized_bytes") ?? original
+		if original <= 0 or remaining >= original { return "" }
+		share = ((original - remaining) / original).min(1).max(0)
+		label = "${Fmt.fixed(100 * share, 1)}% smaller"
+		width = Fmt.fixed(share * 360, 2)
+		"<svg class=\"suite-meter\" viewBox=\"0 0 360 30\" role=\"img\" aria-label=\"Minimized witness is ${label}\"><text x=\"0\" y=\"11\" fill=\"var(--ink)\">${label}</text><rect y=\"17\" width=\"360\" height=\"10\" rx=\"2\" fill=\"var(--line)\"/><rect y=\"17\" width=\"${width}\" height=\"10\" rx=\"2\" fill=\"var(--ok)\"/></svg>"
 	}
 
 	finding_witness : Decode.Row -> Str

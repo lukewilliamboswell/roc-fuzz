@@ -97,6 +97,15 @@ pub const State = struct {
                 try insert(a, d, "fuzz_worst_frontier", "target_id,witness_id", .{ target, witness }, "metric per_byte per_byte_floor budget_limit size_class_bytes typical_median worst_value", parsed);
             },
             .fuzz_region_summary => try fuzzRegionSummary(a, d, target, parsed),
+            .fuzz_witness_text => try d.run("UPDATE witnesses SET shown_text=coalesce(shown_text,?) WHERE sha256=?", .{ str(get(parsed, "shown_text")), str(get(parsed, "sha256")) }),
+            .fuzz_shrink => {
+                const original = try witnessId(d, get(parsed, "original_sha256"));
+                const minimized = try witnessId(d, get(parsed, "minimized_sha256"));
+                try d.run(
+                    \\UPDATE fuzz_findings SET minimized_witness_id=?1,minimized_bytes=(SELECT byte_len FROM witnesses WHERE witness_id=?1),
+                    \\ shrink_steps=?2,shrink_duration_ms=?3 WHERE target_id=?4 AND witness_id=?5
+                , .{ minimized, int(get(parsed, "steps")), int(get(parsed, "duration_ms")), target, original });
+            },
             .fuzz_report => try fuzzReport(a, d, target, parsed),
             .bench_case => try benchCase(a, d, target, self.probe_seq, parsed),
             .bench_report => try benchReport(a, d, target, self.probe_seq, parsed),
@@ -330,16 +339,33 @@ fn saveAssets(a: Allocator, d: db.Database, report: Json) !Assets {
             const module = entry.key_ptr.*;
             const content = str(entry.value_ptr.*) orelse continue;
             const path = str(get(paths, module)) orelse module;
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
-            const id = try writeId(d,
-                \\INSERT INTO source_files(module,path,sha256,content) VALUES (?,?,?,?)
-                \\ON CONFLICT(module,path,sha256) DO UPDATE SET content=excluded.content RETURNING source_id
-            , .{ module, path, &std.fmt.bytesToHex(digest, .lower), content });
+            const id = try storeSource(d, module, path, content, false);
+            try sources.put(a, module, id);
+        }
+    }
+    const mismatches = get(report, "source_mismatches");
+    if (mismatches == .object) {
+        var iter = mismatches.object.iterator();
+        while (iter.next()) |entry| {
+            const module = entry.key_ptr.*;
+            if (sources.contains(module)) continue;
+            const path = str(entry.value_ptr.*) orelse continue;
+            const content = @import("perf/profile_command.zig").readFile(a, path) catch continue;
+            const id = try storeSource(d, module, path, content, true);
             try sources.put(a, module, id);
         }
     }
     return .{ .frames = frames, .stacks = stacks, .sources = sources };
+}
+
+fn storeSource(d: db.Database, module: []const u8, path: []const u8, content: []const u8, mismatch: bool) !i64 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+    return writeId(d,
+        \\INSERT INTO source_files(module,path,sha256,content,mtime_mismatch) VALUES (?,?,?,?,?)
+        \\ON CONFLICT(module,path,sha256) DO UPDATE SET mtime_mismatch=max(source_files.mtime_mismatch,excluded.mtime_mismatch)
+        \\RETURNING source_id
+    , .{ module, path, &std.fmt.bytesToHex(digest, .lower), content, mismatch });
 }
 
 fn atIndex(ids: []const i64, index: Json) ?i64 {

@@ -52,6 +52,7 @@ const Options = struct {
     source_dirs: [16][]const u8 = undefined,
     source_count: usize = 0,
     sentinel: bool = false,
+    shrink_findings: bool = false,
     timeout: ?u64 = null,
     serve_options: ?serve.Options = null,
     help: bool = false,
@@ -140,6 +141,8 @@ fn parse(argc: usize, argv: [*][*:0]u8) !Options {
             server.port = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             server.open_browser = false;
+        } else if (std.mem.eql(u8, arg, "--shrink-findings")) {
+            result.shrink_findings = true;
         } else if (std.mem.eql(u8, arg, "--sentinel")) {
             result.sentinel = true;
         } else if (std.mem.eql(u8, arg, "--serve")) {
@@ -175,6 +178,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\--timeout sets the total deadline per target.
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
             \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
+            \\--shrink-findings requests a short minimization of captured fuzz failures.
             \\
         , .{});
         std.c._exit(0);
@@ -343,6 +347,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             try args.appendSlice(a, &.{ if (instrumented) "run" else "check", selector, "--detailed", try std.fmt.allocPrint(a, "--report-dir={s}", .{report_dir}) });
             if (instrumented) {
                 try args.appendSlice(a, &.{ corpus, try std.fmt.allocPrint(a, "--time={s}", .{options.seconds}), try std.fmt.allocPrint(a, "--worst-dir={s}/worst", .{report_dir}) });
+                if (options.shrink_findings) try args.append(a, "--suite-shrink");
                 try args.appendSlice(a, options.fuzz_options[0..options.fuzz_option_count]);
             }
             if (!instrumented) {
