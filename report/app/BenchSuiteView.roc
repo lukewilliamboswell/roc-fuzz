@@ -27,31 +27,10 @@ BenchSuiteView := [].{
 		case_metrics = SliceUi.selected_rows(data, selected, "metrics", "case_id")
 		is_scenario = data.map(|d| Decode.text(Decode.first(d, "target"), "kind") == "bench_scenario")
 		settings : BenchSuiteView.Settings
-		settings = { lens: "Scaling", metric: "", scale: NormalizedPerX, slice: ("", ""), series: "cpu" }
+		settings = { lens: "Scaling", metric: "", scale: Linear, slice: ("", ""), series: "cpu" }
 		Html.div(
 			"suite-lenses",
 			[
-				Html.div(
-					"suite-panel",
-					[
-						SliceUi.pick(cases, "case_id", "label", "Case", active),
-						BenchSuiteView.trust(data, selected, case_metrics),
-						ReportTable.named(
-							"Selected case measurements",
-							[
-								BenchSuiteView.col("metric", "Metric"),
-								BenchSuiteView.col("accuracy", "Measurement"),
-								BenchSuiteView.col("median", "Median"),
-								BenchSuiteView.col("q1", "25th percentile"),
-								BenchSuiteView.col("q3", "75th percentile"),
-								BenchSuiteView.col("mad", "Median absolute deviation"),
-								BenchSuiteView.col("ci_low", "95% CI low"),
-								BenchSuiteView.col("ci_high", "95% CI high"),
-							],
-							case_metrics.map(|rs| rs.map(|r| r.append(("accuracy", BenchSuiteView.accuracy(Decode.text(r, "metric")))))),
-						),
-					],
-				),
 				Engine.state(
 					settings,
 					|controls| {
@@ -233,6 +212,27 @@ BenchSuiteView := [].{
 							],
 						)
 					},
+				),
+				Html.div(
+					"suite-panel",
+					[
+						SliceUi.pick(cases, "case_id", "label", "Case", active),
+						BenchSuiteView.trust(data, selected, case_metrics),
+						ReportTable.named(
+							"Selected case measurements",
+							[
+								BenchSuiteView.col("metric", "Metric"),
+								BenchSuiteView.col("accuracy", "Measurement"),
+								BenchSuiteView.col("median", "Median"),
+								BenchSuiteView.col("q1", "25th percentile"),
+								BenchSuiteView.col("q3", "75th percentile"),
+								BenchSuiteView.col("mad", "Median absolute deviation"),
+								BenchSuiteView.col("ci_low", "95% CI low"),
+								BenchSuiteView.col("ci_high", "95% CI high"),
+							],
+							case_metrics.map(|rs| rs.map(|r| r.append(("accuracy", BenchSuiteView.accuracy(Decode.text(r, "metric")))))),
+						),
+					],
 				),
 			],
 		)
@@ -472,7 +472,16 @@ BenchSuiteView := [].{
 						BenchSuiteView.col("unsettled_reason", "Unsettled reason"),
 						BenchSuiteView.col("max_growth_declared", "Declared maximum"),
 					],
-					data.map2(metric, |d, m| Decode.rows(d, "growth").keep_if(|r| Decode.text(r, "metric") == m)),
+					data.map2(metric, |d, m| Decode.rows(d, "growth").keep_if(|r| Decode.text(r, "metric") == m).map(|r|
+						r.map(|(key, value)| {
+							display = if ["exponent", "r2", "misfit"].contains(key) {
+								F64.from_str(value).map_ok(|n| Fmt.fixed(n, 3)) ?? value
+							} else {
+								value
+							}
+							(key, display)
+						})
+					)),
 				),
 			],
 		)

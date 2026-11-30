@@ -81,9 +81,11 @@ SuiteApp := [].{
 				entry = { path: r.path, token: r.token, revision: r.revision, content: Api.loaded(result) }
 				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
-			Html.div("suite-navigation tabs", [
+			Engine.element("nav", [Engine.class("suite-navigation"), Engine.attr("aria-label", "Suite navigation")], [
+				Engine.element("span", [Engine.class("suite-brand")], [Engine.text("roc-star")]),
+				Engine.text("/"),
 				SuiteApp.link(Suite, "Suite", location, cells),
-				SuiteApp.link(Sql, "SQL", location, cells),
+				Engine.when(page.map(|p| p == Sql), || Engine.text("/ Query data"), || Engine.text("")),
 			]),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
 				if kind == "sql" {
@@ -94,10 +96,10 @@ SuiteApp := [].{
 					Api.display(answer, |document| {
 						target_header = document.map(|d| Decode.first(d, "target"))
 						detail = match kind {
-							"suite" => SuiteView.view(document, token)
+							"suite" => SuiteView.view(document, token, token.map(|key| Route.link(Sql, key)))
 							"bench" => Html.div("suite-lenses", [
-								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), |_| [cells.refresh.update(|n| n + 1)]),
 								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
+								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), |_| [cells.refresh.update(|n| n + 1)]),
 							])
 							"fuzz" => FuzzView.view(document, token, cells.active)
 							"model" => ModelView.view(document, cells.active, cells.secondary)
@@ -106,8 +108,8 @@ SuiteApp := [].{
 						}
 						Html.div("suite-document", [
 							Engine.when(target_header.map(|r| !r.is_empty()), || SuiteApp.header(target_header), || Engine.text("")),
-							Engine.when(target_header.map(|r| !r.is_empty()), || Engine.each(document.map(|d| Decode.rows(d, "notes")), |r| Decode.text(r, "note_id"), |r| Html.p_s(r.field(|note| Decode.text(note, "message")), [Engine.class_s(r.field(|note| if Decode.text(note, "severity") == "info" { "banner info" } else { "banner warn" }))])), || Engine.text("")),
 							detail,
+							SuiteApp.notes(document.map(|d| Decode.rows(d, "notes")), target_header),
 						])
 					})
 				}
@@ -115,12 +117,25 @@ SuiteApp := [].{
 		])
 	}
 
+	notes : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)
+	notes = |entries, target| {
+		visible = entries.map2(target, |rows, row| !row.is_empty() and !rows.is_empty())
+		Engine.when(visible, || Engine.element("details", [Engine.class("suite-notes"), Engine.test_id("suite-target-notes")], [
+			Engine.element("summary", [], [Engine.text_s(entries.map(|rows| "Measurement and execution notes (${rows.len().to_str()})"))]),
+			Engine.each(entries, |row| Decode.text(row, "note_id"), |entry| Html.p_s(entry.field(|note| Decode.text(note, "message")), [
+				Engine.class_s(entry.field(|note| if Decode.text(note, "severity") == "info" { "suite-note" } else { "suite-note banner warn" })),
+			])),
+		]), || Engine.text(""))
+	}
+
 	header : Signal(ctx, Decode.Row) -> Elem(ctx)
 	header = |row| Html.div("suite-document-header", [
 		Html.p_s(row.map(|r| SuiteView.kind_name(Decode.text(r, "kind"))), [Engine.class("suite-kind")]),
-		Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
-		Html.p_s(row.map(|r| SuiteView.status(Decode.text(r, "status"))), [Engine.class("suite-status")]),
-		Html.p_s(row.map(|r| Decode.text(r, "summary_line")), [Engine.class("muted")]),
-		Engine.when(row.map(|r| !Decode.text(r, "trust_level").is_empty() and Decode.text(r, "trust_level") != "full"), || Html.p_s(row.map(|r| SuiteView.trust(Decode.text(r, "trust_level"))), [Engine.class("banner warn")]), || Engine.text("")),
+		Html.div("suite-title-row", [
+			Engine.element("h1", [Engine.test_id("suite-target-title")], [Engine.text_s(row.map(|r| Decode.text(r, "name")))]),
+			SuiteView.badge(row),
+			Engine.when(row.map(|r| ["caveat", "degraded"].contains(Decode.text(r, "trust_level"))), || Html.span_s(row.map(|r| SuiteView.trust(Decode.text(r, "trust_level"))), [Engine.class("suite-badge caution")]), || Engine.text("")),
+		]),
+		Engine.when(row.map(|r| Decode.text(r, "summary_line") != Decode.text(r, "status")), || Html.p_s(row.map(|r| Decode.text(r, "summary_line")), [Engine.class("muted")]), || Engine.text("")),
 	])
 }

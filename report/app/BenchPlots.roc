@@ -134,18 +134,7 @@ BenchPlots := [].{
 		(ly, hy) = BenchPlots.extent(measures.map(|(_, y)| y))
 		x_of = |x| 66 + 500 * (x - lx) / (hx - lx)
 		y_of = |y| 213 - 194 * (y - ly) / (hy - ly)
-		tick = |value| Fmt.fixed(
-			if mode == Log10 {
-				F64.pow(10, value)
-			} else {
-				value
-			},
-			if value.abs() < 10 {
-				2
-			} else {
-				0
-			},
-		)
+		tick = |value| Fmt.compact(if mode == Log10 { F64.pow(10, value) } else { value })
 		x_ticks = Chart.ticks(lx, hx).map(
 			|v| {
 				x = Draw.px(x_of(v))
