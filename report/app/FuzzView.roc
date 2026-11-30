@@ -7,6 +7,7 @@ import pf.Clipboard
 import WitnessView
 import Decode
 import SliceUi
+import SuiteLenses
 import ReportTable
 
 FuzzView := [].{
@@ -21,45 +22,185 @@ FuzzView := [].{
 		findings = data.map(|d| Decode.rows(d, "findings"))
 		regions = data.map(|d| Decode.rows(d, "regions"))
 		selected = findings.map2(witness.signal(), |rs, id| rs.find_first(|r| FuzzView.finding_witness(r) == id) ?? (rs.first() ?? []))
-		shown = witness.signal().map2(selected, |id, finding| if id.is_empty() { FuzzView.finding_witness(finding) } else { id })
+		shown = witness.signal().map2(
+			selected,
+			|id, finding| if id.is_empty() {
+				FuzzView.finding_witness(finding)
+			} else {
+				id
+			},
+		)
 		target = data.map(|d| Decode.text(Decode.first(d, "target"), "name"))
-		Html.div("suite-lenses", [
-			Engine.when(findings.map(|rs| !rs.is_empty()), || Html.section("Findings", "suite-panel", [
-				Html.h2("Findings", ""),
-				Html.p_s(selected.map(|r| "${Decode.text(r, "finding_kind")} · ${Decode.text(r, "message")}"), [Engine.class("banner warn")]),
-				SliceUi.pick(findings.map(|rs| rs.map(|r| r.append(("saved_witness", FuzzView.finding_witness(r))))), "saved_witness", "message", "Finding evidence", witness),
-				Html.unsafe_html("div", [], selected.map(FuzzView.reduction)),
-				SliceUi.detail("Evidence and shrinking", selected, [FuzzView.col("original_bytes", "Original bytes"), FuzzView.col("minimized_bytes", "Minimized bytes"), FuzzView.col("shrink_steps", "Shrink steps"), FuzzView.col("shrink_duration_ms", "Shrink time (ms)"), FuzzView.col("input_captured", "Input captured"), FuzzView.col("trace_complete", "Complete trace"), FuzzView.col("dropped_trace_events", "Dropped trace events")]),
-				Engine.when(selected.map(|r| !["", "[]"].contains(Decode.text(r, "breadcrumbs_json"))), || Html.pre_s(selected.map(|r| Decode.text(r, "breadcrumbs_json")), [Engine.class("suite-source")]), || Engine.text("")),
-			]), || Engine.text("")),
-			Engine.when(progress.map(|rs| !rs.is_empty()), || Html.section("Exploration", "suite-panel", [
-				Chart.view("fuzz-discovery", "Coverage discovery", progress.map(|rs| Chart.layout("fuzz-discovery", "Elapsed ms", "Coverage edges", Linear, Lines, SliceUi.series(rs, "elapsed_ms", "", "tick_idx", [("cov_edges", "edges")]))), |_| []),
-				Chart.view("fuzz-rejects", "Accepted and rejected inputs", progress.map(|rs| Chart.layout("fuzz-rejects", "Elapsed ms", "Inputs", Linear, Lines, SliceUi.series(rs, "elapsed_ms", "", "tick_idx", [("accepted", "accepted"), ("decode_rejected", "decode rejected"), ("property_rejected", "property rejected")]))), |_| []),
-				Chart.view("fuzz-throughput", "Throughput by outcome", progress.map(DrawFuzz.rejections), |_| []),
-				Html.p("Throughput ribbon from top to bottom. Accepted, rejected at decode, rejected by property, and unclassified.", "muted"),
-				Engine.when(progress.map(|rs| Decode.text(rs.last() ?? [], "accepted") == "0"), || Html.p("No accepted inputs reached the property during this run.", "banner warn"), || Engine.text("")),
-			]), || Engine.text("")),
-			Engine.when(goals.map(|rs| !rs.is_empty()), || Html.div("suite-panel", [
-				Chart.view("fuzz-goals", "Goal rarity", goals.map(FuzzView.goal_layout), |id| [witness.set(id)]),
-				ReportTable.named("Goals", [FuzzView.col("name", "Goal"), FuzzView.col("hit_inputs", "Inputs"), FuzzView.col("reached", "Reached"), FuzzView.col("first_source", "First reached in")], goals),
-			]), || Engine.text("")),
-			Engine.when(frontier.map(|rs| !rs.is_empty()), || Html.div("suite-panel", [
-				Chart.view("fuzz-frontier", "Cost frontier", frontier.map(|rs| Chart.layout("fuzz-frontier", "Input size in bytes", "Cost", Linear, Lines, SliceUi.series(rs, "size_class_bytes", "witness_id", "metric", [("typical_median", "typical"), ("worst_value", "worst"), ("budget_limit", "budget")]))), |id| [witness.set(id)]),
-				Html.p("● Typical median · ■ Worst observed · ◆ Budget ceiling", "muted"),
-			]), || Engine.text("")),
-			Engine.when(shown.map(|n| !n.is_empty()), || Html.div("suite-panel", [
-				WitnessView.view(token, shown),
-				FuzzView.commands(shown, target),
-			]), || Engine.text("")),
-			ReportTable.named("Declared examples", [FuzzView.col("name", "Example"), FuzzView.col("outcome", "Outcome"), FuzzView.col("duration_ms", "Run time (ms)"), FuzzView.col("trace_rules_passed", "Trace rules passed")], data.map(|d| Decode.rows(d, "examples"))),
-			Engine.when(regions.map(|rs| !rs.is_empty()), || Html.section("Allocation baselines", "suite-panel", [
-				Html.h3("Peak live bytes and baselines", ""),
-				Engine.each(regions.map(|rs| rs.take_first(30)), |r| Decode.text(r, "region_id"), |r| Html.unsafe_html("div", [], r.field(DrawFuzz.region))),
-			]), || Engine.text("")),
-			ReportTable.named("Region budgets", [FuzzView.col("name", "Region"), FuzzView.col("scope_kind", "Scope"), FuzzView.col("requested_bytes", "Requested bytes"), FuzzView.col("baseline_requested_bytes", "Baseline bytes"), FuzzView.col("baseline_status", "Baseline status"), FuzzView.col("observed_inputs", "Observed inputs"), FuzzView.col("sampled_inputs", "Retained samples")], data.map(|d| Decode.rows(d, "regions"))),
-			ReportTable.named("Trace events", [FuzzView.col("seq", "Step"), FuzzView.col("event_kind", "Kind"), FuzzView.col("region_name", "Region"), FuzzView.col("name", "Event")], data.map(|d| Decode.rows(d, "trace_events"))),
-			ReportTable.named("Trace rules", [FuzzView.col("region_name", "Region"), FuzzView.col("rule_kind", "Rule"), FuzzView.col("arg_a", "Event"), FuzzView.col("passed", "Passed")], data.map(|d| Decode.rows(d, "trace_rules"))),
-		])
+		Engine.state(
+			"Progress & worst cases",
+			|lens| {
+				document = data.lift()
+				observations = progress.lift()
+				discovered = goals.lift()
+				costs = frontier.lift()
+				failures = findings.lift()
+				allocations = regions.lift()
+				picked = selected.lift()
+				saved = shown.lift()
+				name = target.lift()
+				key = token.lift()
+				lenses = ["Progress & worst cases", "Goals", "Memory & trace", "Failures"]
+				Html.div(
+					"suite-discipline",
+					[
+						SuiteLenses.bar(lenses, lens.signal(), lens, []),
+						Engine.switch(
+							lens.signal(),
+							lenses,
+							|mode| match mode {
+								"Goals" => Html.div(
+									"suite-split-equal",
+									[
+										Html.section(
+											"Required scenarios (goals)",
+											"suite-panel",
+											[
+												Html.h2("Required scenarios (goals)", ""),
+												Engine.when(
+													discovered.map(|rs| !rs.is_empty()),
+													|| Html.div(
+														"suite-panel",
+														[
+															Chart.view("fuzz-goals", "Goal rarity", discovered.map(FuzzView.goal_layout), |id| [witness.set(id)]),
+															ReportTable.named("Goals", [FuzzView.col("name", "Goal"), FuzzView.col("hit_inputs", "Inputs"), FuzzView.col("reached", "Reached"), FuzzView.col("first_source", "First reached in")], discovered),
+														],
+													),
+													|| Engine.text(""),
+												),
+												Engine.when(discovered.map(|rs| rs.is_empty()), || Html.p("No goals were declared.", "muted"), || Engine.text("")),
+											],
+										),
+										Engine.when(
+											saved.map(|n| !n.is_empty()),
+											|| Html.div(
+												"suite-panel",
+												[
+													WitnessView.view(key, saved),
+													FuzzView.commands(saved, name),
+												],
+											),
+											|| Engine.text(""),
+										),
+									],
+								)
+								"Memory & trace" => Html.div(
+									"suite-lenses",
+									[
+										ReportTable.named("Declared examples", [FuzzView.col("name", "Example"), FuzzView.col("outcome", "Outcome"), FuzzView.col("duration_ms", "Run time (ms)"), FuzzView.col("trace_rules_passed", "Trace rules passed")], document.map(|d| Decode.rows(d, "examples"))),
+										Engine.when(
+											allocations.map(|rs| !rs.is_empty()),
+											|| Html.section(
+												"Allocation baselines",
+												"suite-panel",
+												[
+													Html.h3("Peak live bytes and baselines", ""),
+													Engine.each(allocations.map(|rs| rs.take_first(30)), |r| Decode.text(r, "region_id"), |r| Html.unsafe_html("div", [], r.field(DrawFuzz.region))),
+												],
+											),
+											|| Engine.text(""),
+										),
+										ReportTable.named("Region budgets", [FuzzView.col("name", "Region"), FuzzView.col("scope_kind", "Scope"), FuzzView.col("requested_bytes", "Requested bytes"), FuzzView.col("baseline_requested_bytes", "Baseline bytes"), FuzzView.col("baseline_status", "Baseline status"), FuzzView.col("observed_inputs", "Observed inputs"), FuzzView.col("sampled_inputs", "Retained samples")], document.map(|d| Decode.rows(d, "regions"))),
+										ReportTable.named("Trace events", [FuzzView.col("seq", "Step"), FuzzView.col("event_kind", "Kind"), FuzzView.col("region_name", "Region"), FuzzView.col("name", "Event")], document.map(|d| Decode.rows(d, "trace_events"))),
+										ReportTable.named("Trace rules", [FuzzView.col("region_name", "Region"), FuzzView.col("rule_kind", "Rule"), FuzzView.col("arg_a", "Event"), FuzzView.col("passed", "Passed")], document.map(|d| Decode.rows(d, "trace_rules"))),
+									],
+								)
+								"Failures" => Html.div(
+									"suite-split-equal",
+									[
+										Engine.when(
+											failures.map(|rs| !rs.is_empty()),
+											|| Html.section(
+												"Findings",
+												"suite-panel",
+												[
+													Html.h2("Findings", ""),
+													Html.p_s(picked.map(|r| "${Decode.text(r, "finding_kind")} · ${Decode.text(r, "message")}"), [Engine.class("banner warn")]),
+													SliceUi.pick(failures.map(|rs| rs.map(|r| r.append(("saved_witness", FuzzView.finding_witness(r))))), "saved_witness", "message", "Finding evidence", witness),
+													Html.unsafe_html("div", [], picked.map(FuzzView.reduction)),
+													SliceUi.detail("Evidence and shrinking", picked, [FuzzView.col("original_bytes", "Original bytes"), FuzzView.col("minimized_bytes", "Minimized bytes"), FuzzView.col("shrink_steps", "Shrink steps"), FuzzView.col("shrink_duration_ms", "Shrink time (ms)"), FuzzView.col("input_captured", "Input captured"), FuzzView.col("trace_complete", "Complete trace"), FuzzView.col("dropped_trace_events", "Dropped trace events")]),
+													Engine.when(picked.map(|r| !["", "[]"].contains(Decode.text(r, "breadcrumbs_json"))), || Html.pre_s(picked.map(|r| Decode.text(r, "breadcrumbs_json")), [Engine.class("suite-source")]), || Engine.text("")),
+												],
+											),
+											|| Engine.text(""),
+										),
+										Engine.when(
+											saved.map(|n| !n.is_empty()),
+											|| Html.div(
+												"suite-panel",
+												[
+													WitnessView.view(key, saved),
+													FuzzView.commands(saved, name),
+												],
+											),
+											|| Engine.text(""),
+										),
+										Engine.when(failures.map(|rs| rs.is_empty()), || Html.p("No failures were recorded.", "muted"), || Engine.text("")),
+									],
+								)
+								_ => Html.div(
+									"suite-split-equal",
+									[
+										Html.section(
+											"Coverage and rejected inputs over time",
+											"suite-panel",
+											[
+												Html.h2("Coverage and rejected inputs over time", ""),
+												Engine.when(
+													observations.map(|rs| !rs.is_empty()),
+													|| Html.div(
+														"",
+														[
+															Chart.view("fuzz-discovery", "Coverage discovery", observations.map(|rs| Chart.layout("fuzz-discovery", "Elapsed ms", "Coverage edges", Linear, Lines, SliceUi.series(rs, "elapsed_ms", "", "tick_idx", [("cov_edges", "edges")]))), |_| []),
+															Chart.view("fuzz-throughput", "Throughput by outcome", observations.map(DrawFuzz.rejections), |_| []),
+															Html.p("Accepted · rejected at decode · rejected by property · unclassified", "muted"),
+														],
+													),
+													|| Html.p("The report contains declared examples without a recorded fuzz campaign.", "muted"),
+												),
+											],
+										),
+										Html.section(
+											"Typical vs. worst-case cost by input size",
+											"suite-panel",
+											[
+												Html.h2("Typical vs. worst-case cost by input size", ""),
+												Engine.when(
+													costs.map(|rs| !rs.is_empty()),
+													|| Html.div(
+														"",
+														[
+															Chart.view("fuzz-frontier", "Cost frontier", costs.map(|rs| Chart.layout("fuzz-frontier", "Input size in bytes", "Cost", Log10, Lines, SliceUi.series(rs, "size_class_bytes", "witness_id", "metric", [("typical_median", "typical"), ("worst_value", "worst"), ("budget_limit", "budget")]))), |id| [witness.set(id)]),
+															Html.p("● Typical median · ■ Worst observed · ◆ Budget ceiling", "muted"),
+															Engine.when(
+																saved.map(|n| !n.is_empty()),
+																|| Html.div(
+																	"suite-panel",
+																	[
+																		WitnessView.view(key, saved),
+																		FuzzView.commands(saved, name),
+																	],
+																),
+																|| Engine.text(""),
+															),
+														],
+													),
+													|| Html.p("No cost frontier was recorded.", "muted"),
+												),
+											],
+										),
+									],
+								)
+							},
+						),
+					],
+				)
+			},
+		)
 	}
 
 	reduction : Decode.Row -> Str

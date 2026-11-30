@@ -32,8 +32,11 @@ fn glyph(comptime key: []const u8, comptime select: []const u8, comptime order: 
     };
 }
 
+const run_metadata: Query = .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" };
+const navigation: Query = .{ .key = "navigation", .statement = "SELECT target_id,name,kind FROM targets ORDER BY seq_order" };
+
 const overview = [_]Query{
-    .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1" },
+    run_metadata,
     .{ .key = "targets", .statement = "SELECT * FROM targets ORDER BY seq_order" },
     .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
     .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
@@ -46,7 +49,6 @@ const overview = [_]Query{
 };
 
 const bench = [_]Query{
-    .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1 AND ?1>0" },
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
@@ -187,7 +189,7 @@ fn valueJson(j: *std.json.Stringify, value: db.Value) !void {
     }
 }
 
-const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0, series: ?[]const u8 = null };
+const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0, series: ?[]const u8 = null, report_name: ?[]const u8 = null };
 
 fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json.Stringify, query: Query, params: Params, count: u8) !usize {
     if (query.requires_table) |table| {
@@ -229,7 +231,13 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
     var out: std.Io.Writer.Allocating = .init(arena);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
     try j.beginObject();
+    if (params.report_name) |name| {
+        try j.objectField("report_file");
+        try j.write([_]struct { name: []const u8 }{.{ .name = name }});
+    }
     if (include_target) {
+        _ = try queryRows(database, &out, &j, run_metadata, .{}, 0);
+        _ = try queryRows(database, &out, &j, navigation, .{}, 0);
         _ = try queryRows(database, &out, &j, target, params, 1);
         _ = try queryRows(database, &out, &j, notes, params, 1);
     }
@@ -330,8 +338,8 @@ fn parseId(raw: []const u8) ?i64 {
     return if (id > 0) id else null;
 }
 
-fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: serve.Request) !serve.Response {
-    if (eql(u8, api, "suite")) return .{ .body = try slice(arena, database, &overview, .{}, 0, false) };
+fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: serve.Request, report_name: []const u8) !serve.Response {
+    if (eql(u8, api, "suite")) return .{ .body = try slice(arena, database, &overview, .{ .report_name = report_name }, 0, false) };
     var path = std.mem.splitScalar(u8, api, '/');
     const discipline = path.next() orelse return error.NotFound;
     const id = parseId(path.next() orelse return error.NotFound) orelse return error.BadId;
@@ -358,6 +366,7 @@ fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: s
         return .{ .body = try slice(arena, database, &flame, params, 4, false) };
     }
     if (suffix.len > 0) return error.NotFound;
+    params.report_name = report_name;
     if (eql(u8, discipline, "profile") and try tableExists(database, "probes")) {
         if (serve.queryParam(arena, req.query, "probe")) |value| params.case_id = parseId(value) orelse return error.BadId;
         return .{ .body = try slice(arena, database, &profile_probe, params, 2, true) };
@@ -499,7 +508,7 @@ const State = struct {
         }
         database.exec("BEGIN") catch return serve.errorJson(arena, 503, "Could not read the suite snapshot.");
         defer database.exec("ROLLBACK") catch {};
-        return read(arena, database, api, req) catch |err| switch (err) {
+        return read(arena, database, api, req, std.fs.path.basename(self.path)) catch |err| switch (err) {
             error.NotFound => serve.errorJson(arena, 404, "No matching suite data."),
             error.BadId => serve.errorJson(arena, 400, "Supply a positive numeric ID."),
             error.ResultTooLarge => serve.errorJson(arena, 413, "This slice is too large. Use a narrower SQL query."),
@@ -626,6 +635,11 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     const model_body = State.handle(&state, reply, "model/2", get);
     try std.testing.expectEqual(@as(u16, 200), model_body.status);
     const model_read = try std.json.parseFromSlice(std.json.Value, reply, model_body.body, .{});
+    const navigation_rows = model_read.value.object.get("navigation").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), navigation_rows.len);
+    try std.testing.expectEqualStrings("profile", navigation_rows[4].object.get("kind").?.string);
+    const file_rows = model_read.value.object.get("report_file").?.array.items;
+    try std.testing.expectEqualStrings("report.sqlite", file_rows[0].object.get("name").?.string);
     const model_bins = model_read.value.object.get("companion_histogram").?.array.items;
     try std.testing.expectEqual(@as(i64, 63), model_bins[0].object.get("maximum").?.integer);
     try std.testing.expectEqual(@as(i64, 71), model_bins[1].object.get("maximum").?.integer);

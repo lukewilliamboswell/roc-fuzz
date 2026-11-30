@@ -210,27 +210,53 @@
       .case-failed { color: var(--bad); }
       .caveat { color: var(--warnc); font-size: 12px; }
       #app:has(.suite-report) { max-width: none; padding: 0; }
-      #app:has(.suite-report), .suite-report {
+      .suite-report {
         --bg: #fafafa; --panel: #fff; --ink: #111827; --muted: #6b7280; --line: #e5e7eb;
-        --accent: #2563eb; --accent-soft: #eff6ff; --sel: #f3f4f6;
+        --accent: #2563eb; --accent-soft: #eff6ff; --sel: #f3f4f6; --ok: #15803d;
         --warn-bg: #fffbeb; --warn: #92400e; --warnc: #b45309; --bad: #b91c1c;
+        --info-bg: #eff6ff; --info: #1e40af; --c0: #2563eb; --c1: #7c3aed; --c2: #0f766e;
         background: var(--bg); color: var(--ink);
       }
+      .suite-report[data-suite-theme=dark] {
+        --bg: #0c0f14; --panel: #121720; --ink: #e5e7eb; --muted: #9ca3af; --line: #273244;
+        --accent: #60a5fa; --accent-soft: #172b46; --sel: #181f2b; --ok: #34d399;
+        --warn-bg: #292216; --warn: #fbbf24; --warnc: #fbbf24; --bad: #f87171;
+        --info-bg: #172b46; --info: #bfdbfe; --c0: #60a5fa; --c1: #c4b5fd; --c2: #2dd4bf;
+      }
       @media (prefers-color-scheme: dark) {
-        #app:has(.suite-report), .suite-report {
+        .suite-report[data-suite-theme=system] {
           --bg: #0c0f14; --panel: #121720; --ink: #e5e7eb; --muted: #9ca3af; --line: #273244;
           --accent: #60a5fa; --accent-soft: #172b46; --sel: #181f2b; --ok: #34d399;
           --warn-bg: #292216; --warn: #fbbf24; --warnc: #fbbf24; --bad: #f87171;
+          --info-bg: #172b46; --info: #bfdbfe; --c0: #60a5fa; --c1: #c4b5fd; --c2: #2dd4bf;
         }
       }
       .suite-report { min-height: 100vh; font-size: 13.5px; font-variant-numeric: tabular-nums; }
       .suite-report a { color: inherit; }
       .suite-navigation {
-        display: flex; align-items: center; gap: 9px; position: sticky; top: 0; z-index: 20;
+        display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px; position: sticky; top: 0; z-index: 20;
         padding: 10px max(24px, calc((100% - 1132px) / 2)); border-bottom: 1px solid var(--line);
         background: var(--panel); color: var(--muted);
       }
       .suite-brand { color: var(--ink); font-weight: 650; }
+      .suite-crumb, .suite-top-controls { display: flex; align-items: center; gap: 8px; min-width: 0; }
+      .suite-current-target { overflow-wrap: anywhere; }
+      .suite-nav-menu { position: relative; min-width: 0; }
+      .suite-nav-menu summary, .suite-theme {
+        cursor: pointer; color: var(--muted); background: none; border: 1px solid transparent;
+        border-radius: 6px; padding: 3px 7px; font-size: 12px; overflow-wrap: anywhere;
+      }
+      .suite-nav-menu summary:hover, .suite-theme:hover { background: var(--sel); border-color: var(--line); }
+      .suite-crumb .suite-nav-menu summary { color: var(--ink); font-size: 13px; font-weight: 600; }
+      .suite-nav-popover {
+        position: absolute; top: calc(100% + 8px); left: 0; width: max-content; max-width: min(75vw, 420px);
+        max-height: min(60vh, 450px); overflow: auto; border-radius: 8px; padding: 10px;
+        border: 1px solid var(--line); background: var(--panel); box-shadow: 0 4px 18px #0002;
+      }
+      .suite-environment-card { right: 0; left: auto; }
+      .suite-environment-card h3 { margin: 0 0 6px; }
+      .suite-target-menu a { display: block; padding: 5px 8px; overflow-wrap: anywhere; text-decoration: none; color: var(--ink); }
+      .suite-target-menu a:hover { background: var(--sel); }
       .suite-navigation .tab { padding: 2px 4px; border-bottom: none; text-decoration: none; }
       .suite-navigation a:hover { color: var(--accent); }
       .suite-report > .suite-document, .suite-report > .suite-panel { max-width: 1180px; margin: auto; }
@@ -294,7 +320,17 @@
         max-width: 100%; background: var(--panel); color: var(--ink); border: 1px solid var(--line);
         border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px;
       }
-      .bench-split-main, .bench-attribution-split { display: grid; gap: 22px; align-items: start; }
+      .bench-split-main, .bench-attribution-split, .suite-split-equal { display: grid; gap: 22px; align-items: start; }
+      .suite-split-equal { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .suite-discipline .suite-panel { padding: 18px 20px; }
+      .suite-discipline .suite-panel > h2 { margin: 0 0 6px; font-size: 14.5px; letter-spacing: 0; }
+      .suite-discipline .suite-panel > .suite-panel { padding: 6px 0; }
+      .suite-discipline .bench-lens-bar { margin-top: 22px; }
+      .suite-lens-context select { max-width: min(65vw, 360px); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+      .suite-trace-cards button { border-radius: 8px; min-width: 96px; padding: 12px; font: 600 12px var(--mono); }
+      .suite-profile-selected > .suite-panel { border: none; }
+      .suite-profile-plot .suite-svg { height: clamp(220px, 23vw, 300px); }
+      .suite-proof-result .suite-expression, .suite-proof-result pre { background: var(--sel); border-radius: 6px; }
       .bench-split-main { grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); }
       .bench-attribution-split { grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr); }
       .suite-benchmark .suite-panel { padding: 18px 20px; }
@@ -335,7 +371,7 @@
       .bench-model summary { cursor: pointer; width: fit-content; }
       .bench-source-panel .suite-source { border: 1px solid var(--line); border-radius: 7px; font-size: 12px; }
       @media (max-width: 960px) {
-        .bench-split-main, .bench-attribution-split { grid-template-columns: minmax(0, 1fr); }
+        .bench-split-main, .bench-attribution-split, .suite-split-equal { grid-template-columns: minmax(0, 1fr); }
       }
       .suite-chart { min-width: 0; }
       .suite-chart > div { overflow: auto; max-width: 900px; }
@@ -387,6 +423,8 @@
       @media (max-width: 560px) {
         .suite-document { padding: 18px 12px 48px; }
         .suite-navigation { padding: 9px 12px; }
+        .suite-environment-card { right: auto; left: 0; }
+        .suite-crumb .suite-nav-popover { left: auto; right: 0; }
         .suite-twin { grid-template-columns: 1fr; }
       }
     </style>

@@ -6,6 +6,7 @@ import Chart
 import Decode
 import Fmt
 import SliceUi
+import SuiteLenses
 import ReportTable
 
 SolveView := [].{
@@ -17,59 +18,178 @@ SolveView := [].{
 		claims = data.map(|d| Decode.rows(d, "claims"))
 		claim = SliceUi.selected(claims, "claim_id", active)
 		all_vars = SliceUi.selected_rows(data, claim, "variables", "claim_id")
-		solutions = all_vars.map(|rs| rs.fold([], |out, row| {
-			id = Decode.text(row, "solution_index")
-			if out.any(|d| Decode.text(d, "solution_index") == id) { out } else { out.append([("solution_index", id), ("label", "Solution ${(Decode.uint(row, "solution_index") + 1).to_str()}")]) }
-		}))
+		solutions = all_vars.map(
+			|rs| rs.fold(
+				[],
+				|out, row| {
+					id = Decode.text(row, "solution_index")
+					if out.any(|d| Decode.text(d, "solution_index") == id) {
+						out
+					} else {
+						out.append([("solution_index", id), ("label", "Solution ${(Decode.uint(row, "solution_index") + 1).to_str()}")])
+					}
+				},
+			),
+		)
 		solution = SliceUi.selected(solutions, "solution_index", active_solution)
 		vars = all_vars.map2(solution, |rs, selected| rs.keep_if(|r| Decode.text(r, "solution_index") == Decode.text(selected, "solution_index")))
-		formulas = SliceUi.selected_rows(data, claim, "eval_nodes", "claim_id").map2(solution, |nodes, current| {
-			id = Decode.text(current, "solution_index")
-			nodes.keep_if(|r| {
-				index = Decode.text(r, "solution_index")
-				if id.is_empty() { index.is_empty() or index == "0" } else { index == id }
-			})
-		})
+		formulas = SliceUi.selected_rows(data, claim, "eval_nodes", "claim_id").map2(
+			solution,
+			|nodes, current| {
+				id = Decode.text(current, "solution_index")
+				nodes.keep_if(
+					|r| {
+						index = Decode.text(r, "solution_index")
+						if id.is_empty() {
+							index.is_empty() or index == "0"
+						} else {
+							index == id
+						}
+					},
+				)
+			},
+		)
 		ops = SliceUi.selected_rows(data, claim, "blast_ops", "claim_id")
-		Html.div("suite-lenses", [
-			Engine.when(claims.map(|rs| rs.len() > 1), || Html.div("suite-panel", [
-				Chart.view("solve-portfolio", "Proof portfolio", claims.map(SolveView.portfolio), |id| [active.set(id)]),
-				Html.p("● Proved · ■ Found · ◆ Refuted or undefined · ▲ Budget exhausted · ○ Other", "muted"),
-				SliceUi.pick(claims, "claim_id", "name", "Claim", active),
-			]), || Engine.text("")),
-			Engine.when(claim.map(|c| !Decode.text(c, "verdict").is_empty()), || Html.div("suite-panel", [
-				Html.h2_s(claim.map(|c| "${Decode.text(c, "name")} · ${Decode.text(c, "verdict")}"), [Engine.test_id("solve-verdict")]),
-				Html.p_s(claim.map(SolveView.verdict), [Engine.class("banner info")]),
-				Html.p_s(claim.map(|c| Decode.text(c, "error_message")), [Engine.class("muted")]),
-				Html.unsafe_html("div", [], claim.map(SolveView.budget)),
-				SliceUi.detail("Solver effort", claim, [
-					SolveView.col("clauses", "Clauses"), SolveView.col("input_bits", "Input bits"), SolveView.col("solver_variables", "Solver variables"), SolveView.col("decisions", "Decisions"),
-					SolveView.col("propagations", "Propagations"), SolveView.col("restarts", "Restarts"), SolveView.col("wall_ns", "Wall time (ns)"), SolveView.col("assumptions_json", "Assumptions"),
-				]),
-			]), || Html.p("No claim result recorded.", "muted")),
-			Engine.when(vars.map(|rs| !rs.is_empty()), || Html.section("Concrete assignment", "suite-panel", [
-				Html.h3("Concrete assignment", ""),
-				Engine.when(solutions.map(|items| items.len() > 1), || SliceUi.pick(solutions, "solution_index", "label", "Solution", active_solution), || Engine.text("")),
-				Engine.each(vars, |r| Decode.text(r, "var_order"), |r| {
-					row = r.field(|v| v)
-					Html.div("suite-bit-row", [
-						Html.p_s(row.map(SolveView.variable_label), [Engine.class("mono suite-variable")]),
-						Html.unsafe_html("div", [], row.map(SolveView.bit_tape)),
-					])
-				}),
-				SolveView.copy_assignment(vars, claim),
-			]), || Engine.text("")),
-			Engine.when(formulas.map(|ns| !ns.is_empty()), || Html.section("Concrete expression", "suite-panel", [
-				Html.h3("Concrete expression", ""),
-				Html.unsafe_html("div", [], formulas.map(SolveView.tree)),
-			]), || Engine.text("")),
-			Engine.when(ops.map(|rs| !rs.is_empty()), || Html.section("Bit-blast clause costs", "suite-panel", [
-				Engine.each(ops.map(|rows| rows.take_first(12)), |r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}", |r| {
-					Html.unsafe_html("div", [], r.field(|row| row).map2(claim.lift_row(), SolveView.operator))
-				}),
-				ReportTable.named("Clauses by operator", [SolveView.col("op_name", "Operator"), SolveView.col("width_bits", "Width"), SolveView.col("op_count", "Uses"), SolveView.col("clauses_added", "Clauses")], ops),
-			]), || Engine.text("")),
-		])
+		Engine.state(
+			"Claim result",
+			|lens| {
+				property = claim.lift()
+				properties = claims.lift()
+				variables = vars.lift()
+				options = solutions.lift()
+				expressions = formulas.lift()
+				operators = ops.lift()
+				tabs = ["Claim result", "Solver effort"]
+				shown = lens.signal()
+				Html.div(
+					"suite-discipline",
+					[
+						SuiteLenses.bar(
+							tabs,
+							shown,
+							lens,
+							[
+								Engine.when(properties.map(|rs| rs.len() > 1), || SliceUi.pick(properties, "claim_id", "name", "Property", active), || Engine.text("")),
+							],
+						),
+						Engine.switch(
+							shown,
+							tabs,
+							|mode| if mode == "Solver effort" {
+								Html.div(
+									"suite-lenses",
+									[
+										Html.div(
+											"suite-split-equal",
+											[
+												Html.div(
+													"suite-panel",
+													[
+														Chart.view("solve-portfolio", "All properties by formula size and solver effort", properties.map(SolveView.portfolio), |id| [active.set(id)]),
+														Html.p("● Proved · ■ Found · ◆ Refuted or undefined · ▲ Budget exhausted · ○ Other", "muted"),
+													],
+												),
+												Html.div(
+													"suite-panel",
+													[
+														Html.h2("Solver effort for selected property", ""),
+														Html.unsafe_html("div", [], property.map(SolveView.budget)),
+														SliceUi.detail(
+															"Recorded solver effort",
+															property,
+															[
+																SolveView.col("clauses", "Clauses"),
+																SolveView.col("input_bits", "Input bits"),
+																SolveView.col("solver_variables", "Solver variables"),
+																SolveView.col("decisions", "Decisions"),
+																SolveView.col("propagations", "Propagations"),
+																SolveView.col("restarts", "Restarts"),
+																SolveView.col("wall_ns", "Wall time (ns)"),
+																SolveView.col("assumptions_json", "Assumptions"),
+															],
+														),
+													],
+												),
+											],
+										),
+										Engine.when(
+											operators.map(|rs| !rs.is_empty()),
+											|| Html.section(
+												"Bit-blast clause costs",
+												"suite-panel",
+												[
+													Engine.each(
+														operators.map(|rows| rows.take_first(12)),
+														|r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}",
+														|r| {
+															Html.unsafe_html("div", [], r.field(|row| row).map2(property.lift_row(), SolveView.operator))
+														},
+													),
+													ReportTable.named("Clauses by operator", [SolveView.col("op_name", "Operator"), SolveView.col("width_bits", "Width"), SolveView.col("op_count", "Uses"), SolveView.col("clauses_added", "Clauses")], operators),
+												],
+											),
+											|| Engine.text(""),
+										),
+									],
+								)
+							} else {
+								Engine.when(
+									property.map(|c| !Decode.text(c, "verdict").is_empty()),
+									|| Html.div(
+										"suite-panel suite-proof-result",
+										[
+											Html.h2_s(property.map(|c| "${Decode.text(c, "name")} · ${Decode.text(c, "verdict")}"), [Engine.test_id("solve-verdict")]),
+											Html.p_s(property.map(SolveView.verdict), [Engine.class("bench-section-note")]),
+											Html.p_s(property.map(|c| Decode.text(c, "error_message")), [Engine.class("muted")]),
+											Engine.when(
+												variables.map(|rs| !rs.is_empty()),
+												|| Html.section(
+													"Recorded assignment",
+													"suite-panel",
+													[
+														Html.h3("Recorded assignment", ""),
+														Engine.when(options.map(|items| items.len() > 1), || SliceUi.pick(options, "solution_index", "label", "Solution", active_solution), || Engine.text("")),
+														Engine.each(
+															variables,
+															|r| Decode.text(r, "var_order"),
+															|r| {
+																row = r.field(|v| v)
+																Html.div(
+																	"suite-bit-row",
+																	[
+																		Html.p_s(row.map(SolveView.variable_label), [Engine.class("mono suite-variable")]),
+																		Html.unsafe_html("div", [], row.map(SolveView.bit_tape)),
+																	],
+																)
+															},
+														),
+														SolveView.copy_assignment(variables, property),
+													],
+												),
+												|| Engine.text(""),
+											),
+											Engine.when(
+												expressions.map(|ns| !ns.is_empty()),
+												|| Html.section(
+													"Concrete expression",
+													"suite-panel",
+													[
+														Html.h3("Concrete expression", ""),
+														Html.unsafe_html("div", [], expressions.map(SolveView.tree)),
+													],
+												),
+												|| Engine.text(""),
+											),
+										],
+									),
+									|| Html.p("No claim result recorded.", "muted"),
+								)
+							},
+						),
+					],
+				)
+			},
+		)
 	}
 
 	portfolio : List(Decode.Row) -> Chart.Layout

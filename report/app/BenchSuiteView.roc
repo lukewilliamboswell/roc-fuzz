@@ -14,7 +14,7 @@ import SliceUi
 BenchSuiteView := [].{
 	col = ReportTable.column
 	workload_lenses = ["Scaling", "Where time goes", "Memory", "Measurement health"]
-	scenario_lenses = ["Measurements", "Where time goes", "Memory", "Measurement health"]
+	scenario_lenses = ["Summary & memory", "Measurement health", "Where time goes"]
 	series_choices = [("cpu", "CPU"), ("alloc_bytes", "Allocated bytes"), ("allocs", "Allocation calls")]
 
 	Settings : { lens : Str, metric : Str, scale : Chart.Scale, slice : (Str, Str), series : Str }
@@ -64,16 +64,16 @@ BenchSuiteView := [].{
 			allowed = params.map2(controls.signal(), |rows, s| if s.slice.0.is_empty() { [] } else { BenchPlots.cases_for(rows, s.slice) })
 			chosen = case_.map(|r| Decode.text(r, "case_id"))
 			Html.section("Benchmark analysis", "suite-lenses suite-benchmark", [
-				BenchSuiteView.stat_line(d, case_, metric_rows, metric, scenario),
+				Engine.when(scenario.map(|fixed| !fixed), || BenchSuiteView.stat_line(d, case_, metric_rows, metric), || Engine.text("")),
 				Html.div("bench-lens-bar", [
-					Html.div("tabs", ["Measurements", "Scaling", "Where time goes", "Memory", "Measurement health"].map(|name| Engine.when(
+					Html.div("tabs", ["Summary & memory", "Scaling", "Where time goes", "Memory", "Measurement health"].map(|name| Engine.when(
 						lenses.map(|known| known.contains(name)),
 						|| Html.button(name, [Engine.class_s(lens.map(|now| if now == name { "tab active" } else { "tab" }))], controls.update(|s| { ..s, lens: name })),
 						|| Engine.text(""),
 					))),
 					SliceUi.pick(all_cases, "case_id", "label", "Selected case", active),
 				]),
-				Engine.switch(lens, ["Scaling", "Measurements", "Where time goes", "Memory", "Measurement health"], |mode| match mode {
+				Engine.switch(lens, ["Scaling", "Summary & memory", "Where time goes", "Memory", "Measurement health"], |mode| match mode {
 					"Where time goes" => Html.div("suite-lenses", [
 						Html.div("suite-panel", [
 							Html.div("bench-section-head", [Html.h2("Call-stack flame graph", ""), series_control]),
@@ -93,7 +93,7 @@ BenchSuiteView := [].{
 						BenchSuiteView.trust(d, case_, metric_rows),
 						BenchSuiteView.runs(path, key, case_, metric_rows),
 					])
-					"Measurements" => BenchSuiteView.scenario_summary(path, key, case_, metric_rows)
+					"Summary & memory" => BenchSuiteView.scenario_summary(metric_rows)
 					_ => Html.div("bench-split-main", [
 						Html.div("suite-panel bench-growth", [
 							Html.div("bench-section-head", [
@@ -121,16 +121,16 @@ BenchSuiteView := [].{
 						]),
 					])
 				}),
-				Engine.element("details", [Engine.class("suite-notes")], [
+				Engine.when(scenario.map(|fixed| !fixed), || Engine.element("details", [Engine.class("suite-notes")], [
 					Engine.element("summary", [], [Engine.text("Recorded case measurements")]),
 					BenchSuiteView.measurements(metric_rows),
-				]),
+				]), || Engine.text("")),
 			])
 		})
 	}
 
-	stat_line : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, Str), Signal(ctx, Bool) -> Elem(ctx)
-	stat_line = |data, selected_case, metrics, metric, scenario| {
+	stat_line : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
+	stat_line = |data, selected_case, metrics, metric| {
 		fit = data.map2(metric, BenchPlots.growth_for)
 		median = metrics.map2(metric, BenchSuiteView.median_of)
 		churn_ratio = metrics.map(|rows| {
@@ -139,10 +139,7 @@ BenchSuiteView := [].{
 			if peak > 0 { "${Fmt.fixed(traffic / peak, 1)}× peak live" } else { "—" }
 		})
 		Html.div("bench-stat-line", [
-			Engine.when(scenario.map(|fixed| !fixed),
-				|| BenchSuiteView.stat(metric.map(|name| "Measured growth (${friendly(name)})"), fit.map(|r| Decode.text(r, "class"))),
-				|| Engine.text(""),
-			),
+			BenchSuiteView.stat(metric.map(|name| "Measured growth (${friendly(name)})"), fit.map(|r| Decode.text(r, "class"))),
 			BenchSuiteView.stat(selected_case.map(|r| {
 				label = Decode.text(r, "label")
 				if label.is_empty() { "Selected median" } else { "Median · ${label}" }
@@ -379,23 +376,41 @@ BenchSuiteView := [].{
 		{ rate, text: "${Fmt.share(rate)} of samples reached the benchmark entry${caveat} · ${Decode.uint(r, "unwind_dropped").to_str()} dropped · ${Decode.uint(r, "unwind_too_deep").to_str()} too deep · ${Decode.uint(r, "unwind_rule_misses").to_str()} unwind rule misses" }
 	}
 
-	scenario_summary : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	scenario_summary : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	scenario_summary = |base, token, case_, metrics| Html.div(
-		"suite-lenses",
+	scenario_summary = |metrics| Html.div(
+		"bench-split-main",
 		[
-			SliceUi.detail(
-				"Fixed workload",
-				case_,
+			Html.div(
+				"suite-panel",
 				[
-					BenchSuiteView.col("label", "Case"),
-					BenchSuiteView.col("runs", "Measured runs"),
-					BenchSuiteView.col("warmup_runs", "Warmup runs"),
-					BenchSuiteView.col("wall_ns", "Total measured time (ns)"),
+					Html.h2("Recorded metrics", ""),
+					ReportTable.view(
+						["Metric", "Accuracy", "Median", "Middle 50%", "95% interval"],
+						metrics.map(
+							|rows| rows.map(
+								|r| {
+									name = Decode.text(r, "metric")
+									render = |key| BenchSuiteView.format_measure(Decode.number(r, key).map_err(|_| Missing), name)
+									range = |lo, hi| if Decode.text(r, lo).is_empty() or Decode.text(r, hi).is_empty() {
+										"—"
+									} else {
+										"${render(lo)} to ${render(hi)}"
+									}
+									[name, BenchSuiteView.accuracy(name), render("median"), range("q1", "q3"), range("ci_low", "ci_high")]
+								},
+							),
+						),
+					),
 				],
 			),
-			Html.p_s(metrics.map(BenchSuiteView.churn), [Engine.class("muted")]),
-			BenchSuiteView.runs(base, token, case_, metrics),
+			Html.div(
+				"suite-panel",
+				[
+					Chart.view("scenario-memory", "Memory traffic vs. peak live memory", metrics.map(BenchPlots.allocation), |_| []),
+					Html.p_s(metrics.map(BenchSuiteView.churn), [Engine.class("bench-section-note")]),
+				],
+			),
 		],
 	)
 

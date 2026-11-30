@@ -275,7 +275,6 @@ SuiteView := [].{
 
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
 	view = |data, token, sql_href| Engine.state({ tab: "checks", filter: "" }, |panel| {
-		meta = data.map(|d| Decode.first(d, "run_meta")).lift()
 		inventory = data.map(|d| Decode.rows(d, "targets")).lift()
 		state = panel.signal()
 		shown = inventory.map2(state, |rows, selection| rows.keep_if(|r| Decode.text(r, "kind").starts_with(selection.filter)))
@@ -312,13 +311,7 @@ SuiteView := [].{
 			Engine.when(data.lift().map(|d| !Decode.rows(d, "evidence_links").is_empty()), || ReportTable.named("Related evidence", [
 				ReportTable.column("from_target_id", "From"), ReportTable.column("to_target_id", "To"), ReportTable.column("link_kind", "Evidence"), ReportTable.column("note", "Notes"),
 			], data.lift().map(|d| Decode.rows(d, "evidence_links"))), || Engine.text("")),
-			Engine.element("details", [Engine.class("suite-notes"), Engine.test_id("suite-run-notes")], [
-				Engine.element("summary", [], [Engine.text("Run environment and measurement notes")]),
-				Html.p_s(meta.map(|m| "${Decode.text(m, "os")} · ${Decode.text(m, "arch")} · ${Decode.text(m, "started_at_utc")}"), [Engine.class("muted")]),
-				Html.p_s(meta.map(SuiteView.measurement), [Engine.test_id("suite-measurement")]),
-				Engine.when(meta.map(|m| Decode.text(m, "instrumented") == "1"), || Html.p("Instrumentation affects CPU measurements.", "banner warn"), || Engine.text("")),
-				Engine.each(data.lift().map(|d| Decode.rows(d, "notes").keep_if(|r| Decode.text(r, "target_id").is_empty())), |n| Decode.text(n, "note_id"), |r| Html.p_s(r.field(|n| Decode.text(n, "message")), [])),
-			]),
+
 		])
 	})
 }

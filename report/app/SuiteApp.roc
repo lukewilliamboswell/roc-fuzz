@@ -23,6 +23,7 @@ SuiteApp := [].{
 		active : Engine.Cell(st, Str),
 		secondary : Engine.Cell(st, Str),
 		focus : Engine.Cell(st, Str),
+		theme : Engine.Cell(st, Str),
 	}
 
 	lookup : List(SuiteApp.Entry), Route.Location -> Try(SuiteApp.Entry, [Missing])
@@ -72,7 +73,7 @@ SuiteApp := [].{
 			{ path: Route.api(r.loc), token: r.loc.token, revision: r.refresh, needed: !loaded and r.loc.page != Sql and r.loc.page != Unknown }
 		})
 		discipline = page.map(|p| match p { Suite => "suite", Sql => "sql", Bench(_) => "bench", Fuzz(_) => "fuzz", Model(_) => "model", Solve(_) => "solve", Profile(_) => "profile", Unknown => "unknown" })
-		Html.div("suite-report", [
+		Html.div_attrs([Engine.class("suite-report"), Engine.attr_s("data-suite-theme", cells.theme.signal())], [
 			Engine.watch(Engine.const({}), |_| [Engine.popstate({})], Engine.react(|_, response| match response {
 				Ok(url) => SuiteApp.clear(cells, Route.parse(url))
 				Err(_) => []
@@ -82,20 +83,7 @@ SuiteApp := [].{
 				entry = { path: r.path, token: r.token, revision: r.revision, content: Api.loaded(result) }
 				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
-			Engine.element("nav", [Engine.class("suite-navigation"), Engine.attr("aria-label", "Suite navigation")], [
-				Engine.element("span", [Engine.class("suite-brand")], [Engine.text("roc-star")]),
-				Engine.text("/"),
-				Engine.when(page.map(|p| p == Suite),
-					|| SuiteApp.link(Suite, "Suite", location, cells),
-					|| SuiteApp.link(Suite, "← All checks", location, cells),
-				),
-				Engine.when(page.map(|p| p != Suite and p != Sql), || Html.span_s(answer.map(|content| {
-					target = Decode.first(Api.contents(content), "target")
-					name = Decode.text(target, "name")
-					if name.is_empty() { "" } else { "/  ${name}" }
-				}), [Engine.class("suite-current-target")]), || Engine.text("")),
-				Engine.when(page.map(|p| p == Sql), || Engine.text("/ Query data"), || Engine.text("")),
-			]),
+			SuiteApp.navigation(location, answer.map(Api.contents), cells),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
 				if kind == "sql" {
 					SqlView.view(token)
@@ -124,6 +112,163 @@ SuiteApp := [].{
 				}
 			})),
 		])
+	}
+
+	navigation : Signal(ctx, Route.Location), Signal(ctx, Decode.Slice), SuiteApp.Cells(st) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	navigation = |location, data, cells| {
+		page = location.map(|loc| loc.page)
+		token = location.map(|loc| loc.token)
+		meta = data.map(|doc| Decode.first(doc, "run_meta"))
+		entries = data.map(|doc| Decode.rows(doc, "navigation"))
+		Engine.element(
+			"nav",
+			[Engine.class("suite-navigation"), Engine.attr("aria-label", "Suite navigation")],
+			[
+				Html.div(
+					"suite-crumb",
+					[
+						Engine.when(
+							page.map(|p| p == Suite),
+							|| Html.div(
+								"suite-crumb",
+								[
+									Engine.element("span", [Engine.class("suite-brand")], [Engine.text("roc-star")]),
+									Engine.text("/"),
+									Html.span_s(
+										data.map(
+											|doc| {
+												name = Decode.text(Decode.first(doc, "report_file"), "name")
+												if name.is_empty() {
+													"Suite report"
+												} else {
+													name
+												}
+											},
+										),
+										[Engine.class("mono")],
+									),
+								],
+							),
+							|| SuiteApp.link(Suite, "← All checks", location, cells),
+						),
+						Engine.when(
+							page.map(|p| p != Suite and p != Sql),
+							|| Engine.remount_on(
+								page.map(Route.path),
+								|| {
+									current = data.map(|doc| Decode.first(doc, "target"))
+									label = current.map(SuiteApp.target_label)
+									Html.div(
+										"suite-crumb",
+										[
+											Engine.text("/"),
+											Engine.when(
+												entries.map(|rs| !rs.is_empty()),
+												|| Engine.element(
+													"details",
+													[Engine.class("suite-nav-menu")],
+													[
+														Engine.element("summary", [], [Engine.text_s(label)]),
+														Html.div(
+															"suite-nav-popover suite-target-menu",
+															[
+																Engine.each(
+																	entries,
+																	|r| Decode.text(r, "target_id"),
+																	|entry| {
+																		row = entry.field(|value| value)
+																		href = row.map2(token.lift_row(), SuiteView.target_href)
+																		Engine.element("a", [Engine.attr_s("href", href)], [Engine.text_s(row.map(SuiteApp.target_label))])
+																	},
+																),
+															],
+														),
+													],
+												),
+												|| Html.span_s(label, [Engine.class("suite-current-target")]),
+											),
+										],
+									)
+								},
+							),
+							|| Engine.text(""),
+						),
+						Engine.when(page.map(|p| p == Sql), || Engine.text("/ Query data"), || Engine.text("")),
+					],
+				),
+				Html.div(
+					"suite-top-controls",
+					[
+						Engine.when(
+							meta.map(|r| !r.is_empty()),
+							|| Engine.element(
+								"details",
+								[Engine.class("suite-nav-menu suite-environment")],
+								[
+									Engine.element(
+										"summary",
+										[],
+										[
+											Engine.text_s(
+												meta.map(
+													|r| {
+														host = Decode.text(r, "os")
+														cpu = Decode.text(r, "cpu_model")
+														if cpu.is_empty() {
+															"Recorded on ${host}"
+														} else {
+															"Recorded on ${host} (${cpu})"
+														}
+													},
+												),
+											),
+										],
+									),
+									Html.div(
+										"suite-nav-popover suite-environment-card",
+										[
+											Html.h3("Run environment and measurement notes", ""),
+											Html.p_s(meta.map(SuiteView.measurement), [Engine.test_id("suite-measurement")]),
+											Html.p_s(meta.map(|r| Str.join_with(["os", "os_version", "arch", "abi", "roc_version"].map(|key| Decode.text(r, key)).drop_if(Str.is_empty), " · ")), [Engine.class("muted")]),
+											Html.p_s(meta.map(|r| Str.join_with(["git_branch", "git_rev", "started_at_utc"].map(|key| Decode.text(r, key)).drop_if(Str.is_empty), " · ")), [Engine.class("muted")]),
+											Engine.when(meta.map(|r| Decode.text(r, "instrumented") == "1"), || Html.p("Instrumentation affects CPU measurements.", "banner warn"), || Engine.text("")),
+											Engine.each(data.map(|doc| Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty())), |note| Decode.text(note, "note_id"), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [])),
+										],
+									),
+								],
+							),
+							|| Engine.text(""),
+						),
+						Html.button(
+							"Theme",
+							[Engine.class("suite-theme"), Engine.attr_s("title", cells.theme.signal().map(|theme| "Theme: ${theme}"))],
+							Engine.handle(
+								|_| [
+									cells.theme.update(
+										|theme| match theme {
+											"light" => "dark"
+											"dark" => "system"
+											_ => "light"
+										},
+									),
+								],
+							),
+						),
+					],
+				),
+			],
+		)
+	}
+
+	target_label : Decode.Row -> Str
+	target_label = |row| {
+		name = Decode.text(row, "name")
+		if name.is_empty() {
+			""
+		} else {
+			"${name} (${SuiteView.kind_name(Decode.text(row, "kind"))})"
+		}
 	}
 
 	notes : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)

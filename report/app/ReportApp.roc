@@ -55,6 +55,7 @@ ReportApp := [Report].{
 			suite_active: Engine.cell(""),
 			suite_secondary: Engine.cell(""),
 			suite_focus: Engine.cell(""),
+			suite_theme: Engine.cell("system"),
 			## The full profile while a re-profile of some inputs is shown.
 			full: Engine.cell(NoFull),
 			tab: Engine.cell("flame"),
@@ -133,6 +134,7 @@ ReportApp := [Report].{
 				active: cells.suite_active,
 				secondary: cells.suite_secondary,
 				focus: cells.suite_focus,
+				theme: cells.suite_theme,
 			})
 		} else {
 			ReportApp.view({})

@@ -4,6 +4,7 @@ import Chart
 import Decode
 import DrawModel
 import SliceUi
+import SuiteLenses
 import ReportTable
 import Fmt
 
@@ -21,34 +22,105 @@ ModelView := [].{
 		available = rules.map(|rs| rs.keep_if(|r| !Decode.text(r, "shortest_trace_id").is_empty()))
 		first = SliceUi.selected(available, "shortest_trace_id", active)
 		# The selected rule stores shortest_trace_id while step rows store trace_id.
-		selected_trace = trace_steps.map2(first, |steps, r| {
-			id = Decode.text(r, "shortest_trace_id")
-			wanted = if id.is_empty() { Decode.text(steps.first() ?? [], "trace_id") } else { id }
-			steps.keep_if(|s| Decode.text(s, "trace_id") == wanted)
-		})
+		selected_trace = trace_steps.map2(
+			first,
+			|steps, r| {
+				id = Decode.text(r, "shortest_trace_id")
+				wanted = if id.is_empty() {
+					Decode.text(steps.first() ?? [], "trace_id")
+				} else {
+					id
+				}
+				steps.keep_if(|s| Decode.text(s, "trace_id") == wanted)
+			},
+		)
 
 		frontier = depth.map2(run, DrawModel.frontier)
 		visible_edges = edges.map2(event.signal(), |rs, name| rs.keep_if(|r| name.is_empty() or Decode.text(r, "event_name") == name))
-		Html.div("suite-lenses", [
-			Html.p_s(run.map(ModelView.horizon), [Engine.class("banner info"), Engine.test_id("model-horizon")]),
-			Html.div("suite-panel", [
-				Chart.view("model-frontier", "Search frontier by depth", frontier, |_| []),
-				Html.p("Each depth stacks new states, revisited transitions, and self-loops from the bottom.", "muted"),
-			]),
-			ReportTable.named("Rules", [ModelView.col("name", "Rule"), ModelView.col("rule_kind", "Kind"), ModelView.col("verdict", "Verdict"), ModelView.col("hit_count", "Hits")], rules),
-			Engine.when(trace_steps.map(|rs| !rs.is_empty()), || Html.section("Shortest traces", "suite-panel", [
-				Html.h3("Shortest traces", ""),
-				SliceUi.pick(available, "shortest_trace_id", "name", "Rule witness", active),
-				ModelView.filmstrip(selected_trace),
-			]), || Engine.text("")),
-			Engine.when(edges.map(|rs| !rs.is_empty()), || Html.section("Small-world transitions", "suite-panel", [
-				Chart.view("model-graph", "Small-world transitions", edges.map(ModelView.graph), |name| [event.set(name)]),
-				SliceUi.pick(edges.map(|rs| [[("event_name", ""), ("label", "All transitions")]].concat(rs.map(|r| r.append(("label", Decode.text(r, "event_name")))))), "event_name", "label", "Transition", event),
-				ReportTable.named("Transition edges", [ModelView.col("from_label", "From"), ModelView.col("event_name", "Event"), ModelView.col("to_label", "To"), ModelView.col("transition_count", "Count")], visible_edges),
-			]), || Engine.text("")),
-			Engine.when(data.map(|d| !Decode.rows(d, "companion").is_empty()), || ModelView.companion(data), || Engine.text("")),
-			ReportTable.named("Event activity", [ModelView.col("event_name", "Event"), ModelView.col("times_enabled", "Enabled"), ModelView.col("times_taken", "Taken"), ModelView.col("self_loops", "Self-loops"), ModelView.col("times_disabled", "Disabled"), ModelView.col("rules_violated_json", "Rules violated"), ModelView.col("rules_reached_json", "Rules reached")], data.map(|d| Decode.rows(d, "events"))),
-		])
+		Engine.state(
+			"",
+			|lens| {
+				document = data.lift()
+				steps = trace_steps.lift()
+				graph_edges = edges.lift()
+				filtered_edges = visible_edges.lift()
+				options = available.lift()
+				trace = selected_trace.lift()
+				rule_rows = rules.lift()
+				shown = lens.signal().map2(
+					steps,
+					|current, rs| if current.is_empty() {
+						if rs.is_empty() {
+							"Search coverage"
+						} else {
+							"Witness trace"
+						}
+					} else {
+						current
+					},
+				)
+				lenses = ["Witness trace", "Search coverage", "Transitions"]
+				Html.div(
+					"suite-discipline",
+					[
+						SuiteLenses.bar(lenses, shown, lens, []),
+						Engine.switch(
+							shown,
+							lenses,
+							|view_name| match view_name {
+								"Witness trace" => Engine.when(
+									steps.map(|rs| !rs.is_empty()),
+									|| Html.section(
+										"Shortest recorded trace",
+										"suite-panel",
+										[
+											Html.h2_s(trace.map(|rs| "Shortest recorded trace (${(rs.len().max(1) - 1).to_str()} steps)"), []),
+											Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
+											SliceUi.pick(options, "shortest_trace_id", "name", "Rule witness", active),
+											ModelView.filmstrip(trace),
+										],
+									),
+									|| Html.p("No witness trace was recorded.", "muted"),
+								)
+								"Transitions" => Html.div(
+									"suite-lenses",
+									[
+										Engine.when(
+											graph_edges.map(|rs| !rs.is_empty()),
+											|| Html.section(
+												"Small-world transitions",
+												"suite-panel",
+												[
+													Chart.view("model-graph", "Small-world transitions", graph_edges.map(ModelView.graph), |name| [event.set(name)]),
+													SliceUi.pick(graph_edges.map(|rs| [[("event_name", ""), ("label", "All transitions")]].concat(rs.map(|r| r.append(("label", Decode.text(r, "event_name")))))), "event_name", "label", "Transition", event),
+													ReportTable.named("Transition edges", [ModelView.col("from_label", "From"), ModelView.col("event_name", "Event"), ModelView.col("to_label", "To"), ModelView.col("transition_count", "Count")], filtered_edges),
+												],
+											),
+											|| Engine.text(""),
+										),
+										Engine.when(document.map(|d| !Decode.rows(d, "companion").is_empty()), || ModelView.companion(document), || Engine.text("")),
+										ReportTable.named("Event activity", [ModelView.col("event_name", "Event"), ModelView.col("times_enabled", "Enabled"), ModelView.col("times_taken", "Taken"), ModelView.col("self_loops", "Self-loops"), ModelView.col("times_disabled", "Disabled"), ModelView.col("rules_violated_json", "Rules violated"), ModelView.col("rules_reached_json", "Rules reached")], document.map(|d| Decode.rows(d, "events"))),
+									],
+								)
+								_ => Html.div(
+									"suite-split-equal",
+									[
+										Html.div(
+											"suite-panel",
+											[
+												Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
+												Chart.view("model-frontier", "States found by depth", frontier.lift(), |_| []),
+											],
+										),
+										ReportTable.named("Rules checked", [ModelView.col("name", "Rule"), ModelView.col("rule_kind", "Kind"), ModelView.col("verdict", "Verdict"), ModelView.col("hit_count", "Hits")], rule_rows),
+									],
+								)
+							},
+						),
+					],
+				)
+			},
+		)
 	}
 
 	horizon : Decode.Row -> Str
@@ -62,44 +134,127 @@ ModelView := [].{
 	}
 
 	filmstrip : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
-	filmstrip = |steps| Engine.remount_on(steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state(0.U64, |cursor| {
-		rs = steps.lift()
-		chosen = rs.map2(cursor.signal(), |xs, i| xs.get(i) ?? [])
-		count = rs.map(|xs| xs.len())
-		left = Engine.Chord.plain("ArrowLeft")
-		right = Engine.Chord.plain("ArrowRight")
-		Html.div_attrs([
-			Engine.class("suite-filmstrip"),
-			Engine.attr("tabindex", "0"),
-			Html.aria_label("Trace steps. Use the left and right arrows to step."),
-			Engine.on_key({ keymap: Engine.const(Engine.Keymap.prevent([left, right])) }, cursor.set_value_by(count, |i, n, press|
-				if press.heard == left { if i == 0 { 0 } else { i - 1 } } else if i + 1 < n { i + 1 } else { i }
-			)),
-		], [
-			Html.div("toolbar", [
-				Html.action_button(Engine.const("Previous step"), cursor.signal().map(|i| i == 0), [], cursor.update(|i| if i == 0 { 0 } else { i - 1 })),
-				Html.p_s(cursor.signal().map2(count, |i, n| "Step ${(i + 1).to_str()} of ${n.to_str()}"), [Engine.class("muted")]),
-				Html.action_button(Engine.const("Next step"), cursor.signal().map2(count, |i, n| i + 1 >= n), [], cursor.update_by(count, |i, n| if i + 1 < n { i + 1 } else { i })),
-			]),
-			Html.div("suite-step-buttons", [
-				Engine.each(rs.map(|xs| xs.map_with_index(|r, i| (i, r))), |(i, _)| i.to_str(), |r| {
-					step = r.field(|(i, _)| i)
-					n = cursor.signal().lift_row()
-					Html.button_s(r.field(|(i, entry)| if i == 0 { "Init" } else { "${i.to_str()} · ${Decode.text(entry, "event_name")}" }), [
-						Engine.class_s(step.map2(n, |i, active| if i == active { "chip active" } else { "chip" })),
-					], cursor.lift_row().update_by(step, |_, i| i))
-				}),
-			]),
-			Html.div("suite-twin", [
-				ModelView.state_change(chosen),
-				Html.section("Possible events", "suite-panel", [
-					ModelView.event_list("Enabled", chosen, "enabled_events_json"),
-					ModelView.event_list("Disabled", chosen, "disabled_events_json"),
-					ModelView.event_list("Rules triggered", chosen, "rules_triggered_json"),
-				]),
-			]),
-		])
-	}))
+	filmstrip = |steps| Engine.remount_on(
+		steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")),
+		|| Engine.state(
+			0.U64,
+			|cursor| {
+				rs = steps.lift()
+				chosen = rs.map2(cursor.signal(), |xs, i| xs.get(i) ?? [])
+				count = rs.map(|xs| xs.len())
+				left = Engine.Chord.plain("ArrowLeft")
+				right = Engine.Chord.plain("ArrowRight")
+				Html.div_attrs(
+					[
+						Engine.class("suite-filmstrip"),
+						Engine.attr("tabindex", "0"),
+						Html.aria_label("Trace steps. Use the left and right arrows to step."),
+						Engine.on_key(
+							{ keymap: Engine.const(Engine.Keymap.prevent([left, right])) },
+							cursor.set_value_by(
+								count,
+								|i, n, press|
+									if press.heard == left {
+										if i == 0 {
+											0
+										} else {
+											i - 1
+										}
+									} else if i + 1 < n {
+										i + 1
+									} else {
+										i
+									},
+							),
+						),
+					],
+					[
+						Html.div(
+							"toolbar",
+							[
+								Html.action_button(
+									Engine.const("Previous step"),
+									cursor.signal().map(|i| i == 0),
+									[],
+									cursor.update(
+										|i| if i == 0 {
+											0
+										} else {
+											i - 1
+										},
+									),
+								),
+								Html.p_s(cursor.signal().map2(count, |i, n| "Step ${(i + 1).to_str()} of ${n.to_str()}"), [Engine.class("muted")]),
+								Html.action_button(
+									Engine.const("Next step"),
+									cursor.signal().map2(count, |i, n| i + 1 >= n),
+									[],
+									cursor.update_by(
+										count,
+										|i, n| if i + 1 < n {
+											i + 1
+										} else {
+											i
+										},
+									),
+								),
+							],
+						),
+						Html.div(
+							"suite-step-buttons suite-trace-cards",
+							[
+								Engine.each(
+									rs.map(|xs| xs.map_with_index(|r, i| (i, r))),
+									|(i, _)| i.to_str(),
+									|r| {
+										step = r.field(|(i, _)| i)
+										n = cursor.signal().lift_row()
+										Html.button_s(
+											r.field(
+												|(i, entry)| if i == 0 {
+													"Start"
+												} else {
+													"Step ${i.to_str()} · ${Decode.text(entry, "event_name")}"
+												},
+											),
+											[
+												Engine.class_s(
+													step.map2(
+														n,
+														|i, active| if i == active {
+															"chip active"
+														} else {
+															"chip"
+														},
+													),
+												),
+											],
+											cursor.lift_row().update_by(step, |_, i| i),
+										)
+									},
+								),
+							],
+						),
+						Html.div(
+							"suite-twin",
+							[
+								ModelView.state_change(chosen),
+								Html.section(
+									"Possible events",
+									"suite-panel",
+									[
+										ModelView.event_list("Enabled", chosen, "enabled_events_json"),
+										ModelView.event_list("Disabled", chosen, "disabled_events_json"),
+										ModelView.event_list("Rules triggered", chosen, "rules_triggered_json"),
+									],
+								),
+							],
+						),
+					],
+				)
+			},
+		),
+	)
 
 	Change : { field : Str, before : Str, after : Str }
 
