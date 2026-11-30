@@ -126,6 +126,9 @@ fields changed at each step.
 
 [source,roc]
 ----
+import star.Model
+import star.Star
+
 search_target = Model.explore_target({
     name: "queue-search",
     machine,
@@ -133,9 +136,13 @@ search_target = Model.explore_target({
     show_state: |state| Str.inspect(state),
     show_event: |event| Str.inspect(event),
     state_fields: |state| [{ key: "items", value: Str.inspect(state.items) }],
+    paired_target_name: "queue-walk",
 })
 
-target = Star.suite([search_target, fuzz_target])
+target = Star.suite([
+    search_target,
+    Model.walk_target({ name: "queue-walk", machine, examples: [] }),
+])
 ----
 
 Build the application and run `TARGET suite --only=model --db=model.sqlite`.
@@ -143,8 +150,9 @@ Open it with `TARGET serve model.sqlite`. Check whether the search was
 `Exhausted` or `Bounded` before interpreting an unreached goal. A goal
 unreached after exhaustion is unreachable in this model. A bounded search
 can still reach it at a greater depth.
+The report links the two targets when the run also includes `queue-walk`.
 
-=== Grade a test you already have
+== Grade a test you already have
 
 `Model.apply` takes a path of events as given, without asking `enabled`
 whether each is enabled, and reports the goals it never reached. Give it the
