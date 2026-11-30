@@ -96,12 +96,13 @@ SuiteApp := [].{
 							"suite" => SuiteView.view(document, token)
 							"bench" => BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus)
 							"fuzz" => FuzzView.view(document, token, cells.active)
-							"model" => ModelView.view(document, cells.active)
+							"model" => ModelView.view(document, cells.active, cells.secondary)
 							"solve" => SolveView.view(document, cells.active, cells.secondary)
 							_ => ProfileView.view(document, token, cells.active, cells.secondary, cells.focus)
 						}
 						Html.div("suite-document", [
 							Engine.when(target_header.map(|r| !r.is_empty()), || SuiteApp.header(target_header), || Engine.text("")),
+							Engine.when(target_header.map(|r| !r.is_empty()), || Engine.each(document.map(|d| Decode.rows(d, "notes")), |r| Decode.text(r, "note_id"), |r| Html.p_s(r.field(|note| Decode.text(note, "message")), [Engine.class_s(r.field(|note| if Decode.text(note, "severity") == "info" { "banner info" } else { "banner warn" }))])), || Engine.text("")),
 							detail,
 						])
 					})

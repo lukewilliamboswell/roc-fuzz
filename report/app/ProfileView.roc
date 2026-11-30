@@ -2,6 +2,7 @@ import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Chart
 import Decode
+import Fmt
 import DrawFlame
 import ReportTable
 import SliceUi
@@ -13,31 +14,51 @@ ProfileView := [].{
 
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |data, token, input, source, focus| {
-		items = data.map(|d| Decode.rows(d, "inputs"))
-		selection = SliceUi.selected(items, "input_id", input)
-		sources = data.map(|d| Decode.rows(d, "sources"))
+	view = |data, token_, input, source, focus| Engine.state(ProfileView.blank_brush, |brush| {
+		document = data.lift()
+		token = token_.lift()
+		items = document.map(|d| Decode.rows(d, "inputs"))
+		visible = items.map2(brush.signal(), |rows, selected| match selected.filter {
+			All => rows
+			Brushed(ids) => rows.keep_if(|r| ids.contains(Decode.text(r, "input_id")))
+		})
+		selection = SliceUi.selected(visible, "input_id", input)
+		sources = document.map(|d| Decode.rows(d, "sources"))
 		snapshot = SliceUi.selected(sources, "source_id", source).map(|r| Decode.text(r, "source_id"))
-		functions = data.map(ProfileView.app_functions)
+		functions = document.map(ProfileView.app_functions)
+		focused = functions.map2(focus.signal(), |rows, name| rows.find_first(|r| !name.is_empty() and Decode.text(r, "name") == name) ?? [])
+		location = sources.map2(focused, |rows, r| {
+			module_ = Decode.text(r, "module")
+			match rows.find_first(|s| !module_.is_empty() and Decode.text(s, "module") == module_) {
+				Ok(src) => { id: Decode.text(src, "source_id"), line: Decode.uint(r, "line") }
+				Err(_) => { id: "", line: 0 }
+			}
+		})
 		Html.div("suite-lenses", [
 			Engine.state("Cost per byte", |lens| {
 				geometry = items.lift().map2(lens.signal(), ProfileView.scatter)
 				Html.section("Input cost", "suite-panel", [
 					Html.div("toolbar", ["Cost per byte", "Log–log", "Linear"].map(|name| Html.button(name, [Engine.class_s(lens.signal().map(|mode| if mode == name { "chip active" } else { "chip" }))], lens.update(|_| name)))),
-					Chart.view("profile-inputs", "Input cost by size", geometry, |id| [input.set(id)]),
+					ProfileView.input_chart(geometry, brush.lift(), input),
 					Html.p("● Accepted corpus · ■ Example · ◆ Worst-case witness · ○ Rejected corpus", "muted"),
 				])
 			}),
 			Html.div("suite-panel", [
-				SliceUi.pick(items, "input_id", "name", "Input", input),
+				Html.p_s(items.map2(visible, |all, filtered| if all.len() == filtered.len() {
+					"${all.len().to_str()} saved inputs"
+				} else {
+					"${filtered.len().to_str()} of ${all.len().to_str()} inputs selected"
+				}), [Engine.class("muted")]),
+				Engine.when(brush.signal().map(|r| r.filter != All), || Html.button("Clear input selection", [], brush.update(|_| ProfileView.blank_brush)), || Engine.text("")),
+				SliceUi.pick(visible, "input_id", "name", "Input", input),
 				SliceUi.detail("Selected input", selection, [ProfileView.col("name", "Name"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("ns_iqr", "Middle 50% width (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")]),
 				WitnessView.view(token, selection.map(|r| Decode.text(r, "witness_id"))),
 			]),
-			Engine.when(data.map(|d| !Decode.rows(d, "weights").is_empty()), || Engine.state("cpu", |series| Html.section("Profile stacks", "suite-panel", [
+			Engine.when(document.map(|d| !Decode.rows(d, "weights").is_empty()), || Engine.state("cpu", |series| Html.section("Profile stacks", "suite-panel", [
 				Html.div("toolbar", [
-					Html.select(Engine.const("Profile series"), series.signal(), data.lift().map(ProfileView.series_keys), { key: |s| s, label: |s| s.replace_each("_", " ") }, [], series.set_value(|held, change| match change { Chose(s) => s, NotOffered => held })),
+					Html.select(Engine.const("Profile series"), series.signal(), document.lift().map(ProfileView.series_keys), { key: |s| s, label: |s| s.replace_each("_", " ") }, [], series.set_value(|held, change| match change { Chose(s) => s, NotOffered => held })),
 				]),
-				DrawFlame.graph(data.lift(), series.signal(), focus),
+				DrawFlame.graph(document.lift(), series.signal(), focus),
 			])), || Engine.text("")),
 			Engine.when(functions.map(|rs| !rs.is_empty()), || Html.div("suite-panel", [
 				SliceUi.pick(functions, "name", "name", "Highlight function", focus),
@@ -45,10 +66,88 @@ ProfileView := [].{
 			]), || Engine.text("")),
 			Engine.when(sources.map(|rs| !rs.is_empty()), || Html.div("suite-panel", [
 				SliceUi.pick(sources, "source_id", "path", "Source file", source),
-				SourceView.view(token, snapshot, data.map(|d| Decode.rows(d, "lines"))),
+				Engine.watch_changes(location, |_| [Engine.again({})], Engine.react(|loc, _| if loc.id.is_empty() { [] } else { [source.set(loc.id)] })),
+				SourceView.view(token, snapshot, document.map(|d| Decode.rows(d, "lines")), location.map2(snapshot, |loc, id| if loc.id == id { loc.line } else { 0 })),
 			]), || Engine.text("")),
-			ReportTable.named("Saved inputs", [ProfileView.col("name", "Input"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")], items),
+			ReportTable.named("Saved inputs", [ProfileView.col("name", "Input"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")], visible),
 		])
+	})
+
+	Position : { x : U64, y : U64 }
+	Brush : { drag : [Idle, Dragging(ProfileView.Position, ProfileView.Position)], filter : [All, Brushed(Set(Str))], hover : Str }
+
+	blank_brush : ProfileView.Brush
+	blank_brush = { drag: Idle, filter: All, hover: "" }
+
+	position : Engine.Pointer -> Try(ProfileView.Position, [Outside])
+	position = |pointer| match pointer.at {
+		In({ x, y, .. }) => Ok({ x: x.to_u64(), y: y.to_u64() })
+		Outside => Err(Outside)
+	}
+
+	between : U64, U64, U64 -> Bool
+	between = |n, a, b| n >= a.min(b) and n <= a.max(b)
+
+	box_style : ProfileView.Brush -> Str
+	box_style = |gesture| match gesture.drag {
+		Idle => "display:none"
+		Dragging(a, b) => {
+			percent = |n| Fmt.fixed(n.to_f64() / 100, 2)
+			"left:${percent(a.x.min(b.x))}%;top:${percent(a.y.min(b.y))}%;width:${percent(a.x.max(b.x) - a.x.min(b.x))}%;height:${percent(a.y.max(b.y) - a.y.min(b.y))}%"
+		}
+	}
+
+	input_chart : Signal(ctx, Chart.Layout), Engine.State(ctx, ProfileView.Brush), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	input_chart = |geometry, brush, active| Engine.derive(geometry, |layout| {
+		state = brush.lift()
+		held = state.signal()
+		Html.div("suite-chart", [
+			Html.h3("Input cost by size", ""),
+			Html.div_attrs([
+				Engine.class("suite-brush-zone"),
+				Html.zone("profile-inputs"),
+				Html.on_pointer_down_capture(state.set_value(|b, pointer| match ProfileView.position(pointer) { Ok(at) => { ..b, drag: Dragging(at, at) }, Err(_) => b })),
+				Html.on_pointer_move_paced(state.set_value_by(layout, |b, geometry_, pointer| {
+					hover = (Chart.at(geometry_, pointer).map_ok(|hit| hit.label)) ?? ""
+					next = match (b.drag, ProfileView.position(pointer)) {
+						(Dragging(start, _), Ok(at)) => Dragging(start, at)
+						_ => b.drag
+					}
+					{ ..b, hover, drag: next }
+				})),
+				Html.on_pointer_up(
+					Engine.handle_by(layout.map2(held, |g, b| (g, b)), |(g, b), pointer| match (b.drag, ProfileView.position(pointer)) {
+						(Dragging(a, _), Ok(end)) => if !ProfileView.was_drag(a, end) {
+							match Chart.at(g, pointer) { Ok(hit) => [active.set(hit.id)], Err(_) => [] }
+						} else {
+							[]
+						}
+						_ => []
+					}).also(state.set_value_by(layout, ProfileView.released)),
+				),
+				Html.on_pointer_cancel(state.update(|b| { ..b, drag: Idle, hover: "" })),
+				Engine.on("pointerleave", state.update(|b| { ..b, hover: "" })),
+			], [
+				Html.unsafe_html("div", [], layout.map(|l| l.svg)),
+				Html.div_attrs([Engine.class("suite-brush-region"), Engine.attr_s("style", held.map(ProfileView.box_style))], []),
+			]),
+			Html.p_s(held.map(|b| b.hover), [Engine.class("suite-tooltip muted")]),
+		])
+	})
+
+	was_drag : ProfileView.Position, ProfileView.Position -> Bool
+	was_drag = |a, b| (a.x.max(b.x) - a.x.min(b.x)) > 250 or (a.y.max(b.y) - a.y.min(b.y)) > 250
+
+	released : ProfileView.Brush, Chart.Layout, Engine.Pointer -> ProfileView.Brush
+	released = |brush, layout, pointer| match (brush.drag, ProfileView.position(pointer)) {
+		(Dragging(a, _), Ok(end)) => if ProfileView.was_drag(a, end) {
+			ids = layout.hits.fold(Set.empty(), |xs, hit| if ProfileView.between(hit.x, a.x, end.x) and ProfileView.between(hit.y, a.y, end.y) { xs.insert(hit.id) } else { xs })
+			{ ..brush, drag: Idle, filter: Brushed(ids) }
+		} else {
+			{ ..brush, drag: Idle, filter: All }
+		}
+		_ => { ..brush, drag: Idle }
 	}
 
 	series_keys : Decode.Slice -> List(Str)

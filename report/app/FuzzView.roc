@@ -1,6 +1,9 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Chart
+import DrawFuzz
+import Fmt
+import pf.Clipboard
 import WitnessView
 import Decode
 import SliceUi
@@ -16,12 +19,23 @@ FuzzView := [].{
 		goals = data.map(|d| Decode.rows(d, "goals"))
 		frontier = data.map(|d| Decode.rows(d, "frontier"))
 		findings = data.map(|d| Decode.rows(d, "findings"))
+		regions = data.map(|d| Decode.rows(d, "regions"))
+		selected = findings.map2(witness.signal(), |rs, id| rs.find_first(|r| FuzzView.finding_witness(r) == id) ?? (rs.first() ?? []))
+		shown = witness.signal().map2(selected, |id, finding| if id.is_empty() { FuzzView.finding_witness(finding) } else { id })
+		target = data.map(|d| Decode.text(Decode.first(d, "target"), "name"))
 		Html.div("suite-lenses", [
-			Engine.when(findings.map(|rs| !rs.is_empty()), || ReportTable.named("Findings", [FuzzView.col("finding_kind", "Finding"), FuzzView.col("message", "Message"), FuzzView.col("original_bytes", "Original bytes"), FuzzView.col("minimized_bytes", "Minimized bytes"), FuzzView.col("breadcrumbs_json", "Breadcrumbs"), FuzzView.col("trace_complete", "Complete trace")], findings), || Engine.text("")),
+			Engine.when(findings.map(|rs| !rs.is_empty()), || Html.section("Findings", "suite-panel", [
+				Html.h2("Findings", ""),
+				Html.p_s(selected.map(|r| "${Decode.text(r, "finding_kind")} · ${Decode.text(r, "message")}"), [Engine.class("banner warn")]),
+				SliceUi.pick(findings.map(|rs| rs.map(|r| r.append(("saved_witness", FuzzView.finding_witness(r))))), "saved_witness", "message", "Finding evidence", witness),
+				SliceUi.detail("Evidence and shrinking", selected, [FuzzView.col("original_bytes", "Original bytes"), FuzzView.col("minimized_bytes", "Minimized bytes"), FuzzView.col("shrink_steps", "Shrink steps"), FuzzView.col("shrink_duration_ms", "Shrink time (ms)"), FuzzView.col("input_captured", "Input captured"), FuzzView.col("trace_complete", "Complete trace"), FuzzView.col("dropped_trace_events", "Dropped trace events")]),
+				Engine.when(selected.map(|r| !["", "[]"].contains(Decode.text(r, "breadcrumbs_json"))), || Html.pre_s(selected.map(|r| Decode.text(r, "breadcrumbs_json")), [Engine.class("suite-source")]), || Engine.text("")),
+			]), || Engine.text("")),
 			Engine.when(progress.map(|rs| !rs.is_empty()), || Html.section("Exploration", "suite-panel", [
 				Chart.view("fuzz-discovery", "Coverage discovery", progress.map(|rs| Chart.layout("fuzz-discovery", "Elapsed ms", "Coverage edges", Linear, Lines, SliceUi.series(rs, "elapsed_ms", "", "tick_idx", [("cov_edges", "edges")]))), |_| []),
 				Chart.view("fuzz-rejects", "Accepted and rejected inputs", progress.map(|rs| Chart.layout("fuzz-rejects", "Elapsed ms", "Inputs", Linear, Lines, SliceUi.series(rs, "elapsed_ms", "", "tick_idx", [("accepted", "accepted"), ("decode_rejected", "decode rejected"), ("property_rejected", "property rejected")]))), |_| []),
-				Html.p("● Accepted · ■ Rejected at decode · ◆ Rejected by property", "muted"),
+				Chart.view("fuzz-throughput", "Throughput by outcome", progress.map(DrawFuzz.rejections), |_| []),
+				Html.p("Throughput ribbon from top to bottom. Accepted, rejected at decode, rejected by property, and unclassified.", "muted"),
 				Engine.when(progress.map(|rs| Decode.text(rs.last() ?? [], "accepted") == "0"), || Html.p("No accepted inputs reached the property during this run.", "banner warn"), || Engine.text("")),
 			]), || Engine.text("")),
 			Engine.when(goals.map(|rs| !rs.is_empty()), || Html.div("suite-panel", [
@@ -32,13 +46,45 @@ FuzzView := [].{
 				Chart.view("fuzz-frontier", "Cost frontier", frontier.map(|rs| Chart.layout("fuzz-frontier", "Input size in bytes", "Cost", Linear, Lines, SliceUi.series(rs, "size_class_bytes", "witness_id", "metric", [("typical_median", "typical"), ("worst_value", "worst"), ("budget_limit", "budget")]))), |id| [witness.set(id)]),
 				Html.p("● Typical median · ■ Worst observed · ◆ Budget ceiling", "muted"),
 			]), || Engine.text("")),
-			WitnessView.view(token, witness.signal()),
+			Engine.when(shown.map(|n| !n.is_empty()), || Html.div("suite-panel", [
+				WitnessView.view(token, shown),
+				FuzzView.commands(shown, target),
+			]), || Engine.text("")),
 			ReportTable.named("Declared examples", [FuzzView.col("name", "Example"), FuzzView.col("outcome", "Outcome"), FuzzView.col("duration_ms", "Run time (ms)"), FuzzView.col("trace_rules_passed", "Trace rules passed")], data.map(|d| Decode.rows(d, "examples"))),
+			Engine.when(regions.map(|rs| !rs.is_empty()), || Html.section("Allocation baselines", "suite-panel", [
+				Html.h3("Peak live bytes and baselines", ""),
+				Engine.each(regions.map(|rs| rs.take_first(30)), |r| Decode.text(r, "region_id"), |r| Html.unsafe_html("div", [], r.field(DrawFuzz.region))),
+			]), || Engine.text("")),
 			ReportTable.named("Region budgets", [FuzzView.col("name", "Region"), FuzzView.col("scope_kind", "Scope"), FuzzView.col("requested_bytes", "Requested bytes"), FuzzView.col("baseline_requested_bytes", "Baseline bytes"), FuzzView.col("baseline_status", "Baseline status")], data.map(|d| Decode.rows(d, "regions"))),
 			ReportTable.named("Trace events", [FuzzView.col("seq", "Step"), FuzzView.col("event_kind", "Kind"), FuzzView.col("region_name", "Region"), FuzzView.col("name", "Event")], data.map(|d| Decode.rows(d, "trace_events"))),
 			ReportTable.named("Trace rules", [FuzzView.col("region_name", "Region"), FuzzView.col("rule_kind", "Rule"), FuzzView.col("arg_a", "Event"), FuzzView.col("passed", "Passed")], data.map(|d| Decode.rows(d, "trace_rules"))),
 		])
 	}
+
+	finding_witness : Decode.Row -> Str
+	finding_witness = |r| {
+		minimized = Decode.text(r, "minimized_witness_id")
+		if minimized.is_empty() { Decode.text(r, "witness_id") } else { minimized }
+	}
+
+	commands : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
+	commands = |witness, target| Engine.state(Engine.outbox({}), |copied| {
+		steps = witness.lift().map2(target.lift(), |id, name| {
+			input = "witness-${id}.bin"
+			selector = if name.is_empty() { "" } else { " --target='${name.replace_each("'", "'\"'\"'")}'" }
+			{
+				replay: "TARGET replay ${input}${selector}",
+				minimize: "TARGET minimize ${input} minimized.bin${selector}",
+				retain: "TARGET retain ${input} --name=${input} --output=retained${selector}",
+			}
+		})
+		Html.div("toolbar", [
+			Html.button("Copy replay command", [], copied.update_by(steps, |box, cmd| box.post(cmd.replay))),
+			Html.button("Copy minimize command", [], copied.update_by(steps, |box, cmd| box.post(cmd.minimize))),
+			Html.button("Copy retain command", [], copied.update_by(steps, |box, cmd| box.post(cmd.retain))),
+			Engine.on_post(copied.signal(), |command| [Clipboard.text(command)], Engine.ignore({})),
+		])
+	})
 
 	goal_layout : List(Decode.Row) -> Chart.Layout
 	goal_layout = |goals| {

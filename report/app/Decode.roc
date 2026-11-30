@@ -58,6 +58,12 @@ Decode := [].{
 		Ok({ value: xs.append(v.value), at: v.at })
 	})
 
+	list_text : Str -> List(Str)
+	list_text = |json| (Decode.values(json.to_utf8(), 0).map_ok(|r| r.value)) ?? []
+
+	object_text : Str -> Decode.Row
+	object_text = |json| (Decode.read_row(json.to_utf8(), 0).map_ok(|r| r.value)) ?? []
+
 	sql : Str -> Try(Decode.Sql, Str)
 	sql = |body| {
 		blank : Decode.Sql

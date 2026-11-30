@@ -25,7 +25,9 @@ import SqlView
 import Api
 import SliceUi
 import ModelView
+import DrawModel
 import FuzzView
+import DrawFuzz
 import WitnessView
 import SolveView
 import ProfileView

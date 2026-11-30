@@ -1,5 +1,7 @@
 import pf.Engine exposing [Elem, Signal]
 import pf.Html
+import pf.Clipboard
+import Draw
 import Chart
 import Decode
 import Fmt
@@ -21,11 +23,18 @@ SolveView := [].{
 		}))
 		solution = SliceUi.selected(solutions, "solution_index", active_solution)
 		vars = all_vars.map2(solution, |rs, selected| rs.keep_if(|r| Decode.text(r, "solution_index") == Decode.text(selected, "solution_index")))
-		formulas = SliceUi.selected_rows(data, claim, "eval_nodes", "claim_id")
+		formulas = SliceUi.selected_rows(data, claim, "eval_nodes", "claim_id").map2(solution, |nodes, current| {
+			id = Decode.text(current, "solution_index")
+			nodes.keep_if(|r| {
+				index = Decode.text(r, "solution_index")
+				if id.is_empty() { index.is_empty() or index == "0" } else { index == id }
+			})
+		})
 		ops = SliceUi.selected_rows(data, claim, "blast_ops", "claim_id")
 		Html.div("suite-lenses", [
 			Engine.when(claims.map(|rs| rs.len() > 1), || Html.div("suite-panel", [
-				SliceUi.plot({ uid: "solve-portfolio", title: "Proof portfolio", x: "clauses", y: "conflicts", x_label: "Clauses", y_label: "Conflicts", id: "claim_id", label: "name", style: Dots, scale: Log10 }, claims, |id| [active.set(id)]),
+				Chart.view("solve-portfolio", "Proof portfolio", claims.map(SolveView.portfolio), |id| [active.set(id)]),
+				Html.p("● Proved · ■ Found · ◆ Refuted or undefined · ▲ Budget exhausted · ○ Other", "muted"),
 				SliceUi.pick(claims, "claim_id", "name", "Claim", active),
 			]), || Engine.text("")),
 			Engine.when(claim.map(|c| !Decode.text(c, "verdict").is_empty()), || Html.div("suite-panel", [
@@ -35,7 +44,7 @@ SolveView := [].{
 				Html.unsafe_html("div", [], claim.map(SolveView.budget)),
 				SliceUi.detail("Solver effort", claim, [
 					SolveView.col("clauses", "Clauses"), SolveView.col("input_bits", "Input bits"), SolveView.col("solver_variables", "Solver variables"), SolveView.col("decisions", "Decisions"),
-					SolveView.col("propagations", "Propagations"), SolveView.col("restarts", "Restarts"), SolveView.col("wall_ns", "Wall time (ns)"),
+					SolveView.col("propagations", "Propagations"), SolveView.col("restarts", "Restarts"), SolveView.col("wall_ns", "Wall time (ns)"), SolveView.col("assumptions_json", "Assumptions"),
 				]),
 			]), || Html.p("No claim result recorded.", "muted")),
 			Engine.when(vars.map(|rs| !rs.is_empty()), || Html.section("Concrete assignment", "suite-panel", [
@@ -48,13 +57,79 @@ SolveView := [].{
 						Html.unsafe_html("div", [], row.map(SolveView.bit_tape)),
 					])
 				}),
+				SolveView.copy_assignment(vars, claim),
 			]), || Engine.text("")),
 			Engine.when(formulas.map(|ns| !ns.is_empty()), || Html.section("Concrete expression", "suite-panel", [
 				Html.h3("Concrete expression", ""),
 				Html.unsafe_html("div", [], formulas.map(SolveView.tree)),
 			]), || Engine.text("")),
-			Engine.when(ops.map(|rs| !rs.is_empty()), || ReportTable.named("Bit-blast clause costs", [SolveView.col("op_name", "Operator"), SolveView.col("width_bits", "Width"), SolveView.col("op_count", "Uses"), SolveView.col("clauses_added", "Clauses")], ops), || Engine.text("")),
+			Engine.when(ops.map(|rs| !rs.is_empty()), || Html.section("Bit-blast clause costs", "suite-panel", [
+				Engine.each(ops.map(|rows| rows.take_first(12)), |r| "${Decode.text(r, "op_name")}:${Decode.text(r, "width_bits")}", |r| {
+					Html.unsafe_html("div", [], r.field(|row| row).map2(claim.lift_row(), SolveView.operator))
+				}),
+				ReportTable.named("Clauses by operator", [SolveView.col("op_name", "Operator"), SolveView.col("width_bits", "Width"), SolveView.col("op_count", "Uses"), SolveView.col("clauses_added", "Clauses")], ops),
+			]), || Engine.text("")),
 		])
+	}
+
+	portfolio : List(Decode.Row) -> Chart.Layout
+	portfolio = |claims| {
+		coords = claims.map(|r| {
+			verdict_ = Decode.text(r, "verdict")
+			kind = match verdict_ {
+				"Proved" => 0
+				"Found" => 1
+				"Listed" => 1
+				"Refuted" => 2
+				"Crashes" => 2
+				"GaveUp" => 3
+				_ => 4
+			}
+			{
+				x: (Decode.number(r, "clauses") ?? 0).max(1),
+				y: (Decode.number(r, "conflicts") ?? 0).max(1),
+				label: "${Decode.text(r, "name")} · ${verdict_} · ${Decode.text(r, "clauses")} clauses · ${Decode.text(r, "conflicts")} conflicts",
+				id: Decode.text(r, "claim_id"),
+				series: kind,
+			}
+		})
+		Chart.layout("solve-portfolio", "Clauses, floor 1", "Conflicts, floor 1", Log10, Dots, coords)
+	}
+
+	operator : Decode.Row, Decode.Row -> Str
+	operator = |op, claim| {
+		count = Decode.uint(op, "clauses_added")
+		clauses = Decode.uint(claim, "clauses").max(1)
+		share = count.to_f64() / clauses.to_f64()
+		text = "${Decode.text(op, "op_name")} · ${Decode.text(op, "width_bits")} bits · ${Fmt.grouped(count)} clauses"
+		"<svg class=\"suite-meter\" viewBox=\"0 0 360 36\" role=\"img\" aria-label=\"${Fmt.xml(text)}\"><text x=\"0\" y=\"12\" fill=\"var(--ink)\">${Fmt.xml(text)}</text><rect x=\"0\" y=\"19\" width=\"360\" height=\"10\" fill=\"var(--line)\"/><rect x=\"0\" y=\"19\" width=\"${Draw.px(share.min(1) * 360)}\" height=\"10\" fill=\"var(--c0)\"/></svg>"
+	}
+
+	copy_assignment : Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row) -> Elem(ctx)
+	copy_assignment = |vars, claim| {
+		snippet = vars.map2(claim, |rows, proof| {
+			title = Decode.text(proof, "name").replace_each("\n", " ").replace_each("\r", " ")
+			entries = rows.map_with_index(|r, i| {
+				label = Decode.text(r, "name").replace_each("\n", " ").replace_each("\r", " ")
+				name = "input_${(i + 1).to_str()}"
+				value = Decode.uint(r, "value_u64")
+				text = if Decode.text(r, "sort") == "flag" {
+					if value == 0 { "Bool.False" } else { "Bool.True" }
+				} else {
+					"${value.to_str()}.U64"
+				}
+				{ name, definition: "    ${name} = ${text} # ${label}" }
+			})
+			params = Str.join_with(entries.map(|e| e.name), ", ")
+			"# ${title}\nexpect {\n${Str.join_with(entries.map(|e| e.definition), "\n")}\n    claim_under_test(${params})\n}"
+		})
+		Engine.state(Engine.outbox({}), |store|
+			Html.div("toolbar", [
+				Html.button("Copy expect template", [], store.update_by(snippet.lift(), |box, text| box.post(text))),
+				Html.p("Replace claim_under_test with your predicate.", "muted"),
+				Engine.on_post(store.signal(), |text| [Clipboard.text(text)], Engine.ignore({})),
+			]),
+		)
 	}
 
 	verdict : Decode.Row -> Str
@@ -147,17 +222,34 @@ SolveView := [].{
 
 	tree : List(Decode.Row) -> Str
 	tree = |nodes| {
-		# The database may contain a DAG or an incomplete evaluation. Keep
-		# the stored parent links visible even if the evaluator stopped early.
-		rows = nodes.map(|r| {
-			id = Decode.text(r, "node_id")
-			parent = Decode.text(r, "parent_node_id")
-			context = if parent.is_empty() { "" } else { "<span class=\"muted\">↳ ${Fmt.xml(parent)}</span> " }
-			fault = if Decode.text(r, "is_fault_origin") == "1" { " · Fault origin" } else { "" }
-			status = if Decode.text(r, "defined") == "0" { "Undefined" } else if Decode.text(r, "claim_holds") == "1" { "True" } else if Decode.text(r, "claim_holds") == "0" { "False" } else { Decode.text(r, "value_u64") }
-			"<li>${context}<code>${Fmt.xml(id)}</code> ${Fmt.xml(Decode.text(r, "label"))} <strong>${Fmt.xml(status)}${fault}</strong></li>"
+		ids = Set.from_list(nodes.map(|r| Decode.text(r, "node_id")))
+		groups = nodes.fold(Dict.empty(), |map, row| {
+			parent = Decode.text(row, "parent_node_id")
+			key = if ids.contains(parent) { parent } else { "" }
+			map.insert(key, (map.get(key) ?? []).append(row))
 		})
-		"<ol class=\"suite-expression\">${Str.join_with(rows, "")}</ol>"
+		roots = groups.get("") ?? []
+		"<ul class=\"suite-expression\">${Str.join_with(roots.map(|r| SolveView.expression(r, groups, 0)), "")}</ul>"
+	}
+
+	expression : Decode.Row, Dict(Str, List(Decode.Row)), U64 -> Str
+	expression = |node, groups, depth| {
+		id = Decode.text(node, "node_id")
+		name = Fmt.xml(Decode.text(node, "label"))
+		is_fault = Decode.text(node, "is_fault_origin") == "1"
+		undefined = Decode.text(node, "defined") == "0"
+		status = if undefined { "Undefined" } else if Decode.text(node, "claim_holds") == "1" { "True" } else if Decode.text(node, "claim_holds") == "0" { "False" } else { Fmt.xml(Decode.text(node, "value_u64")) }
+		badge = if is_fault { " <strong class=\"suite-removed\">Fault origin</strong>" } else { "" }
+		label = "${name} <span class=\"mono\">${status}</span>${badge}"
+		children = groups.get(id) ?? []
+		if depth >= 64 {
+			"<li>${label} · more operands in SQL</li>"
+		} else if children.is_empty() {
+			"<li>${label}</li>"
+		} else {
+			expanded = if undefined or depth < 2 { " open" } else { "" }
+			"<li><details${expanded}><summary>${label}</summary><ul>${Str.join_with(children.map(|r| SolveView.expression(r, groups, depth + 1)), "")}</ul></details></li>"
+		}
 	}
 
 	expect SolveView.hex(0, 32) == "0x00000000"

@@ -10,7 +10,13 @@ SliceUi := [].{
 	pick : Signal(ctx, List(Decode.Row)), Str, Str, Str, Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	pick = |items, key, label, name, chosen| {
-		choices = items.map(|rs| rs.map(|r| (Decode.text(r, key), Decode.text(r, label))))
+		choices = items.map(|rs| {
+			unique = rs.fold({ seen: Set.empty(), out: [] }, |held, r| {
+				id = Decode.text(r, key)
+				if held.seen.contains(id) { held } else { { seen: held.seen.insert(id), out: held.out.append((id, Decode.text(r, label))) } }
+			})
+			unique.out
+		})
 		value = choices.map2(chosen.signal(), |rs, id| {
 			rs.find_first(|(k, _)| k == id) ?? (rs.first() ?? ("", ""))
 		})
