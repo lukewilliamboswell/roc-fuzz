@@ -61,12 +61,18 @@ ProfileView := [].{
 				WitnessView.view(token, selection.map(|r| Decode.text(r, "witness_id"))),
 			]),
 			ProbeView.profile(token, target, probe_inputs, probe.lift()),
-			Engine.when(document.map(|d| !Decode.rows(d, "weights").is_empty()), || Engine.state("cpu", |series| Html.section("Profile stacks", "suite-panel", [
-				Html.div("toolbar", [
-					Html.select(Engine.const("Profile series"), series.signal(), document.lift().map(ProfileView.series_keys), { key: |s| s, label: |s| s.replace_each("_", " ") }, [], series.set_value(|held, change| match change { Chose(s) => s, NotOffered => held })),
-				]),
-				DrawFlame.graph(document.lift(), series.signal(), focus),
-			])), || Engine.text("")),
+			Engine.when(document.map(|d| !Decode.rows(d, "weights").is_empty()), || Engine.state("", |series| {
+				series_options = document.lift().map(ProfileView.series_keys)
+				displayed = series_options.map2(series.signal(), |keys, key| {
+					if keys.contains(key) { key } else if keys.contains("cpu_uninstrumented") { "cpu_uninstrumented" } else if keys.contains("cpu") { "cpu" } else { keys.first() ?? "" }
+				})
+				Html.section("Profile stacks", "suite-panel", [
+					Html.div("toolbar", [
+						Html.select(Engine.const("Profile series"), displayed, series_options, { key: |s| s, label: |s| s.replace_each("_", " ") }, [], series.set_value(|held, change| match change { Chose(value) => value, NotOffered => held })),
+					]),
+					DrawFlame.graph(document.lift(), displayed, focus),
+				])
+			}), || Engine.text("")),
 			Engine.when(functions.map(|rs| !rs.is_empty()), || Html.div("suite-panel", [
 				SliceUi.pick(functions, "name", "name", "Highlight function", focus),
 				ReportTable.named("Function coverage", [ProfileView.col("name", "Function"), ProfileView.col("module", "Module"), ProfileView.col("line", "Line"), ProfileView.col("edges_hit", "Edges hit"), ProfileView.col("edges_total", "Total edges")], functions),

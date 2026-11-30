@@ -94,8 +94,8 @@ SuiteView := [].{
 	}
 
 	timeline : List(Decode.Row) -> Str
-	timeline = |targets| {
-		started = targets.keep_if(|row| !Decode.text(row, "started_ms").is_empty())
+	timeline = |entries| {
+		started = entries.keep_if(|row| !Decode.text(row, "started_ms").is_empty())
 		extent = started.fold(1.F64, |latest, row| {
 			start = Decode.number(row, "started_ms") ?? 0
 			duration = Decode.number(row, "duration_ms") ?? 0
@@ -116,11 +116,11 @@ SuiteView := [].{
 	}
 
 	counts : List(Decode.Row) -> Str
-	counts = |targets| {
+	counts = |entries| {
 		keys = ["running", "pending", "verified", "passed_bounded", "improved", "inconclusive", "finding", "error"]
 		labels = ["running", "waiting", "verified", "passed within bounds", "improved", "inconclusive", "findings", "errors"]
 		parts = keys.map_with_index(|key, i| {
-			n = targets.keep_if(|row| Decode.text(row, "status") == key).len()
+			n = entries.keep_if(|row| Decode.text(row, "status") == key).len()
 			if n == 0 { "" } else { "${n.to_str()} ${labels.get(i) ?? key}" }
 		}).keep_if(|part| !part.is_empty())
 		Str.join_with(parts, " · ")

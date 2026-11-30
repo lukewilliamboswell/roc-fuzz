@@ -33,7 +33,7 @@ ModelView := [].{
 			Html.p_s(run.map(ModelView.horizon), [Engine.class("banner info"), Engine.test_id("model-horizon")]),
 			Html.div("suite-panel", [
 				Chart.view("model-frontier", "Search frontier by depth", frontier, |_| []),
-				Html.p("Each depth stacks new states, revisited transitions, and self-loops from the top.", "muted"),
+				Html.p("Each depth stacks new states, revisited transitions, and self-loops from the bottom.", "muted"),
 			]),
 			ReportTable.named("Rules", [ModelView.col("name", "Rule"), ModelView.col("rule_kind", "Kind"), ModelView.col("verdict", "Verdict"), ModelView.col("hit_count", "Hits")], rules),
 			Engine.when(trace_steps.map(|rs| !rs.is_empty()), || Html.section("Shortest traces", "suite-panel", [
