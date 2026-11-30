@@ -50,7 +50,7 @@ start=$(date +%s)
 "$ROC" build --target=wasm32 --opt=size main.roc --output="$out/app.wasm"
 echo "wasm build: $(( $(date +%s) - start )) s"
 cp "$here/app/index.html" "$out/index.html"
-for f in runtime.mjs environment.mjs worker.mjs startup.mjs; do
+for f in runtime.mjs environment.mjs worker.mjs startup.mjs file-service.mjs handoffs.mjs; do
 	cp "$SIGNALS/platform/$f" "$out/$f"
 done
 ls -l "$out"

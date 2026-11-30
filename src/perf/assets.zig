@@ -22,6 +22,8 @@ pub const list = [_]Asset{
     .{ .path = "/startup.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/startup.mjs.gz") },
     .{ .path = "/environment.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/environment.mjs.gz") },
     .{ .path = "/worker.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/worker.mjs.gz") },
+    .{ .path = "/file-service.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/file-service.mjs.gz") },
+    .{ .path = "/handoffs.mjs", .mime = "text/javascript; charset=utf-8", .gz = @embedFile("assets/handoffs.mjs.gz") },
 };
 
 /// The asset for a request path ("/" is the page); only these are served.

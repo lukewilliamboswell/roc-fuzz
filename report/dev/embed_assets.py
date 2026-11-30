@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 DIST = os.path.join(ROOT, "report", "dist")
 OUT = os.path.join(ROOT, "src", "perf", "assets")
-FILES = ["index.html", "app.wasm", "runtime.mjs", "startup.mjs", "environment.mjs", "worker.mjs"]
+FILES = ["index.html", "app.wasm", "runtime.mjs", "startup.mjs", "environment.mjs", "worker.mjs", "file-service.mjs", "handoffs.mjs"]
 
 PLACEHOLDER_PAGE = b"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>roc-star report</title>
