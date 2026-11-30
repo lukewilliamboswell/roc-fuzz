@@ -347,6 +347,7 @@ BenchView := [].{
 	## absolute deviation.
 	stability : Bench.Workload -> Str
 	stability = |w| match w.cases.get(Bench.largest(w)) {
+		Ok(c) if c.runs == 1 => "1 run · dispersion unknown"
 		Ok(c) =>
 			match Bench.stat(c, "ns") {
 				Ok(t) => {
@@ -695,7 +696,7 @@ BenchView := [].{
 				{ name: r.name, ys, cls: "fn${i.to_str()}" }
 			},
 		)
-		svg = BenchDraw.cost({ points, exponent, lines, metric, width: 640, height: 320 })
+		svg = BenchDraw.cost({ uid: "workload-${cd.idx.to_str()}", points, exponent, lines, metric, width: 640, height: 320 })
 		sentence = match growth {
 			Ok(g) if g.model and !BenchView.has_curve(g) => "${Bench.metric_label(metric)}: ${g.class} (log-log slope ${BenchView.power(g.exponent)})."
 			Ok(g) if g.model => "${Bench.metric_label(metric)} ≈ ${BenchView.formula(g, metric)} per run: ${g.class}${if (g.fixed_share >= 0.05) ", the fixed part ${Fmt.share(g.fixed_share)} of the largest case" else ""} (log-log slope ${BenchView.power(g.exponent)})."
@@ -719,8 +720,8 @@ BenchView := [].{
 			median: v(s.median),
 			mean: v(s.mean),
 			max: v(s.max),
-			stddev: "${v(s.stddev)}${pct(s.stddev)}",
-			mad: v(s.mad),
+			stddev: if runs > 1 { "${v(s.stddev)}${pct(s.stddev)}" } else { "—" },
+			mad: if runs > 1 { v(s.mad) } else { "—" },
 			outliers: s.outliers.to_str(),
 			hist: BenchDraw.histogram(s.values, s.median, s.mad, 144, 22),
 		}
@@ -874,4 +875,9 @@ expect {
 	and c.change.contains("new: size 2000")
 	and c.change.contains("not re-run: size 10, size 100")
 	and (p.cards.get(1) ?? BenchView.empty_card).run == 0
+}
+
+expect {
+	row = BenchView.stat_row("single", 1, Bench.empty_stat, "ns")
+	row.mad == "—" and row.stddev == "—"
 }

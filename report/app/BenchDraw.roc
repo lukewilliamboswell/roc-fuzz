@@ -47,7 +47,7 @@ BenchDraw := [].{
 
 	## `Model` is the host's `fixed + scale * g(n)`, drawn as a curve with
 	## its fixed part; `Fitted(k)` a log-log line of slope k.
-	Chart : { points : List(BenchDraw.Point), exponent : [NoFit, Fitted(F64), Model({ fixed : F64, scale : F64, shape : Str, power : F64 })], lines : List(BenchDraw.Series), metric : Str, width : U64, height : U64 }
+	Chart : { uid : Str, points : List(BenchDraw.Point), exponent : [NoFit, Fitted(F64), Model({ fixed : F64, scale : F64, shape : Str, power : F64 })], lines : List(BenchDraw.Series), metric : Str, width : U64, height : U64 }
 
 	## g(n) of a named shape (`power` when it has no name).
 	shape_at : Str, F64, F64 -> F64
@@ -180,9 +180,10 @@ BenchDraw := [].{
 			)
 		yt = BenchDraw.y_ticks(y0, y1).map(|l| "<text x=\"${BenchDraw.px(ml - 6)}\" y=\"${BenchDraw.px(sy(l) + 4)}\" text-anchor=\"end\">${Fmt.metric_value(Stats.exp(l) * 1.000001, c.metric)}</text><line class=\"grid\" x1=\"${BenchDraw.px(ml)}\" y1=\"${BenchDraw.px(sy(l))}\" x2=\"${BenchDraw.px(ml + pw)}\" y2=\"${BenchDraw.px(sy(l))}\"/>")
 		frame = "<rect class=\"frame\" x=\"${BenchDraw.px(ml)}\" y=\"${BenchDraw.px(mt)}\" width=\"${BenchDraw.px(pw)}\" height=\"${BenchDraw.px(ph)}\"/>"
-		clip = "<clipPath id=\"plot\"><rect x=\"${BenchDraw.px(ml)}\" y=\"${BenchDraw.px(mt)}\" width=\"${BenchDraw.px(pw)}\" height=\"${BenchDraw.px(ph)}\"/></clipPath>"
+		clip_id = "plot-${Fmt.xml(c.uid)}"
+		clip = "<clipPath id=\"${clip_id}\"><rect x=\"${BenchDraw.px(ml)}\" y=\"${BenchDraw.px(mt)}\" width=\"${BenchDraw.px(pw)}\" height=\"${BenchDraw.px(ph)}\"/></clipPath>"
 		labels = "<text x=\"${BenchDraw.px(ml + pw / 2)}\" y=\"${BenchDraw.px(c.height.to_f64() - 4)}\" text-anchor=\"middle\" class=\"axis\">size (log)</text>"
-		BenchDraw.svg(c.width, c.height, "cost-svg", "${clip}${xt.out}${Str.join_with(yt, "")}${frame}<g clip-path=\"url(#plot)\">${refs}${fit_line}${Str.join_with(lines, "")}</g>${Str.join_with(marks, "")}${labels}")
+		BenchDraw.svg(c.width, c.height, "cost-svg", "${clip}${xt.out}${Str.join_with(yt, "")}${frame}<g clip-path=\"url(#${clip_id})\">${refs}${fit_line}${Str.join_with(lines, "")}</g>${Str.join_with(marks, "")}${labels}")
 	}
 
 	## Tick logs for a log axis: decades, or 1-2-5 steps when the range
@@ -234,7 +235,7 @@ BenchDraw := [].{
 		main_bins = if (over > 0) bins - 2 else bins
 		w = width.to_f64()
 		h = height.to_f64() - 2
-		bin_of = |v| if (hi > lo) (((v - lo) / (hi - lo) * main_bins.to_f64()).round_to_u64_try() ?? 0).min(main_bins - 1) else main_bins // 2
+		bin_of = |v| if (hi > lo) (((v - lo) / (hi - lo) * main_bins.to_f64()).floor_to_u64_try() ?? 0).min(main_bins - 1) else main_bins // 2
 		counts = sorted.keep_if(|v| v <= hi).fold(List.repeat(0.U64, main_bins), |cs, v| cs.update(bin_of(v), |c| c + 1) ?? cs)
 		top = counts.append(over).fold(1, |m, c| if (c > m) c else m).to_f64()
 		bw = w / bins.to_f64()
@@ -284,15 +285,15 @@ expect {
 expect BenchDraw.histogram([], 0, 0, 48, 20) == ""
 
 expect {
-	c = BenchDraw.cost({ points: [{ x: 64, y: 100, lo: 90, hi: 120, label: "a" }, { x: 256, y: 1600, lo: 1500, hi: 1700, label: "b" }], exponent: Fitted(2), lines: [], metric: "instructions", width: 600, height: 300 })
-	c.contains("class=\"fit\"") and c.contains("n²") and c.contains("a: median 100")
+	c = BenchDraw.cost({ uid: "test", points: [{ x: 64, y: 100, lo: 90, hi: 120, label: "a" }, { x: 256, y: 1600, lo: 1500, hi: 1700, label: "b" }], exponent: Fitted(2), lines: [], metric: "instructions", width: 600, height: 300 })
+	c.contains("class=\"fit\"") and c.contains("n²") and c.contains("a: median 100") and c.contains("url(#plot-test)")
 }
 
 expect BenchDraw.shares([0.5, 1], ["a", "b"], 20, 10).contains("share last")
 
 ## The host's model is a curve with its fixed part marked.
 expect {
-	c = BenchDraw.cost({ points: [{ x: 64, y: 164, lo: 160, hi: 170, label: "a" }, { x: 256, y: 356, lo: 350, hi: 360, label: "b" }], exponent: Model({ fixed: 100, scale: 1, shape: "linear", power: 1 }), lines: [], metric: "instructions", width: 600, height: 300 })
+	c = BenchDraw.cost({ uid: "test", points: [{ x: 64, y: 164, lo: 160, hi: 170, label: "a" }, { x: 256, y: 356, lo: 350, hi: 360, label: "b" }], exponent: Model({ fixed: 100, scale: 1, shape: "linear", power: 1 }), lines: [], metric: "instructions", width: 600, height: 300 })
 	c.contains("<polyline class=\"fit\"") and c.contains("class=\"fixed\"") and c.contains(">fixed</text>")
 }
 

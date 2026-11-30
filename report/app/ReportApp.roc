@@ -661,7 +661,7 @@ ReportApp := [Report].{
 									[
 										Engine.class("tip"),
 										Engine.test_id("flame-tip"),
-										Engine.attr_s("style", cells.hover.signal().map2(cells.width.signal(), ReportApp.tip_style)),
+										Engine.attr_s("style", cells.hover.signal().map2(layout, |h, l| ReportApp.tip_style(h, l.width, l.rows * Draw.row_h))),
 									],
 									[Html.pre_s(tree.lift().map2(cells.hover.signal(), ReportApp.tip_text), [])],
 								),
@@ -701,12 +701,14 @@ ReportApp := [Report].{
 		}
 	}
 
-	tip_style : ReportApp.Hover, U64 -> Str
-	tip_style = |h, width| match h {
+	tip_style : ReportApp.Hover, U64, U64 -> Str
+	tip_style = |h, width, height| match h {
 		NoHover => "display:none"
 		Over({ x, y, .. }) => {
-			left = if (x + 340 > width) (if (width > 340) width - 340 else 0) else x + 12
-			"left:${left.to_str()}px;top:${(y + 22).to_str()}px"
+			left = (x + 12).min(width - width.min(340))
+			tooltip_height = height.min(116)
+			top = (y + 22).min(height - tooltip_height)
+			"left:${left.to_str()}px;top:${top.to_str()}px;max-width:${width.min(340).to_str()}px;max-height:${tooltip_height.to_str()}px;overflow:hidden"
 		}
 	}
 
@@ -726,13 +728,16 @@ ReportApp := [Report].{
 
 	hot_plan : ReportApp.HotQuery -> Engine.QueryPlan(U64, ReportApp.HotRow, (Order.Direction(I64), U64))
 	hot_plan = |q| Engine.sort_by({
-		keep: |_, r| q.kind == "all" or Profile.kind_name(r.fn.kind) == q.kind,
+		keep: |_, r| ReportApp.hot_accepts(q, r),
 		sort: |_, r| match q.by {
 			BySelf => Order.directed(r.self.to_i64_wrap(), True)
 			ByTotal => Order.directed(r.total.to_i64_wrap(), True)
 			ByName => Order.directed(0, False)
 		},
 	})
+
+	hot_accepts : ReportApp.HotQuery, ReportApp.HotRow -> Bool
+	hot_accepts = |q, r| q.kind == "all" or Profile.kind_name(r.fn.kind) == q.kind
 
 	hot_tab : Signal(ctx, Profile.Model) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, _)]
@@ -761,7 +766,11 @@ ReportApp := [Report].{
 					[Html.span_s(Engine.const("Function"), [Engine.class("th")]), Html.span_s(Engine.const("Module"), [Engine.class("th")]), sorter("Self", BySelf), Html.span_s(Engine.const("Self %"), [Engine.class("th num")]), sorter("Total", ByTotal), Html.span_s(Engine.const("Total %"), [Engine.class("th num")])],
 				),
 				ReportApp.scroller(
-					cells.hot.signal().map(|t| t.len()),
+					cells.hot.signal().map2(cells.hot_query.signal().map(|q| q.kind), |table, kind| {
+						if kind == "all" { table.len() } else {
+							table.fold(0.U64, |n, _, r| if Profile.kind_name(r.fn.kind) == kind { n + 1 } else { n })
+						}
+					}),
 					cells.hot_window,
 					Engine.table_view(
 						cells.hot,
@@ -822,13 +831,16 @@ ReportApp := [Report].{
 
 	input_plan : ReportApp.InputQuery -> Engine.QueryPlan(U64, ReportApp.InputRow, (Order.Direction(I64), U64))
 	input_plan = |q| Engine.sort_by({
-		keep: |_, r| match q.show {
-			All => True
-			Accepted => r.accepted
-			Rejected => !r.accepted
-		},
+		keep: |_, r| ReportApp.input_accepts(q.show, r),
 		sort: |_, r| Order.directed(ReportApp.metric_i64(r.metrics, q.metric), q.desc),
 	})
+
+	input_accepts : [All, Accepted, Rejected], ReportApp.InputRow -> Bool
+	input_accepts = |mode, r| match mode {
+		All => True
+		Accepted => r.accepted
+		Rejected => !r.accepted
+	}
 
 	## Metric columns: every numeric field but `size`, which has its own.
 	columns : Profile.Model -> List(Str)
@@ -879,7 +891,11 @@ ReportApp := [Report].{
 					],
 				),
 				ReportApp.scroller(
-					cells.inputs.signal().map(|t| t.len()),
+					cells.inputs.signal().map2(cells.input_query.signal().map(|q| q.show), |table, show| {
+						if show == All { table.len() } else {
+							table.fold(0.U64, |n, _, r| if ReportApp.input_accepts(show, r) { n + 1 } else { n })
+						}
+					}),
 					cells.input_window,
 					Engine.table_view(
 						cells.inputs,
@@ -1369,7 +1385,7 @@ ReportApp := [Report].{
 
 	## A finished run's document: merged into the report, every view
 	## updates, and the next result is fetched.
-	got_result : { base : [NoBase, Base(Bench.Model)], reruns : List(BenchView.Rerun), runs : List(Live.Run), asked : List(U64) }, U64, Try(Str, Engine.HttpError) -> List(Engine.Write(_))
+	got_result : { base : [NoBase, Base(Bench.Model)], reruns : List(BenchView.Rerun), runs : List(Live.Run), asked : List(U64), at : ReportApp.BenchAt, pick : BenchView.Pick }, U64, Try(Str, Engine.HttpError) -> List(Engine.Write(_))
 	got_result = |held, id, res| {
 		cells = ReportApp.cell_set
 		next = ReportApp.fetch_next(held.runs, held.asked)
@@ -1446,7 +1462,7 @@ ReportApp := [Report].{
 					cells.token.signal(),
 					|t, id| [ReportApp.get(t, "/api/bench/result?id=${id.to_str()}")],
 					Engine.react_by(
-						{ base: cells.bench_base.signal(), reruns: cells.reruns.signal(), runs: cells.runs.signal(), asked: cells.asked.signal() }.Engine.Signal,
+						{ base: cells.bench_base.signal(), reruns: cells.reruns.signal(), runs: cells.runs.signal(), asked: cells.asked.signal(), at: cells.bench_at.signal(), pick: cells.bench_pick.signal() }.Engine.Signal,
 						|h, id, res| ReportApp.got_result(h, id, res),
 					),
 				),
@@ -1642,7 +1658,7 @@ ReportApp := [Report].{
 								c = row.item()
 								open = Engine.handle_by({ c, p: p.lift_row() }.Engine.Signal, |r, _| ReportApp.opened(r.p, r.c.idx))
 								Html.div_attrs(
-									[Engine.class_s(c.map(|x| "card sev-${x.severity}")), Engine.on_click(open)],
+									[Engine.class_s(c.map(|x| "card sev-${x.severity}"))],
 									[
 										Html.div(
 											"card-head",
