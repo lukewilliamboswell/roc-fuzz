@@ -329,8 +329,14 @@ fn releaseQueryControls(db: *sqlite.Db) void {
 fn permitQuery(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[*:0]const u8, database: ?[*:0]const u8, _: ?[*:0]const u8) callconv(.c) c_int {
     switch (action) {
         sqlite.select, sqlite.recursive => return sqlite.ok,
-        sqlite.read => if (database) |name| {
-            if (std.mem.eql(u8, std.mem.span(name), "main")) return sqlite.ok;
+        sqlite.read => {
+            if (database) |name| {
+                if (std.mem.eql(u8, std.mem.span(name), "main")) return sqlite.ok;
+            } else if (detail) |column| {
+                // SQLite annotates an unqualified table used by count(*)
+                // with neither a schema name nor a column name.
+                if (column[0] == 0) return sqlite.ok;
+            }
         },
         sqlite.function => if (detail) |name| {
             const functions = [_][]const u8{
@@ -343,6 +349,12 @@ fn permitQuery(_: ?*anyopaque, action: c_int, _: ?[*:0]const u8, detail: ?[*:0]c
                 "replace",     "round",      "row_number",        "rtrim",               "sign",         "substr",           "substring",         "sum",
                 "total",       "trim",       "typeof",            "unicode",             "unhex",        "upper",            "julianday",         "date",
                 "datetime",    "time",       "strftime",          "unixepoch",           "zeroblob",
+                // Math functions from SQLITE_ENABLE_MATH_FUNCTIONS.
+                    "acos",             "acosh",             "asin",
+                "asinh",       "atan",       "atan2",             "atanh",               "ceil",         "ceiling",          "cos",               "cosh",
+                "degrees",     "exp",        "floor",             "ln",                  "log",          "log10",            "log2",              "pi",
+                "pow",         "power",      "radians",           "sin",                 "sinh",         "sqrt",             "tan",               "tanh",
+                "trunc",
             };
             for (functions) |function| {
                 if (std.ascii.eqlIgnoreCase(std.mem.span(name), function)) return sqlite.ok;
@@ -473,6 +485,13 @@ test "Observatory prepares one bounded select and leaves subsequent reads availa
     }
     try db.exec("BEGIN");
     try db.exec("ROLLBACK");
+
+    {
+        const count = try db.prepareUserQuery("SELECT count(*) FROM run_meta");
+        defer count.finalize();
+        try std.testing.expectEqual(.row, try count.step());
+        try std.testing.expectEqual(@as(i64, 1), count.column(0).integer);
+    }
 
     const heavy = try db.prepareUserQuery("WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<1000000000) SELECT sum(n) FROM series");
     defer heavy.finalize();
