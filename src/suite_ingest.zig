@@ -10,6 +10,7 @@ const nowNs = @import("perf/profile_command.zig").nowNs;
 
 pub const State = struct {
     verdict: ?u8 = null,
+    probe_seq: i64 = 0,
     solve_start: ?struct { index: i64, ns: u64 } = null,
     claims: std.AutoHashMapUnmanaged(i64, i64) = .empty,
     traces: std.AutoHashMapUnmanaged(i64, i64) = .empty,
@@ -96,10 +97,10 @@ pub const State = struct {
                 try insert(a, d, "fuzz_worst_frontier", "target_id,witness_id", .{ target, witness }, "metric per_byte per_byte_floor budget_limit size_class_bytes typical_median worst_value", parsed);
             },
             .fuzz_report => try fuzzReport(a, d, target, parsed),
-            .bench_case => try benchCase(a, d, target, parsed),
-            .bench_report => try benchReport(a, d, target, parsed),
+            .bench_case => try benchCase(a, d, target, self.probe_seq, parsed),
+            .bench_report => try benchReport(a, d, target, self.probe_seq, parsed),
             .profile_report => try self.profileReport(a, d, target, parsed),
-            .run_measurement => try d.run(
+            .run_measurement => if (self.probe_seq == 0) try d.run(
                 "UPDATE run_meta SET floor_insns=?1,floor_cycles=?2,floor_ns=?3,floor_insns_mad=?4,floor_tolerance=?5,instruction_jitter=?6,large_blocks_enabled=?7,debug_info=?8 WHERE id=1",
                 .{ int(get(parsed, "floor_insns")), int(get(parsed, "floor_cycles")), number(get(parsed, "floor_ns")), number(get(parsed, "floor_insns_mad")), number(get(parsed, "floor_tolerance")), number(get(parsed, "instruction_jitter")), boolean(get(parsed, "large_blocks_enabled")), boolean(get(parsed, "debug_info")) },
             ),
@@ -137,10 +138,10 @@ pub const State = struct {
             const accepted = boolean(get(row, "accepted"));
             const source_kind = str(get(row, "source_kind")) orelse if (accepted) "corpus_accepted" else "corpus_rejected";
             try d.run(
-                \\INSERT INTO profile_inputs(target_id,name,source_kind,witness_id,byte_len,accepted,ns_min,ns_median,ns_iqr,insns_min,insns_median,cycles_min,allocs,alloc_bytes,peak_live_bytes,realloc_moved_bytes,stack_bytes,edges_hit)
-                \\VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
-            , .{ target, name, source_kind, witness, int(get(row, "size")), accepted, int(get(row, "ns")), number(get(row, "ns_median")) orelse number(get(row, "ns")), number(get(row, "ns_iqr")) orelse 0, int(get(row, "instructions")), number(get(row, "insns_median")), int(get(row, "cycles")), int(get(row, "allocs")), int(get(row, "alloc_bytes")), int(get(row, "peak_live_bytes")), int(get(row, "realloc_moved_bytes")), int(get(row, "stack_bytes")), int(get(row, "edges")) });
-            try d.run(
+                \\INSERT INTO profile_inputs(target_id,name,source_kind,witness_id,byte_len,accepted,ns_min,ns_median,ns_iqr,insns_min,insns_median,cycles_min,allocs,alloc_bytes,peak_live_bytes,realloc_moved_bytes,stack_bytes,edges_hit,probe_seq)
+                \\VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+            , .{ target, name, source_kind, witness, int(get(row, "size")), accepted, int(get(row, "ns")), number(get(row, "ns_median")) orelse number(get(row, "ns")), number(get(row, "ns_iqr")) orelse 0, int(get(row, "instructions")), number(get(row, "insns_median")), int(get(row, "cycles")), int(get(row, "allocs")), int(get(row, "alloc_bytes")), int(get(row, "peak_live_bytes")), int(get(row, "realloc_moved_bytes")), int(get(row, "stack_bytes")), int(get(row, "edges")), self.probe_seq });
+            if (self.probe_seq == 0) try d.run(
                 \\INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,witness_id)
                 \\SELECT DISTINCT f.target_id,?1,'fuzz_to_profile',?2 FROM targets AS f
                 \\JOIN targets AS p ON p.target_id=?1 AND p.name=f.name
@@ -151,31 +152,32 @@ pub const State = struct {
                 \\ OR EXISTS (SELECT 1 FROM fuzz_worst_frontier WHERE target_id=f.target_id AND witness_id=?2))
             , .{ target, witness });
         }
-        try saveWeights(d, "profile_weights", "target_id", target, assets.stacks, get(report, "profiles"));
+        try saveWeights(d, "profile_weights", "target_id", target, self.probe_seq, assets.stacks, get(report, "profiles"));
         const coverage = get(report, "coverage");
         for (rows(get(coverage, "lines"))) |line| {
             const module = str(get(line, "module")) orelse continue;
             const source_id = assets.sources.get(module) orelse continue;
-            try d.run("INSERT INTO profile_coverage_lines(target_id,source_id,line,hits) VALUES (?1,?2,?3,?4)", .{ target, source_id, int(get(line, "line")), int(get(line, "hits")) });
+            try d.run("INSERT INTO profile_coverage_lines(target_id,source_id,line,hits,probe_seq) VALUES (?1,?2,?3,?4,?5)", .{ target, source_id, int(get(line, "line")), int(get(line, "hits")), self.probe_seq });
         }
         for (rows(get(coverage, "functions"))) |f| {
             const frame = try saveFrame(d, f);
-            try d.run("INSERT OR IGNORE INTO profile_coverage_functions(target_id,frame_id,edges_total,edges_hit) VALUES (?1,?2,?3,?4)", .{ target, frame, int(get(f, "edges")), int(get(f, "edges_hit")) });
+            try d.run("INSERT OR IGNORE INTO profile_coverage_functions(target_id,frame_id,edges_total,edges_hit,probe_seq) VALUES (?1,?2,?3,?4,?5)", .{ target, frame, int(get(f, "edges")), int(get(f, "edges_hit")), self.probe_seq });
         }
         try d.run(
-            \\INSERT INTO profile_coverage_lines(target_id,source_id,line,hits,cpu_samples,alloc_bytes)
-            \\SELECT ?1,s.source_id,f.line,NULL,
+            \\INSERT INTO profile_coverage_lines(target_id,probe_seq,source_id,line,hits,cpu_samples,alloc_bytes)
+            \\SELECT ?1,?2,s.source_id,f.line,NULL,
             \\       sum(CASE WHEN w.series='cpu' THEN w.weight ELSE 0 END),
             \\       sum(CASE WHEN w.series='alloc_bytes' THEN w.weight ELSE 0 END)
             \\FROM profile_weights AS w
             \\JOIN stacks AS k USING(stack_id)
             \\JOIN frames AS f ON f.frame_id=json_extract(k.frame_ids_json,'$[#-1]')
             \\JOIN source_files AS s ON s.module=f.module
-            \\WHERE w.target_id=?1 AND f.line>0 AND w.series IN ('cpu','alloc_bytes')
+            \\WHERE w.target_id=?1 AND w.probe_seq=?2 AND f.line>0 AND w.series IN ('cpu','alloc_bytes')
             \\AND s.source_id=(SELECT max(source_id) FROM source_files WHERE module=f.module)
             \\GROUP BY s.source_id,f.line
-            \\ON CONFLICT(target_id,source_id,line) DO UPDATE SET cpu_samples=excluded.cpu_samples,alloc_bytes=excluded.alloc_bytes
-        , .{target});
+            \\ON CONFLICT(target_id,probe_seq,source_id,line) DO UPDATE SET cpu_samples=excluded.cpu_samples,alloc_bytes=excluded.alloc_bytes
+        , .{ target, self.probe_seq });
+        if (self.probe_seq != 0) return;
         try saveNotes(d, target, get(report, "notes"));
         try d.run("UPDATE run_meta SET debug_info=coalesce(debug_info,?) WHERE id=1", .{boolean(get(report, "debug_info"))});
         try attributeModule(d, target);
@@ -344,7 +346,7 @@ fn atIndex(ids: []const i64, index: Json) ?i64 {
     return if (offset < ids.len) ids[offset] else null;
 }
 
-fn saveWeights(d: db.Database, comptime table: []const u8, comptime id_column: []const u8, id: i64, stacks: []const i64, profiles: Json) !void {
+fn saveWeights(d: db.Database, comptime table: []const u8, comptime id_column: []const u8, id: i64, probe_seq: i64, stacks: []const i64, profiles: Json) !void {
     if (profiles != .object) return;
     var iter = profiles.object.iterator();
     while (iter.next()) |entry| {
@@ -353,7 +355,11 @@ fn saveWeights(d: db.Database, comptime table: []const u8, comptime id_column: [
             const values = rows(pair);
             if (values.len != 2) return error.BadStackWeight;
             const stack = atIndex(stacks, values[0]) orelse return error.BadWeightStackId;
-            try d.run("INSERT INTO " ++ table ++ "(" ++ id_column ++ ",series,stack_id,weight) VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET weight=weight+excluded.weight", .{ id, entry.key_ptr.*, stack, int(values[1]) });
+            if (comptime std.mem.eql(u8, table, "profile_weights")) {
+                try d.run("INSERT INTO profile_weights(target_id,probe_seq,series,stack_id,weight) VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE SET weight=weight+excluded.weight", .{ id, probe_seq, entry.key_ptr.*, stack, int(values[1]) });
+            } else {
+                try d.run("INSERT INTO " ++ table ++ "(" ++ id_column ++ ",series,stack_id,weight) VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET weight=weight+excluded.weight", .{ id, entry.key_ptr.*, stack, int(values[1]) });
+            }
         }
     }
 }
@@ -399,7 +405,7 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
             try d.run(
                 \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events)
                 \\VALUES (?1,?2,?3,?4,(SELECT byte_len FROM witnesses WHERE witness_id=?4),?5,1,?6,?7)
-            , .{ target, kind, try std.fmt.allocPrint(a, "Example {s} failed", .{name}), witness, try asSql(a, get(example, "breadcrumbs")), boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped_events")) orelse 0 });
+            , .{ target, kind, try std.fmt.allocPrint(a, "Example {s} failed", .{name}), witness, try asSql(a, get(example, "breadcrumbs")), boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0 });
         }
     }
     const goals = get(report, "goals");
@@ -412,7 +418,7 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
         try d.run(
             \\INSERT INTO fuzz_findings(target_id,finding_kind,message,witness_id,original_bytes,breadcrumbs_json,input_captured,trace_complete,dropped_trace_events)
             \\VALUES (?,?,?,?,?,?,?,?,?)
-        , .{ target, kind, str(get(report, "error_message")) orelse kind, try witnessId(d, get(exploration, "original_input_sha256")), int(get(exploration, "original_input_length")) orelse 0, breadcrumbs, boolean(get(exploration, "original_input_complete")), boolean(get(exploration, "original_trace_input_matches")) and boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped_events")) orelse 0 });
+        , .{ target, kind, str(get(report, "error_message")) orelse kind, try witnessId(d, get(exploration, "original_input_sha256")), int(get(exploration, "original_input_length")) orelse 0, breadcrumbs, boolean(get(exploration, "original_input_complete")), boolean(get(exploration, "original_trace_input_matches")) and boolean(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) orelse 0 });
         if (boolean(get(exploration, "original_trace_input_matches"))) {
             try fuzzRegions(a, d, target, null, "finding", "", get(trace, "regions"), "unbaselined", .null);
             try fuzzTrace(d, target, null, "finding", trace);
@@ -429,7 +435,7 @@ fn fuzzExample(d: db.Database, target: i64, example: Json) !i64 {
         \\INSERT INTO fuzz_examples(target_id,name,revision,witness_id,outcome,duration_ms,finding_kind,trace_rules_passed,capture_complete,dropped_events)
         \\VALUES (?,?,?,?,?,?,?,?,?,?)
         \\ON CONFLICT(target_id,name) DO UPDATE SET outcome=excluded.outcome RETURNING example_id
-    , .{ target, name, str(get(example, "revision")), witness, outcome, number(get(example, "duration_ms")) orelse 0, str(get(example, "finding_kind")), int(get(example, "trace_rules_passed")), int(get(example, "capture_complete")) orelse int(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped_events")) });
+    , .{ target, name, str(get(example, "revision")), witness, outcome, number(get(example, "duration_ms")) orelse 0, str(get(example, "finding_kind")), int(get(example, "trace_rules_passed")), int(get(example, "capture_complete")) orelse int(get(trace, "capture_complete")), int(get(get(trace, "gap"), "dropped")) });
 }
 
 fn fuzzGoal(d: db.Database, target: i64, goal: Json, required: bool) !void {
@@ -514,8 +520,8 @@ fn fuzzTrace(d: db.Database, target: i64, example: ?i64, scope: []const u8, trac
     }
 }
 
-fn benchCase(a: Allocator, d: db.Database, target: i64, record: Json) !void {
-    try insert(a, d, "bench_cases", "target_id", target, "case_index label size_value x_value axis_name axis_source in_fit at_floor single_run wall_capped seed runs warmup_runs wall_ns cpu_runs cpu_wall_ns start_offset_ms minor_page_faults major_page_faults failed_stage failed_reason unwind_mode unwind_samples unwind_rooted unwind_incomplete unwind_dropped unwind_elided unwind_too_deep unwind_signals unwind_ticks unwind_rule_misses unwind_read_failures", record);
+fn benchCase(a: Allocator, d: db.Database, target: i64, probe_seq: i64, record: Json) !void {
+    try insert(a, d, "bench_cases", "target_id,probe_seq", .{ target, probe_seq }, "case_index label size_value x_value axis_name axis_source in_fit is_sentinel at_floor single_run wall_capped seed runs warmup_runs wall_ns cpu_runs cpu_wall_ns start_offset_ms minor_page_faults major_page_faults failed_stage failed_reason unwind_mode unwind_samples unwind_rooted unwind_incomplete unwind_dropped unwind_elided unwind_too_deep unwind_signals unwind_ticks unwind_rule_misses unwind_read_failures", record);
     const id = d.lastInsertRowId();
     const params = get(record, "params");
     const sizes = get(record, "sizes");
@@ -558,7 +564,7 @@ fn benchParams(d: db.Database, case_id: i64, params: Json, is_size: bool) !void 
     }
 }
 
-fn benchReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
+fn benchReport(a: Allocator, d: db.Database, target: i64, probe_seq: i64, report: Json) !void {
     const assets = try saveAssets(a, d, report);
     const workload = rows(get(report, "workloads"));
     if (workload.len != 1) return error.ExpectedSingleBenchTarget;
@@ -568,28 +574,30 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     const axis_source = str(get(axis, "source")) orelse "case";
     const ceiling = get(w, "max_growth");
     const validity = get(report, "validity");
-    try d.run("UPDATE targets SET validity_json=?,trust_level=? WHERE target_id=?", .{ try asSql(a, validity), if (boolean(get(validity, "machine_busy")) or boolean(get(report, "instrumented"))) "caveat" else "full", target });
+    if (probe_seq == 0) try d.run("UPDATE targets SET validity_json=?,trust_level=? WHERE target_id=?", .{ try asSql(a, validity), if (boolean(get(validity, "machine_busy")) or @abs(number(get(validity, "sentinel_drift")) orelse 0) > 0.05 or boolean(get(report, "instrumented"))) "caveat" else "full", target });
     const reported_cases = rows(get(w, "cases"));
     const case_ids = try a.alloc(?i64, reported_cases.len);
     @memset(case_ids, null);
     for (reported_cases, case_ids) |c, *stored_id| {
         const label = str(get(c, "label")) orelse continue;
-        const stmt = try d.prepare("SELECT case_id FROM bench_cases WHERE target_id=? AND label=? AND probe_seq=0");
+        const stmt = try d.prepare("SELECT case_id FROM bench_cases WHERE target_id=? AND label=? AND probe_seq=?");
         defer stmt.finalize();
         try stmt.bindInt(1, target);
         try stmt.bindText(2, label);
+        try stmt.bindInt(3, probe_seq);
         if (try stmt.step() != .row) continue;
         const id = stmt.column(0).integer;
         stored_id.* = id;
         try d.run("UPDATE bench_cases SET x_value=?,axis_name=?,axis_source=?,in_fit=?,at_floor=?,seed_spread_json=? WHERE case_id=?", .{ number(get(c, "x")), axis_name, axis_source, boolean(get(c, "in_fit")), boolean(get(c, "at_floor")), try asSql(a, get(c, "instances")), id });
         try benchParams(d, id, get(c, "sizes"), true);
-        try saveWeights(d, "bench_profile_weights", "case_id", id, assets.stacks, get(c, "profiles"));
+        try saveWeights(d, "bench_profile_weights", "case_id", id, probe_seq, assets.stacks, get(c, "profiles"));
         for (rows(get(c, "allocation_site_details"))) |site| {
             const frame = atIndex(assets.frames, get(site, "frame")) orelse return error.BadAllocationFrame;
             const stack = atIndex(assets.stacks, get(site, "stack")) orelse return error.BadAllocationStack;
             try insert(a, d, "bench_alloc_sites", "target_id,case_id,frame_id,stack_id", .{ target, id, frame, stack }, "allocs requested_bytes moved_bytes peak_live_bytes short_lived_allocs is_cow_copy", site);
         }
     }
+    if (probe_seq != 0) return;
     for (rows(get(w, "growth"))) |fit| try saveGrowth(a, d, target, axis_name, ceiling, fit);
     for (rows(get(w, "axes"))) |fit| {
         const name = str(get(fit, "name")) orelse continue;

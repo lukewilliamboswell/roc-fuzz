@@ -74,6 +74,22 @@ pub const Database = struct {
         return db;
     }
 
+    /// Append probes to a suite whose original writer has finished.
+    pub fn openProbeWriter(path: [:0]const u8) Error!Database {
+        const db = try open(path, sqlite.open_readwrite);
+        errdefer db.close();
+        {
+            const stmt = try db.prepare("SELECT schema_version FROM run_meta WHERE id=1 AND finished_at_utc IS NOT NULL");
+            defer stmt.finalize();
+            if (try stmt.step() != .row) return error.DatabaseBusy;
+            const version = stmt.column(0);
+            if (version != .text or !std.mem.eql(u8, version.text, schema_version)) return error.UnsupportedSchema;
+        }
+        try db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;");
+        try db.setJournalMode("PRAGMA journal_mode=WAL", "wal");
+        return db;
+    }
+
     pub fn openReadOnly(path: [:0]const u8) Error!Database {
         const db = try open(path, sqlite.open_readonly);
         errdefer db.close();

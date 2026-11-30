@@ -36,9 +36,15 @@ Build with `--fuzz` to search for new inputs and collect coverage. To
 measure without coverage instrumentation, use a plain build for the Bench and
 Profile stages. `--only=solve,model` selects disciplines and `--target=NAME`
 selects one named target. `--time=SECONDS` sets the fuzz campaign duration and
-`--timeout=SECONDS` bounds each target. Use `suite --serve` to open the report
+`--timeout=SECONDS` bounds each target. For benchmark sweeps, `--sentinel`
+remeasures the smallest case at the end to check for timing drift. Use
+`--source-dir=DIR` to add a source lookup root for the Bench and Profile views.
+Use `suite --serve` to open the report
 while the suite is running. Choose a new path for each report. Without
 `--db`, the executable names the file for you in the working directory.
+When the suite finishes, the live Bench and Profile views can run individual
+measurements again. A probe records new cases or selected saved inputs in the
+same database and keeps the original measurements available for comparison.
 
 Start on the suite page to see what finished, what failed, and which
 measurements have caveats. Open a target to see its evidence. Instruction

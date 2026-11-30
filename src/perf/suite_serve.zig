@@ -6,6 +6,9 @@ const serve = @import("serve.zig");
 
 const Query = struct { key: []const u8, statement: [:0]const u8, requires_table: ?[]const u8 = null };
 const eql = std.mem.eql;
+const gpa = std.heap.c_allocator;
+const profile_command = @import("profile_command.zig");
+extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
 fn scoped(comptime key: []const u8, comptime table: []const u8, comptime order: []const u8) Query {
     return .{ .key = key, .statement = "SELECT * FROM " ++ table ++ " WHERE target_id=?1 ORDER BY " ++ order };
@@ -35,7 +38,7 @@ const overview = [_]Query{
     .{ .key = "notes", .statement = "SELECT * FROM notes ORDER BY note_id" },
     .{ .key = "evidence_links", .statement = "SELECT * FROM evidence_links ORDER BY link_id" },
     .{ .key = "coverage", .statement = "SELECT module_hint,kind,count(*) AS targets FROM targets WHERE module_hint IS NOT NULL GROUP BY module_hint,kind ORDER BY module_hint,kind" },
-    glyph("bench_points", "SELECT b.target_id,b.case_id,b.case_index,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric", "case_index,case_id"),
+    glyph("bench_points", "SELECT b.target_id,b.case_id,b.case_index,b.x_value,m.metric,m.median FROM bench_cases b JOIN bench_case_metrics m USING(case_id) JOIN run_meta r ON m.metric=r.headline_metric WHERE b.probe_seq=0 AND b.in_fit=1", "case_index,case_id"),
     glyph("fuzz_points", "SELECT target_id,tick_idx,elapsed_ms,accepted,goals_reached FROM fuzz_progress_ticks", "tick_idx"),
     glyph("model_points", "SELECT target_id,depth,new_states FROM model_depth_frontier", "depth"),
     glyph("profile_points", "SELECT target_id,input_id,byte_len,ns_median FROM profile_inputs", "byte_len,input_id"),
@@ -44,13 +47,15 @@ const overview = [_]Query{
 
 const bench = [_]Query{
     .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1 AND ?1>0" },
-    scoped("notes", "notes", "note_id"),
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
     scoped("growth", "bench_growth_fits", "fit_id"),
     .{ .key = "functions", .statement = "SELECT g.*,f.name,f.module,f.line,f.kind FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 ORDER BY g.series,g.share_largest DESC,g.frame_id" },
     .{ .key = "alloc_sites", .statement = "SELECT a.*,f.name,f.module,f.line,f.kind FROM bench_alloc_sites a LEFT JOIN frames f USING(frame_id) WHERE a.target_id=?1 ORDER BY a.site_id" },
+    .{ .key = "function_cases", .statement = "SELECT w.* FROM bench_function_case_weights w JOIN bench_cases USING(case_id) WHERE target_id=?1 ORDER BY case_index,series,frame_id", .requires_table = "bench_function_case_weights" },
+    .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT frame_id FROM bench_function_growth WHERE target_id=?1 UNION SELECT frame_id FROM bench_alloc_sites WHERE target_id=?1) ORDER BY frame_id" },
+    .{ .key = "sources", .statement = "SELECT source_id,module,path,mtime_mismatch FROM source_files WHERE module IN (SELECT f.module FROM bench_function_growth g JOIN frames f USING(frame_id) WHERE g.target_id=?1 UNION SELECT f.module FROM bench_alloc_sites g JOIN frames f USING(frame_id) WHERE g.target_id=?1) ORDER BY path" },
 };
 const fuzz = [_]Query{
     scoped("progress", "fuzz_progress_ticks", "tick_idx"),
@@ -89,6 +94,17 @@ const profile = [_]Query{
     .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1) ORDER BY stack_id" },
     .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1) ORDER BY frame_id" },
 };
+
+const profile_probe = [_]Query{
+    .{ .key = "inputs", .statement = "SELECT * FROM profile_inputs WHERE target_id=?1 AND probe_seq=?2 ORDER BY input_id" },
+    .{ .key = "weights", .statement = "SELECT * FROM profile_weights WHERE target_id=?1 AND probe_seq=?2 ORDER BY series,stack_id" },
+    .{ .key = "lines", .statement = "SELECT * FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2 ORDER BY source_id,line" },
+    .{ .key = "functions", .statement = "SELECT * FROM profile_coverage_functions WHERE target_id=?1 AND probe_seq=?2 ORDER BY frame_id" },
+    .{ .key = "sources", .statement = "SELECT source_id,path,module,mtime_mismatch FROM source_files WHERE source_id IN (SELECT source_id FROM profile_coverage_lines WHERE target_id=?1 AND probe_seq=?2) ORDER BY path" },
+    .{ .key = "stacks", .statement = "SELECT * FROM stacks WHERE stack_id IN (SELECT stack_id FROM profile_weights WHERE target_id=?1 AND probe_seq=?2) ORDER BY stack_id" },
+    .{ .key = "frames", .statement = "SELECT * FROM frames WHERE frame_id IN (SELECT p.frame_id FROM profile_coverage_functions p WHERE p.target_id=?1 AND p.probe_seq=?2 UNION SELECT j.value FROM profile_weights p JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) j WHERE p.target_id=?1 AND p.probe_seq=?2) ORDER BY frame_id" },
+};
+const probe_rows = Query{ .key = "probes", .statement = "SELECT * FROM probes WHERE target_id=?1 ORDER BY probe_id DESC", .requires_table = "probes" };
 
 const runs = [_]Query{.{
     .key = "runs",
@@ -130,6 +146,7 @@ const witness = [_]Query{.{
 }};
 const source = [_]Query{.{ .key = "source", .statement = "SELECT * FROM source_files WHERE source_id=?1" }};
 const target = scoped("target", "targets", "target_id");
+const notes = scoped("notes", "notes", "note_id");
 const target_lookup = "SELECT kind FROM targets WHERE target_id=?1";
 
 const max_query_bytes = 8 * 1024 * 1024;
@@ -196,7 +213,10 @@ fn slice(arena: std.mem.Allocator, database: db.Database, queries: []const Query
     var out: std.Io.Writer.Allocating = .init(arena);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
     try j.beginObject();
-    if (include_target) _ = try queryRows(database, &out, &j, target, params, 1);
+    if (include_target) {
+        _ = try queryRows(database, &out, &j, target, params, 1);
+        _ = try queryRows(database, &out, &j, notes, params, 1);
+    }
     for (queries) |query| {
         const rows = try queryRows(database, &out, &j, query, params, count);
         if (rows == 0 and (eql(u8, query.key, "witness") or eql(u8, query.key, "source"))) return error.NotFound;
@@ -322,20 +342,136 @@ fn read(arena: std.mem.Allocator, database: db.Database, api: []const u8, req: s
         return .{ .body = try slice(arena, database, &flame, params, 4, false) };
     }
     if (suffix.len > 0) return error.NotFound;
+    if (eql(u8, discipline, "profile") and try tableExists(database, "probes")) {
+        if (serve.queryParam(arena, req.query, "probe")) |value| params.case_id = parseId(value) orelse return error.BadId;
+        return .{ .body = try slice(arena, database, &profile_probe, params, 2, true) };
+    }
     const queries: []const Query = if (eql(u8, discipline, "bench")) &bench else if (eql(u8, discipline, "fuzz")) &fuzz else if (eql(u8, discipline, "model")) &model else if (eql(u8, discipline, "solve")) &solve else if (eql(u8, discipline, "profile")) &profile else return error.NotFound;
     return .{ .body = try slice(arena, database, queries, params, 1, true) };
 }
 
+fn tableExists(database: db.Database, table: []const u8) !bool {
+    const check = try database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+    defer check.finalize();
+    try check.bindText(1, table);
+    return try check.step() == .row;
+}
+
+fn runFinished(database: db.Database) !bool {
+    const stmt = try database.prepare("SELECT 1 FROM run_meta WHERE id=1 AND finished_at_utc IS NOT NULL");
+    defer stmt.finalize();
+    return try stmt.step() == .row;
+}
+
+const ProbeRequest = struct { target_id: i64, sizes: ?[]const u64 = null, witness_ids: ?[]const i64 = null };
+const CancelRequest = struct { id: i64 };
+
 const State = struct {
     path: [:0]const u8,
+    executable: ?[]const u8 = null,
+    job: serve.Job = .{},
+    probe_id: i64 = 0,
+    probe_target: i64 = 0,
+    scratch: ?[]const u8 = null,
+
+    fn start(self: *State, arena: std.mem.Allocator, database: db.Database, api: []const u8, body: []const u8) !serve.Response {
+        const executable = self.executable orelse return error.ArchiveOnly;
+        if (self.probe_id != 0 or !try runFinished(database)) return error.Busy;
+        const req = std.json.parseFromSliceLeaky(ProbeRequest, arena, body, .{}) catch return error.BadProbe;
+        const is_profile = eql(u8, api, "profile");
+        if (req.target_id <= 0 or !try targetMatches(database, req.target_id, if (is_profile) "profile" else "bench")) return error.NotFound;
+        if (is_profile and req.sizes != null or !is_profile and req.witness_ids != null) return error.BadProbe;
+        const sequence = blk: {
+            const stmt = try database.prepare("SELECT coalesce(max(probe_id),0)+1 FROM probes");
+            defer stmt.finalize();
+            if (try stmt.step() != .row) return error.BadProbe;
+            break :blk stmt.column(0).integer;
+        };
+        var temp = "/tmp/roc-star-probe-XXXXXX".*;
+        const scratch = std.mem.span(mkdtemp(&temp) orelse return error.CannotCreateProbeDirectory);
+        errdefer std.Io.Dir.cwd().deleteTree(profile_command.io(), scratch) catch {};
+        const stored_scratch = try gpa.dupe(u8, scratch);
+        errdefer gpa.free(stored_scratch);
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ executable, "__suite_probe", self.path, try std.fmt.allocPrint(arena, "{d}", .{req.target_id}), try std.fmt.allocPrint(arena, "{d}", .{sequence}), stored_scratch });
+        if (is_profile) {
+            const ids = req.witness_ids orelse return error.BadProbe;
+            if (ids.len == 0 or ids.len > 64) return error.BadProbe;
+            const valid = try database.prepare("SELECT 1 FROM profile_inputs WHERE target_id=?1 AND witness_id=?2 LIMIT 1");
+            defer valid.finalize();
+            for (ids) |id| {
+                if (id < 1) return error.BadProbe;
+                try valid.bindInt(1, req.target_id);
+                try valid.bindInt(2, id);
+                if (try valid.step() != .row) return error.NotFound;
+                try valid.reset();
+                try argv.append(arena, try std.fmt.allocPrint(arena, "{d}", .{id}));
+            }
+        } else if (req.sizes) |sizes| {
+            if (sizes.len == 0 or sizes.len > 64) return error.BadProbe;
+            const workload = try database.prepare("SELECT 1 FROM targets WHERE target_id=? AND kind='bench_workload'");
+            defer workload.finalize();
+            try workload.bindInt(1, req.target_id);
+            if (try workload.step() != .row) return error.BadProbe;
+            var words: std.ArrayList(u8) = .empty;
+            for (sizes, 0..) |size, i| {
+                if (size == 0) return error.BadProbe;
+                try words.print(arena, "{s}{d}", .{ if (i == 0) "" else ",", size });
+            }
+            try argv.append(arena, words.items);
+        }
+        try self.job.exec(arena, argv.items, &.{});
+        self.job.deadline_ns = self.job.started_ns + 30 * 60 * std.time.ns_per_s;
+        self.probe_id = sequence;
+        self.probe_target = req.target_id;
+        self.scratch = stored_scratch;
+        return .{ .status = 202, .body = serve.writeJson(arena, .{ .probe_id = sequence, .status = "running" }) };
+    }
+
+    fn cancel(self: *State, arena: std.mem.Allocator, body: []const u8) !serve.Response {
+        if (self.executable == null) return error.ArchiveOnly;
+        const req = std.json.parseFromSliceLeaky(CancelRequest, arena, body, .{}) catch return error.BadProbe;
+        if (!self.job.running() or req.id != self.probe_id) return error.NotFound;
+        self.job.cancel();
+        return .{ .status = 202, .body = serve.writeJson(arena, .{ .probe_id = self.probe_id, .status = "cancelled" }) };
+    }
+
+    fn list(self: *State, arena: std.mem.Allocator, database: db.Database, req: serve.Request) !serve.Response {
+        const enabled = self.executable != null;
+        const ready = try runFinished(database);
+        const target_id = parseId(serve.queryParam(arena, req.query, "target") orelse "") orelse return error.BadId;
+        var out: std.Io.Writer.Allocating = .init(arena);
+        var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+        try j.beginObject();
+        try j.objectField("live");
+        try j.write(.{.{ .enabled = @as(u8, @intFromBool(enabled)), .busy = @as(u8, @intFromBool(enabled and (!ready or self.job.running()))) }});
+        _ = try queryRows(database, &out, &j, probe_rows, .{ .target_id = target_id }, 1);
+        try j.endObject();
+        return .{ .body = out.written() };
+    }
+
+    fn probeError(arena: std.mem.Allocator, err: anyerror) serve.Response {
+        return switch (err) {
+            error.ArchiveOnly => serve.errorJson(arena, 409, "Open the report with TARGET suite --serve to run new measurements."),
+            error.Busy => serve.errorJson(arena, 409, "Wait for the current suite or probe to finish."),
+            error.BadProbe, error.BadId => serve.errorJson(arena, 400, "Supply a target ID and valid probe inputs."),
+            error.NotFound => serve.errorJson(arena, 404, "No matching target, witness or probe."),
+            else => serve.errorJson(arena, 500, "Could not run the suite probe."),
+        };
+    }
 
     fn handle(ctx: *anyopaque, arena: std.mem.Allocator, api: []const u8, req: serve.Request) serve.Response {
         const self: *State = @ptrCast(@alignCast(ctx));
         const sql = eql(u8, api, "sql");
-        if (sql and !req.isPost()) return serve.methodNotAllowed(arena, "POST");
-        if (!sql and !req.isGet()) return serve.methodNotAllowed(arena, "GET, HEAD");
+        const start_probe = eql(u8, api, "bench/runs") or (eql(u8, api, "profile") and req.isPost());
+        const cancel_probe = eql(u8, api, "bench/cancel");
+        if ((sql or start_probe or cancel_probe) and !req.isPost()) return serve.methodNotAllowed(arena, "POST");
+        if (cancel_probe) return self.cancel(arena, req.body) catch |err| probeError(arena, err);
+        if (!sql and !start_probe and !req.isGet()) return serve.methodNotAllowed(arena, "GET, HEAD");
         const database = db.Database.openReadOnly(self.path) catch return serve.errorJson(arena, 503, "The suite database is unavailable.");
         defer database.close();
+        if (start_probe) return self.start(arena, database, api, req.body) catch |err| probeError(arena, err);
+        if (eql(u8, api, "probes")) return self.list(arena, database, req) catch |err| probeError(arena, err);
         if (sql) {
             const body = userQuery(arena, database, req.body) catch |err| return serve.errorJson(arena, 400, switch (err) {
                 error.BadSqlRequest => "Enter one read-only SQL query.",
@@ -358,25 +494,68 @@ const State = struct {
     fn later(_: *anyopaque, _: std.mem.Allocator, _: u32) ?serve.Response {
         return null;
     }
-    fn tick(_: *anyopaque) void {}
-    fn fds(_: *anyopaque, _: *std.ArrayList(c_int), _: std.mem.Allocator) void {}
+    fn tick(ctx: *anyopaque) void {
+        const self: *State = @ptrCast(@alignCast(ctx));
+        if (self.probe_id == 0) return;
+        self.job.poll(gpa);
+        if (!self.job.finished()) return;
+        self.complete() catch return;
+        self.job.deinit(gpa);
+        self.probe_id = 0;
+        if (self.scratch) |folder| {
+            std.Io.Dir.cwd().deleteTree(profile_command.io(), folder) catch {};
+            gpa.free(folder);
+            self.scratch = null;
+        }
+    }
+
+    fn complete(self: *State) !void {
+        if (self.job.succeeded()) return;
+        // The job and its descendants are gone. Recover a cancellation or
+        // abrupt failure while preserving any complete cases it committed.
+        const database = try db.Database.openProbeWriter(self.path);
+        defer database.close();
+        var message: [128]u8 = undefined;
+        try database.run(
+            \\INSERT INTO probes(probe_id,target_id,status,started_at_utc,finished_at_utc,summary)
+            \\VALUES (?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'),?4)
+            \\ON CONFLICT(probe_id) DO UPDATE SET status=excluded.status,finished_at_utc=excluded.finished_at_utc,summary=excluded.summary
+            \\WHERE probes.status='running'
+        , .{ self.probe_id, self.probe_target, if (self.job.cancelled) "cancelled" else "error", self.job.outcome(&message) });
+        try database.finish();
+    }
+
+    fn fds(ctx: *anyopaque, out: *std.ArrayList(c_int), allocator: std.mem.Allocator) void {
+        const self: *State = @ptrCast(@alignCast(ctx));
+        self.job.addFds(out, allocator);
+    }
+
+    fn shutdown(ctx: *anyopaque) void {
+        const self: *State = @ptrCast(@alignCast(ctx));
+        self.job.cancel();
+        const deadline = serve.nowNs() + std.time.ns_per_s;
+        while (self.probe_id != 0 and serve.nowNs() < deadline) {
+            tick(ctx);
+            if (self.probe_id != 0) _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        }
+    }
 };
 
-pub fn run(path: []const u8, options: serve.Options) noreturn {
+pub fn run(path: []const u8, executable: ?[]const u8, options: serve.Options) noreturn {
     const z_path = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch std.c._exit(2);
     const database = db.Database.openReadOnly(z_path) catch {
         serve.print("roc-star: cannot open suite database {s}\n", .{path});
         std.c._exit(2);
     };
     database.close();
-    var state: State = .{ .path = z_path };
+    var state: State = .{ .path = z_path, .executable = executable };
     serve.run(.{
         .ctx = &state,
         .handle = State.handle,
         .later = State.later,
         .tick = State.tick,
         .fds = State.fds,
-        .shutdown = State.tick,
+        .shutdown = State.shutdown,
         .what = path,
         .initial_route = "/suite",
     }, options);

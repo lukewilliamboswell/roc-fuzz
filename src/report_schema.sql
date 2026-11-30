@@ -63,6 +63,16 @@ CREATE TABLE targets (
     validity_json TEXT
 );
 
+CREATE TABLE probes (
+    probe_id INTEGER PRIMARY KEY,
+    target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    status TEXT NOT NULL CHECK (status IN ('running','verified','inconclusive','finding','error','cancelled')),
+    started_at_utc TEXT NOT NULL,
+    finished_at_utc TEXT,
+    summary TEXT
+);
+CREATE INDEX probes_target ON probes(target_id, probe_id);
+
 CREATE TABLE notes (
     note_id INTEGER PRIMARY KEY,
     target_id INTEGER REFERENCES targets(target_id),
@@ -127,6 +137,7 @@ CREATE TABLE bench_cases (
     axis_name TEXT,
     axis_source TEXT,
     in_fit INTEGER NOT NULL DEFAULT 1,
+    is_sentinel INTEGER NOT NULL DEFAULT 0,
     at_floor INTEGER NOT NULL DEFAULT 0,
     single_run INTEGER NOT NULL DEFAULT 0,
     wall_capped INTEGER NOT NULL DEFAULT 0,
@@ -564,6 +575,7 @@ CREATE TABLE solve_eval_nodes (
 CREATE TABLE profile_inputs (
     input_id INTEGER PRIMARY KEY,
     target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    probe_seq INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL,
     source_kind TEXT NOT NULL,
     witness_id INTEGER NOT NULL REFERENCES witnesses(witness_id),
@@ -585,28 +597,31 @@ CREATE TABLE profile_inputs (
 
 CREATE TABLE profile_weights (
     target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    probe_seq INTEGER NOT NULL DEFAULT 0,
     series TEXT NOT NULL,
     stack_id INTEGER NOT NULL REFERENCES stacks(stack_id),
     weight INTEGER NOT NULL,
-    PRIMARY KEY (target_id, series, stack_id)
+    PRIMARY KEY (target_id, probe_seq, series, stack_id)
 );
 
 CREATE TABLE profile_coverage_lines (
     target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    probe_seq INTEGER NOT NULL DEFAULT 0,
     source_id INTEGER NOT NULL REFERENCES source_files(source_id),
     line INTEGER NOT NULL,
     hits INTEGER,
     cpu_samples INTEGER,
     alloc_bytes INTEGER,
-    PRIMARY KEY (target_id, source_id, line)
+    PRIMARY KEY (target_id, probe_seq, source_id, line)
 );
 
 CREATE TABLE profile_coverage_functions (
     target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    probe_seq INTEGER NOT NULL DEFAULT 0,
     frame_id INTEGER NOT NULL REFERENCES frames(frame_id),
     edges_total INTEGER NOT NULL,
     edges_hit INTEGER NOT NULL,
-    PRIMARY KEY (target_id, frame_id)
+    PRIMARY KEY (target_id, probe_seq, frame_id)
 );
 
 -- ================= ERGONOMIC SQL VIEWS =================

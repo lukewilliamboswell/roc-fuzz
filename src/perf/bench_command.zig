@@ -33,7 +33,7 @@
 //! measured one by one, then fitted on the median of their medians with
 //! their spread as the noise. A declared `max_growth` is judged against
 //! these fits. Terminal summary first, then `bench.json`
-//! ("roc-star-bench/0"), folded stacks per case, and `bench.app.html`.
+//! ("roc-star-bench/0"), and folded stacks per case.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -243,6 +243,7 @@ pub fn onDealloc(len: usize) void {
 // Options
 
 pub const Options = struct {
+    drift_sentinel: bool = false,
     names: std.ArrayList([]const u8) = .empty,
     /// Cap on the metrics pass of one case.
     max_time_s: f64 = 3.0,
@@ -407,6 +408,8 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
         } else if (std.mem.startsWith(u8, arg, "--scale=")) {
             o.scale = parseSeconds(arg, "--scale=");
             if (!std.math.isFinite(o.scale.?) or o.scale.? > 1e6) fail("--scale must be a finite factor no larger than 1000000", .{});
+        } else if (suite_wire.active() and std.mem.eql(u8, arg, "--drift-sentinel")) {
+            o.drift_sentinel = true;
         } else if (std.mem.eql(u8, arg, "--in-process")) {
             o.in_process = true;
         } else if (std.mem.startsWith(u8, arg, "--timeout=")) {
@@ -460,7 +463,7 @@ fn printHelp() void {
         \\  --timeout=SECONDS     kill and report a case that runs longer (default 10x the passes' limits, at least 300)
         \\  --memory-limit=MB     kill and report a case whose process holds more (default half the machine's memory)
         \\  --no-cpu, --no-allocs skip the CPU sampling or allocation profile pass
-        \\  --output=DIR          where bench.json, bench.app.html and folded/ go (default .roc-star/bench)
+        \\  --output=DIR          where bench.json and folded/ go (default .roc-star/bench)
         \\  --serve               then serve the interactive report on 127.0.0.1 and open it: re-run a workload,
         \\                        try other sizes, see what changed (--port=N, --no-open: print the URL; Ctrl-C stops)
         \\  --source-dir=DIR      also look for the app's .roc files here (default: 4 levels below . and the executable's directory)
@@ -510,6 +513,7 @@ const Case = struct {
     /// Part of the slice of cases the growth is fitted over: false for a
     /// case of a grid that is off the slice along the fit axis.
     in_fit: bool = true,
+    is_sentinel: bool = false,
     /// Its net instructions cannot be told from an empty run's.
     at_floor: bool = false,
     runs: u64 = 0,
@@ -626,6 +630,7 @@ const Workload = struct {
     ceiling: CeilingVerdict = .{},
     /// Instances per case, when the cases have seeds.
     instances: usize = 0,
+    sentinel_drift: ?f64 = null,
 };
 
 const AxisGrowth = struct {
@@ -2659,6 +2664,7 @@ fn emitSuiteCase(w: *const Workload, c: *Case, index: usize) !void {
         .axis_name = w.axis,
         .axis_source = @tagName(w.plan.measure),
         .in_fit = c.in_fit and c.seed == null,
+        .is_sentinel = c.is_sentinel,
         .at_floor = counters.available and c.runs != 0 and c.summary[1].median <= floorTolerance(),
         .single_run = c.runs == 1,
         .wall_capped = c.wall_capped or c.cpu_wall_capped,
@@ -2701,7 +2707,11 @@ fn emitSuiteCase(w: *const Workload, c: *Case, index: usize) !void {
     try j.beginObject();
     for (metric_names, c.values, 0..) |name, raw, m| {
         if ((m == 1 or m == 2) and !counters.available) continue;
-        const count = if (c.instances.len == 0) raw.len else c.summary[m].n;
+        var count = raw.len;
+        if (c.instances.len > 0) {
+            count = 0;
+            for (c.instances) |instance| count += @intFromBool(instance.failed == null);
+        }
         const samples = try a.alloc(f64, count);
         if (c.instances.len == 0) {
             for (samples, raw) |*out_sample, value| out_sample.* = @floatFromInt(value);
@@ -2744,7 +2754,11 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
     try j.objectField("headline");
     try j.write(headlineName());
     try j.objectField("validity");
-    try j.write(.{ .machine_busy = busy != null, .busy_reasons_json = if (busy) |reason| &[_][]const u8{reason} else &[_][]const u8{} });
+    try j.write(.{
+        .machine_busy = busy != null,
+        .busy_reasons_json = busy_measurements,
+        .sentinel_drift = if (workloads.len == 1) workloads[0].sentinel_drift else null,
+    });
     // The empty region's cost, subtracted from every run's instructions and
     // cycles (time is not corrected).
     try j.objectField("floor");
@@ -3709,6 +3723,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
 
 /// Why this run's times are not to be trusted, when the machine looked busy.
 var busy: ?[]const u8 = null;
+var busy_measurements: struct { median_relative_time_mad: ?f64 = null, taken_signal_fraction: ?f64 = null } = .{};
 
 /// A busy machine shows as runs whose times vary much more than their
 /// instruction counts, and as sampling signals that arrive coalesced
@@ -3727,9 +3742,13 @@ fn busyWords(arena: std.mem.Allocator, workloads: []const Workload) ?[]const u8 
     if (spreads.items.len > 0) {
         std.mem.sort(f64, spreads.items, {}, std.sort.asc(f64));
         const median = spreads.items[spreads.items.len / 2];
-        if (median > max_spread) reasons.print(arena, "times of the same case vary by {d:.0}% (median over the cases)", .{median * 100}) catch {};
+        if (median > max_spread) {
+            busy_measurements.median_relative_time_mad = median;
+            reasons.print(arena, "times of the same case vary by {d:.0}% (median over the cases)", .{median * 100}) catch {};
+        }
     }
     if (ticks > 1000 and @as(f64, @floatFromInt(signals)) < 0.8 * @as(f64, @floatFromInt(ticks))) {
+        busy_measurements.taken_signal_fraction = @as(f64, @floatFromInt(signals)) / @as(f64, @floatFromInt(ticks));
         reasons.print(arena, "{s}only {d:.0}% of the sampling signals sent were taken, so the measured thread was often waiting for a CPU", .{ if (reasons.items.len == 0) "" else "; ", 100 * @as(f64, @floatFromInt(signals)) / @as(f64, @floatFromInt(ticks)) }) catch {};
     }
     if (reasons.items.len == 0) return null;
@@ -4327,6 +4346,40 @@ fn headlineRow(w: *const Workload) ?GrowthRow {
     return null;
 }
 
+fn runSentinel(arena: std.mem.Allocator, gpa: std.mem.Allocator, raw: *capture.RawStacks, w: *Workload, options: *const Options, started: u64) void {
+    if (w.cases.len < 2) return;
+    var pick: ?*const Case = null;
+    for (w.cases) |*c| {
+        const size = c.size orelse continue;
+        if (c.runs == 0 or c.failed != null) continue;
+        if (pick == null or size < pick.?.size.?) pick = c;
+    }
+    const base = pick orelse return;
+    var sentinel: Case = .{
+        .label = std.fmt.allocPrint(arena, "Sentinel · {s}", .{base.label}) catch fail("out of memory", .{}),
+        .size = base.size,
+        .bytes = base.bytes,
+        .params = base.params,
+        .sweep = base.sweep,
+        .seed = base.seed,
+        .in_fit = false,
+        .is_sentinel = true,
+        .start_offset_ms = (nowNs() - started) / std.time.ns_per_ms,
+    };
+    var brief = options.*;
+    brief.min_runs = 3;
+    brief.max_runs = 2000;
+    brief.min_time_s = 0.03;
+    brief.max_time_s = 0.1;
+    brief.cpu = false;
+    brief.allocs = false;
+    runCase(arena, gpa, raw, w, &sentinel, &brief);
+    emitSuiteCase(w, &sentinel, w.cases.len * 2) catch |err| fail("cannot record sentinel: {s}", .{@errorName(err)});
+    if (sentinel.failed == null and base.summary[0].median > 0 and sentinel.runs >= 3) {
+        w.sentinel_drift = (sentinel.summary[0].median - base.summary[0].median) / base.summary[0].median;
+    }
+}
+
 pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     clock_tick_ns = profile_command.clockTickNs() orelse 1;
     host = adapter;
@@ -4465,6 +4518,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
             if (@atomicLoad(bool, &interrupted, .acquire) and c.failed != null) c.failed = "interrupted while it ran";
             if (c.failed) |why| bench_serve.progress("failed\t{s}\t{s}", .{ c.label, why });
         }
+    }
+    if (o.drift_sentinel and !@atomicLoad(bool, &interrupted, .acquire)) {
+        for (workloads.items) |*w| runSentinel(arena, gpa, &raw, w, &o, started);
     }
     armed = false;
     if (tty) writeFd(1, "\r\x1b[K");

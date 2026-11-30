@@ -828,7 +828,11 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
         initHost();
         suite.run(@intCast(argc.*), argv.*, .{ .count = &benchTargetCount, .name = &benchName, .kind = &suiteKind, .instrumented = perf_capture.sancov().counters.len > 0 });
     } else if (std.mem.eql(u8, command, "serve")) {
-        suite.serveSaved(@intCast(argc.*), argv.*);
+        suite.serveSaved(@intCast(argc.*), argv.*, false);
+    } else if (std.mem.eql(u8, command, "__suite_live")) {
+        suite.serveSaved(@intCast(argc.*), argv.*, true);
+    } else if (std.mem.eql(u8, command, "__suite_probe")) {
+        suite.probeCli(@intCast(argc.*), argv.*);
     }
 }
 

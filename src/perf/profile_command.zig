@@ -67,6 +67,7 @@ pub const UnwindChoice = enum { auto, @"frame-pointers", tables };
 
 pub const Options = struct {
     paths: std.ArrayList([]const u8) = .empty,
+    probe_inputs_only: bool = false,
     time_s: ?f64 = null,
     iterations: ?u64 = null,
     output: []const u8 = ".roc-star/profile",
@@ -184,7 +185,9 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
     var index: usize = 2;
     while (index < argc) : (index += 1) {
         const arg = std.mem.span(argv[index]);
-        if (std.mem.startsWith(u8, arg, "--time=")) {
+        if (suite_wire.active() and std.mem.eql(u8, arg, "--probe-inputs-only")) {
+            options.probe_inputs_only = true;
+        } else if (std.mem.startsWith(u8, arg, "--time=")) {
             options.time_s = std.fmt.parseFloat(f64, arg[7..]) catch fail("invalid --time: {s}", .{arg[7..]});
         } else if (std.mem.startsWith(u8, arg, "--iterations=")) {
             options.iterations = std.fmt.parseInt(u64, arg[13..], 10) catch fail("invalid --iterations: {s}", .{arg[13..]});
@@ -920,7 +923,7 @@ var last_summary: Summary = .{};
 /// files sorted by name), else `.roc-star/corpus` when it exists.
 fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]const u8) []Item {
     var items: std.ArrayList(Item) = .empty;
-    const examples = host.examples(arena) catch |err| fail("cannot prepare examples: {s}", .{@errorName(err)});
+    const examples = if (options.probe_inputs_only) &.{} else host.examples(arena) catch |err| fail("cannot prepare examples: {s}", .{@errorName(err)});
     for (examples) |example| {
         items.append(arena, .{ .name = std.fmt.allocPrint(arena, "example/{s}", .{example.name}) catch fail("out of memory", .{}), .bytes = example.bytes }) catch fail("out of memory", .{});
     }
@@ -933,7 +936,15 @@ fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]co
         for (options.paths.items) |path| addPath(arena, &items, path) catch |err| fail("cannot read {s}: {s}", .{ path, @errorName(err) });
         source.* = std.mem.join(arena, " ", options.paths.items) catch "paths";
     }
-    if (items.items.len == 0) fail("no inputs: the target declares no examples and no corpus was given", .{});
+    if (items.items.len == 0) {
+        const message = "No saved inputs or declared examples are available for profiling.";
+        if (suite_wire.active()) {
+            suite_wire.emit(.profile_report, .{ .notes = &[_][]const u8{message} });
+            suite_wire.emit(.verdict, @as(u8, 1));
+            std.c._exit(1);
+        }
+        fail("no inputs: the target declares no examples and no corpus was given", .{});
+    }
     return items.items;
 }
 

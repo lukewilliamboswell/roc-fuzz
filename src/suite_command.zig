@@ -38,7 +38,10 @@ pub const Host = struct {
     instrumented: bool,
 };
 
+const Probe = struct { seq: i64, sizes: ?[]const u8 = null, witnesses: []const i64 = &.{} };
+
 const Options = struct {
+    probe: ?Probe = null,
     path: ?[:0]const u8 = null,
     name: ?[]const u8 = null,
     only: ?[]const u8 = null,
@@ -47,6 +50,7 @@ const Options = struct {
     fuzz_option_count: usize = 0,
     source_dirs: [16][]const u8 = undefined,
     source_count: usize = 0,
+    sentinel: bool = false,
     timeout: ?u64 = null,
     serve_options: ?serve.Options = null,
     help: bool = false,
@@ -135,6 +139,8 @@ fn parse(argc: usize, argv: [*][*:0]u8) !Options {
             server.port = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             server.open_browser = false;
+        } else if (std.mem.eql(u8, arg, "--sentinel")) {
+            result.sentinel = true;
         } else if (std.mem.eql(u8, arg, "--serve")) {
             want_serve = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
@@ -167,6 +173,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\--time sets the fuzz campaign duration (default 60 seconds).
             \\--timeout sets the total deadline per target.
             \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
+            \\--sentinel remeasures the smallest benchmark case at the end of its sweep.
             \\
         , .{});
         std.c._exit(0);
@@ -264,7 +271,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     defer if (server) |*child| child.kill(io);
     if (options.serve_options) |server_options| {
         var args: std.ArrayList([]const u8) = .empty;
-        try args.appendSlice(a, &.{ exe, "serve", path });
+        try args.appendSlice(a, &.{ exe, "__suite_live", path });
         if (server_options.port) |port| try args.append(a, try std.fmt.allocPrint(a, "--port={d}", .{port}));
         if (!server_options.open_browser) try args.append(a, "--no-open");
         server = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .pgid = 0 });
@@ -276,7 +283,8 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         const target_start = profile.nowNs();
         try database.run("UPDATE targets SET status='running',started_ms=?1 WHERE target_id=?2", .{ elapsed(started), member.id });
         profile.print("suite [{d}/{d}] {s} {s}\n", .{ member.id, members.items.len, member.kind.filterName(), member.name });
-        const result = try runMember(a, exe, scratch, member, &database, options, target_start, host.instrumented);
+        const result = runMember(a, exe, scratch, member, &database, options, target_start, host.instrumented) catch |err|
+            Result{ .status = .@"error", .summary = @errorName(err) };
         try database.run(
             "UPDATE targets SET status=?1,duration_ms=?2,summary_line=coalesce(?3,summary_line,?1),trust_level=coalesce(trust_level,?4) WHERE target_id=?5",
             .{ @tagName(result.status), elapsed(target_start), result.summary, if (result.status == .@"error") "degraded" else if (result.status == .passed_bounded) "caveat" else "full", member.id },
@@ -287,15 +295,7 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
     try database.run("UPDATE run_meta SET status=?1,finished_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1", .{
         if (exit == 0) "completed" else if (exit == 130) "interrupted" else if (exit == 2) "error" else "findings",
     });
-    const finalize_start = profile.nowNs();
-    while (true) {
-        database.finish() catch |err| {
-            if (err != error.DatabaseBusy or elapsed(finalize_start) >= 5000) return err;
-            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
-            continue;
-        };
-        break;
-    }
+    try finishDatabase(database);
     database.close();
     db_open = false;
     profile.print("Suite report: {s}\n", .{path});
@@ -313,6 +313,18 @@ fn runSuite(argc: usize, argv: [*][*:0]u8, host: Host, options: Options) !u8 {
         }
     }
     return exit;
+}
+
+fn finishDatabase(database: db.Database) !void {
+    const started = profile.nowNs();
+    while (true) {
+        database.finish() catch |err| {
+            if (err != error.DatabaseBusy or elapsed(started) >= 5000) return err;
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
+            continue;
+        };
+        return;
+    }
 }
 
 const Result = struct { status: Status, summary: ?[]const u8 = null };
@@ -339,26 +351,35 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         },
         .profile => {
             try args.appendSlice(a, &.{ "profile", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
-            if (std.Io.Dir.cwd().access(io, corpus, .{})) |_| try args.append(a, corpus) else |_| {}
-            if (try stageWorstWitnesses(a, io, database.*, member, report_dir)) |paths| try args.append(a, paths);
+            if (options.probe) |probe| {
+                try args.append(a, "--probe-inputs-only");
+                try args.append(a, try stageProbeInputs(a, io, database.*, member, report_dir, probe.witnesses));
+            } else {
+                if (std.Io.Dir.cwd().access(io, corpus, .{})) |_| try args.append(a, corpus) else |_| {}
+                if (try stageWorstWitnesses(a, io, database.*, member, report_dir)) |paths| try args.append(a, paths);
+            }
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
         },
         .bench_workload, .bench_scenario => {
             try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             try args.appendSlice(a, options.source_dirs[0..options.source_count]);
+            if (options.sentinel) try args.append(a, "--drift-sentinel");
+            if (options.probe) |probe| if (probe.sizes) |sizes| {
+                try args.append(a, try std.fmt.allocPrint(a, "--sizes={s}", .{sizes}));
+            };
         },
     }
-    var child = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .stdout = .pipe, .pgid = 0 });
-    const group = child.id.?;
+    var child = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .stdout = .pipe, .pgid = if (options.probe == null) 0 else null });
+    const group = if (options.probe == null) -child.id.? else child.id.?;
     defer {
-        _ = std.c.kill(-group, .KILL);
+        _ = std.c.kill(group, .KILL);
         if (child.stdout) |file| {
             file.close(io);
             child.stdout = null;
         }
         child.kill(io);
     }
-    var state: ingest.State = .{};
+    var state: ingest.State = .{ .probe_seq = if (options.probe) |p| p.seq else 0 };
     defer state.deinit();
     var pending: std.ArrayList(u8) = .empty;
     const gpa = std.heap.c_allocator;
@@ -374,7 +395,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             const waited = std.c.waitpid(pid, &status_bits, std.c.W.NOHANG);
             if (waited == pid) {
                 child.id = null;
-                _ = std.c.kill(-group, .KILL);
+                _ = std.c.kill(group, .KILL);
             } else if (waited < 0 and std.posix.errno(waited) != .INTR) return error.CannotWaitForSuiteWorker;
         }
         if (child.id != null and stopped == null) {
@@ -383,7 +404,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             } else if (options.timeout) |timeout| {
                 if (elapsed(started) >= timeout) stopped = "Target exceeded its suite deadline";
             }
-            if (stopped != null) _ = std.c.kill(-group, .KILL);
+            if (stopped != null) _ = std.c.kill(group, .KILL);
         }
         var pfd: [1]std.c.pollfd = .{.{ .fd = if (pipe_open) stream else -1, .events = std.c.POLL.IN, .revents = 0 }};
         if (!pipe_open and child.id == null) break;
@@ -445,6 +466,76 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     } };
 }
 
+pub fn probeCli(argc: usize, argv: [*][*:0]u8) noreturn {
+    const code = probeRun(argc, argv) catch |err| fail(err);
+    std.c._exit(code);
+}
+
+fn probeRun(argc: usize, argv: [*][*:0]u8) !u8 {
+    if (argc < 6 or argc > 70) return error.InvalidProbeRequest;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = std.mem.span(argv[2]);
+    const id = try std.fmt.parseInt(i64, std.mem.span(argv[3]), 10);
+    const seq = try std.fmt.parseInt(i64, std.mem.span(argv[4]), 10);
+    if (id < 1 or seq < 1) return error.InvalidProbeRequest;
+    var database = try db.Database.openProbeWriter(path);
+    defer database.close();
+    // No statement survives across measurement or final checkpoint.
+    const member: Member = blk: {
+        const stmt = try database.prepare("SELECT name,kind FROM targets WHERE target_id=?");
+        defer stmt.finalize();
+        try stmt.bindInt(1, id);
+        if (try stmt.step() != .row) return error.UnknownProbeTarget;
+        const name = try a.dupe(u8, stmt.column(0).text);
+        const kind = std.meta.stringToEnum(Kind, stmt.column(1).text) orelse return error.InvalidProbeTarget;
+        break :blk .{ .id = id, .name = name, .kind = kind };
+    };
+    const scratch = std.mem.span(argv[5]);
+    var probe: Probe = .{ .seq = seq };
+    switch (member.kind) {
+        .bench_workload => if (argc == 7) {
+            probe.sizes = std.mem.span(argv[6]);
+        } else if (argc != 6) return error.InvalidProbeSizes,
+        .bench_scenario => if (argc != 6) return error.InvalidProbeSizes,
+        .profile => {
+            if (argc == 6) return error.MissingProbeWitnesses;
+            const ids = try a.alloc(i64, argc - 6);
+            for (ids, 6..) |*witness, i| witness.* = try std.fmt.parseInt(i64, std.mem.span(argv[i]), 10);
+            probe.witnesses = ids;
+        },
+        else => return error.InvalidProbeTarget,
+    }
+    try database.run("INSERT INTO probes(probe_id,target_id,status,started_at_utc) VALUES (?,?,'running',strftime('%Y-%m-%dT%H:%M:%fZ','now'))", .{ seq, id });
+    const result = runMember(a, std.mem.span(argv[0]), scratch, member, &database, .{ .probe = probe }, profile.nowNs(), false) catch |err|
+        Result{ .status = .@"error", .summary = @errorName(err) };
+    try database.run("UPDATE probes SET status=?,summary=?,finished_at_utc=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE probe_id=?", .{ @tagName(result.status), result.summary, seq });
+    try finishDatabase(database);
+    return result.status.exitCode();
+}
+
+fn stageProbeInputs(a: Allocator, io: std.Io, database: db.Database, member: Member, report_dir: []const u8, witnesses: []const i64) ![]const u8 {
+    if (witnesses.len == 0) return error.MissingProbeWitnesses;
+    const stmt = try database.prepare(
+        \\SELECT w.raw_bytes FROM witnesses w WHERE witness_id=?1 AND EXISTS (
+        \\ SELECT 1 FROM profile_inputs p WHERE p.target_id=?2 AND p.witness_id=w.witness_id
+        \\)
+    );
+    defer stmt.finalize();
+    const folder = try std.fs.path.join(a, &.{ report_dir, "selected-witnesses" });
+    try std.Io.Dir.cwd().createDirPath(io, folder);
+    for (witnesses) |id| {
+        try stmt.bindInt(1, id);
+        try stmt.bindInt(2, member.id);
+        if (try stmt.step() != .row) return error.UnknownProbeWitness;
+        const path = try std.fmt.allocPrint(a, "{s}/{d}.bin", .{ folder, id });
+        try quality.atomicWrite(a, path, stmt.column(0).blob);
+        try stmt.reset();
+    }
+    return folder;
+}
+
 fn stageWorstWitnesses(a: Allocator, io: std.Io, database: db.Database, member: Member, report_dir: []const u8) !?[]const u8 {
     const query = try database.prepare(
         \\SELECT DISTINCT w.witness_id, w.raw_bytes FROM fuzz_worst_frontier f
@@ -471,7 +562,7 @@ fn hash(bytes: []const u8) [32]u8 {
     return result;
 }
 
-pub fn serveSaved(argc: usize, argv: [*][*:0]u8) noreturn {
+pub fn serveSaved(argc: usize, argv: [*][*:0]u8, live: bool) noreturn {
     if (argc == 3 and (std.mem.eql(u8, std.mem.span(argv[2]), "--help") or std.mem.eql(u8, std.mem.span(argv[2]), "-h"))) {
         profile.print("TARGET serve RESULTS.sqlite [--port=N] [--no-open]\n", .{});
         std.c._exit(0);
@@ -485,6 +576,10 @@ pub fn serveSaved(argc: usize, argv: [*][*:0]u8) noreturn {
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             options.open_browser = false;
         } else fail(error.UnknownServeOption);
+    }
+    if (live) {
+        const exe = std.process.executablePathAlloc(profile.io(), std.heap.c_allocator) catch fail(error.CannotLocateSuiteExecutable);
+        serve.runLiveSuite(std.mem.span(argv[2]), exe, options);
     }
     serve.runSuite(std.mem.span(argv[2]), options);
 }

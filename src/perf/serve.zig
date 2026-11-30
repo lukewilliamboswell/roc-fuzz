@@ -116,7 +116,11 @@ pub const App = struct {
 };
 
 pub fn runSuite(path: []const u8, options: Options) noreturn {
-    @import("suite_serve.zig").run(path, options);
+    @import("suite_serve.zig").run(path, null, options);
+}
+
+pub fn runLiveSuite(path: []const u8, executable: []const u8, options: Options) noreturn {
+    @import("suite_serve.zig").run(path, executable, options);
 }
 
 pub const Options = struct { port: ?u16 = null, open_browser: bool = true };
