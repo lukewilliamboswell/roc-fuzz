@@ -402,7 +402,7 @@ SuiteView := [].{
 						Engine.element("th", [], [Engine.text("Note")]),
 					])]),
 					Engine.element("tbody", [], [
-						Engine.each(links, |r| "${Decode.text(r, "from_target_id")}->${Decode.text(r, "to_target_id")}:${Decode.text(r, "link_kind")}", |entry| {
+						Engine.each(links, |r| Decode.text(r, "link_id"), |entry| {
 							row = entry.field(|r| r)
 							from_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "from_target_id"), x.key))
 							to_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "to_target_id"), x.key))

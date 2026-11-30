@@ -264,6 +264,16 @@
       .suite-navigation .tab { padding: 2px 4px; border-bottom: none; text-decoration: none; }
       .suite-navigation a:hover { color: var(--accent); }
       .suite-report > .suite-document, .suite-report > .suite-panel { max-width: 1180px; margin: auto; }
+      .suite-welcome {
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+        width: min(1132px, calc(100% - 48px)); margin: 20px auto 0; padding: 12px 14px;
+        border: 1px solid var(--line); border-inline-start: 3px solid var(--accent);
+        border-radius: 8px; color: var(--ink); background: var(--info-bg);
+      }
+      .suite-welcome-copy { max-width: 84ch; }
+      .suite-welcome p { margin: 4px 0 0; }
+      .suite-welcome a { color: var(--info); }
+      .suite-welcome button { flex: none; font-size: 12px; }
       .suite-document { padding: 24px 24px 64px; }
       .suite-report h1 { font-size: 22px; font-weight: 650; letter-spacing: -.018em; margin: 0; }
       .suite-report h2 { margin: 14px 0 8px; font-size: 16px; letter-spacing: -.012em; }
@@ -509,6 +519,7 @@
         .suite-micro-box { display: none; }
       }
       @media (max-width: 560px) {
+        .suite-welcome { width: calc(100% - 24px); flex-wrap: wrap; gap: 8px; }
         .suite-document { padding: 18px 12px 48px; }
         .suite-navigation { padding: 9px 12px; }
         .suite-environment-card { right: auto; left: 0; }

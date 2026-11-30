@@ -24,6 +24,7 @@ SuiteApp := [].{
 		secondary : Engine.Cell(st, Str),
 		focus : Engine.Cell(st, Str),
 		theme : Engine.Cell(st, Str),
+		welcome_dismissed : Engine.Cell(st, Bool),
 	}
 
 	lookup : List(SuiteApp.Entry), Route.Location -> Try(SuiteApp.Entry, [Missing])
@@ -84,6 +85,7 @@ SuiteApp := [].{
 				[cells.cache.update(|xs| xs.keep_if(|e| e.path != r.path or e.token != r.token).append(entry))]
 			})),
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
+			SuiteApp.welcome(cells.welcome_dismissed),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
 				if kind == "sql" {
 					Html.div("suite-document", [SqlView.view(token)])
@@ -113,6 +115,25 @@ SuiteApp := [].{
 			})),
 		])
 	}
+
+	welcome : Engine.Cell(st, Bool) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	welcome = |dismissed| Engine.when(
+		dismissed.signal().map(|hidden| !hidden),
+		|| Engine.element("aside", [Engine.class("suite-welcome"), Engine.attr("aria-label", "About the experimental suite report"), Engine.test_id("suite-welcome")], [
+			Html.div("suite-welcome-copy", [
+				Engine.element("strong", [], [Engine.text("This suite report is experimental")]),
+				Html.p("I’m exploring ways to present suite results so you can spot problems quickly and understand what happened in a run. The design is still evolving, and I’d love your help improving it.", ""),
+				Engine.element("p", [], [
+					Engine.text("If the report helped or something was hard to understand, "),
+					Engine.element("a", [Engine.attr("href", "https://github.com/lukewilliamboswell/roc-star/issues")], [Engine.text("please share your feedback on GitHub")]),
+					Engine.text("."),
+				]),
+			]),
+			Html.button("Dismiss", [Engine.attr("aria-label", "Dismiss experimental report banner"), Engine.test_id("suite-welcome-dismiss")], Engine.handle(|_| [dismissed.set(True)])),
+		]),
+		|| Engine.text(""),
+	)
 
 	navigation : Signal(ctx, Route.Location), Signal(ctx, Decode.Slice), SuiteApp.Cells(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
