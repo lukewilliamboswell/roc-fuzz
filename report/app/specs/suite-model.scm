@@ -7,7 +7,7 @@
     (expect-text (test-id "model-horizon") "Bounded at depth 2 · 10 unique states · the search made no claim beyond this depth")
     (expect-visible (text "FIFO"))
     (expect-absent (test-id "model-field-change"))
-    (click (text "Next step"))
+    (click (test-id "model-next-step"))
     (expect-text (test-id "model-field-change") "count · 0 → 1")
     (expect-visible (text "Close"))
   ))

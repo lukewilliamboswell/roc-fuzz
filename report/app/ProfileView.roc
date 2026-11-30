@@ -112,7 +112,8 @@ ProfileView := [].{
 														"Input cost",
 														"suite-panel suite-profile-plot",
 														[
-															Html.h2_s(items.lift().map(|rs| "Cost of each saved input (${rs.len().to_str()} inputs)"), []),
+															Html.h2_s(items.lift().map(|rs| "Cost of each saved input (${rs.len().to_str()} ${if rs.len() == 1 { "input" } else { "inputs" }})"), []),
+															Html.p("Select a point to inspect it. Drag across the plot to select several inputs.", "bench-section-note"),
 															Html.div(
 																"toolbar",
 																["Per byte", "Log–log", "Linear"].map(
@@ -134,7 +135,10 @@ ProfileView := [].{
 																),
 															),
 															ProfileView.input_chart(geometry, brush.lift(), input),
-															Html.p("● Accepted corpus · ■ Example · ◆ Worst-case witness · ○ Rejected corpus", "muted"),
+															Html.div("suite-plot-legend", [
+																Html.p("Accepted corpus", "plot-key accepted"), Html.p("Example", "plot-key typical"),
+																Html.p("Worst-case witness", "plot-key worst"), Html.p("Rejected corpus", "plot-key budget"),
+															]),
 														],
 													)
 												},
@@ -142,27 +146,23 @@ ProfileView := [].{
 											Html.div(
 												"suite-panel suite-profile-selected",
 												[
-													Html.p_s(
-														items.map2(
-															visible,
-															|all, filtered| if all.len() == filtered.len() {
-																"${all.len().to_str()} saved inputs"
-															} else {
-																"${filtered.len().to_str()} of ${all.len().to_str()} inputs selected"
-															},
-														),
-														[Engine.class("muted")],
-													),
+													Html.h2_s(selection.map(|r| {
+														name = Decode.text(r, "name")
+														if name.is_empty() { "Selected input" } else { "Selected input · ${name}" }
+													}), []),
+													Html.p_s(selection.map(ProfileView.input_summary), [Engine.class("bench-section-note")]),
+													WitnessView.preview(token, selection.map(|r| Decode.text(r, "witness_id"))),
 													Engine.when(brush.signal().map(|r| r.filter != All), || Html.button("Clear input selection", [], brush.update(|_| ProfileView.blank_brush)), || Engine.text("")),
-													SliceUi.pick(visible, "input_id", "name", "Input", input),
-													SliceUi.detail("Selected input", selection, [ProfileView.col("name", "Name"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("ns_iqr", "Middle 50% width (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")]),
-													WitnessView.view(token, selection.map(|r| Decode.text(r, "witness_id"))),
+													Engine.when(visible.map(|rs| rs.len() > 1), || SliceUi.pick(visible, "input_id", "name", "Saved input", input), || Engine.text("")),
 												],
 											),
 										],
 									),
 
-									ReportTable.named("Saved inputs", [ProfileView.col("name", "Input"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")], visible),
+									Engine.element("details", [Engine.class("suite-lens-details")], [
+										Engine.element("summary", [], [Engine.text("Saved inputs table")]),
+										ReportTable.named("Saved inputs", [ProfileView.col("name", "Input"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")], visible),
+									]),
 								],
 							)
 						} else {
@@ -273,6 +273,20 @@ ProfileView := [].{
 		},
 	)
 
+	input_summary : Decode.Row -> Str
+	input_summary = |row| {
+		unit = |key, format| Decode.number(row, key).map_ok(|value| Fmt.unit(value, format)) ?? ""
+		bytes = unit("byte_len", "bytes")
+		instructions = Decode.number(row, "insns_median").map_ok(|value| "${Fmt.compact(value)} instructions") ?? ""
+		time = unit("ns_median", "ns")
+		spread = unit("ns_iqr", "ns")
+		Str.join_with([
+			bytes, instructions,
+			if time.is_empty() { "" } else { "median ${time}" },
+			if spread.is_empty() { "" } else { "middle 50% spread ${spread}" },
+		].drop_if(Str.is_empty), " · ")
+	}
+
 	Position : { x : U64, y : U64 }
 	Brush : { drag : [Idle, Dragging(ProfileView.Position, ProfileView.Position)], filter : [All, Brushed(Set(Str))], hover : Str, lens : Str }
 
@@ -369,7 +383,7 @@ ProfileView := [].{
 	scatter : List(Decode.Row), Str -> Chart.Layout
 	scatter = |items, mode| {
 		points = items.fold([], |xs, r| {
-			series = match Decode.text(r, "source_kind") { "example" => 1, "worst_witness" => 2, "corpus_rejected" => 4, _ => 0 }
+			series = match Decode.text(r, "source_kind") { "example" => 0, "worst_witness" => 4, "corpus_rejected" => 3, _ => 1 }
 			xs.concat(Chart.point(r, "byte_len", "ns_median", "input_id", "name", series))
 		})
 		scale = match mode { "Per byte" => NormalizedPerX, "Log–log" => Log10, _ => Linear }

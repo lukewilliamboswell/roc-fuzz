@@ -3,6 +3,7 @@ import pf.Html
 import Route
 import Decode
 import ReportTable
+import SqlView
 import Fmt
 
 SuiteView := [].{
@@ -92,8 +93,8 @@ SuiteView := [].{
 		_ => "var(--ok)"
 	}
 
-	timeline : List(Decode.Row) -> Str
-	timeline = |entries| {
+	timeline : List(Decode.Row), Str -> Str
+	timeline = |entries, token| {
 		started = entries.keep_if(|row| !Decode.text(row, "started_ms").is_empty())
 		extent = started.fold(1.F64, |latest, row| {
 			start = Decode.number(row, "started_ms") ?? 0
@@ -108,21 +109,30 @@ SuiteView := [].{
 			width = Fmt.fixed((duration / extent * 776).max(2), 2)
 			fill = if Decode.text(row, "trust_level") == "caveat" { "var(--warnc)" } else { SuiteView.timeline_color(Decode.text(row, "status")) }
 			label = Fmt.xml("${Decode.text(row, "name")} · ${SuiteView.status(Decode.text(row, "status"))} · ${Fmt.fixed(duration / 1000, 2)} s")
-			"<rect x=\"${x}\" y=\"0\" width=\"${width}\" height=\"6\" rx=\"2\" fill=\"${fill}\"><title>${label}</title></rect>"
+			href = Fmt.xml(SuiteView.target_href(row, token))
+			"<a href=\"${href}\" aria-label=\"${label}\"><rect x=\"${x}\" y=\"0\" width=\"${width}\" height=\"6\" rx=\"2\" fill=\"${fill}\"><title>${label}</title></rect></a>"
 		})
 		label = "${Fmt.fixed(extent / 1000, 2)} s"
 		"<svg class=\"suite-svg\" viewBox=\"0 0 776 6\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Serial execution over ${label}\"><rect x=\"0\" y=\"0\" width=\"776\" height=\"6\" rx=\"2\" fill=\"var(--line)\"/>${Str.join_with(segments, "")}</svg>"
 	}
 
 	counts : List(Decode.Row) -> Str
-	counts = |entries| {
-		keys = ["running", "pending", "verified", "passed_bounded", "improved", "inconclusive", "finding", "error"]
-		labels = ["running", "waiting", "verified", "passed within bounds", "improved", "inconclusive", "findings", "errors"]
-		parts = keys.map_with_index(|key, i| {
-			n = entries.keep_if(|row| Decode.text(row, "status") == key).len()
-			if n == 0 { "" } else { "${n.to_str()} ${labels.get(i) ?? key}" }
-		}).keep_if(|part| !part.is_empty())
-		Str.join_with(parts, " · ")
+	counts = |rows| {
+		groups = [("Needs attention", "need attention"), ("Passed with caveats", "passed with caveats"), ("Passed", "passed"), ("In progress", "in progress")]
+		Str.join_with(groups.fold([], |parts, (label, caption)| {
+			n = rows.keep_if(|row| SuiteView.group(row) == label).len()
+			if n == 0 { parts } else { parts.append("${n.to_str()} ${caption}") }
+		}), " · ")
+	}
+
+	overview_badge : List(Decode.Row) -> (Str, Str)
+	overview_badge = |rows| {
+		groups = rows.map(SuiteView.group)
+		if groups.contains("Needs attention") { ("Attention required", "problem") }
+		else if groups.contains("In progress") { ("In progress", "running") }
+		else if groups.contains("Passed with caveats") { ("Caveats", "caution") }
+		else if groups.contains("Passed") { ("Passed", "pass") }
+		else { ("", "") }
 	}
 
 	filters = [("", "All"), ("solve", "Proofs"), ("model", "State machines"), ("fuzz", "Fuzz"), ("bench", "Benchmarks"), ("profile", "Profiles")]
@@ -273,22 +283,29 @@ SuiteView := [].{
 		])
 	}
 
-	view : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-	view = |data, token, sql_href| Engine.state({ tab: "checks", filter: "" }, |panel| {
+	view : Signal(ctx, Decode.Slice), Signal(ctx, Str) -> Elem(ctx)
+	view = |data, token| Engine.state({ tab: "checks", filter: "" }, |panel| {
 		inventory = data.map(|d| Decode.rows(d, "targets")).lift()
 		state = panel.signal()
 		shown = inventory.map2(state, |rows, selection| rows.keep_if(|r| Decode.text(r, "kind").starts_with(selection.filter)))
 		Html.div("suite-hub", [
 			Html.p_s(inventory.map(SuiteView.elapsed), [Engine.class("suite-kicker")]),
-			Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(inventory.map(SuiteView.headline))]),
+			Html.div("suite-title-row", [
+				Engine.element("h1", [Engine.test_id("suite-title")], [Engine.text_s(inventory.map(SuiteView.headline))]),
+				Engine.when(inventory.map(|rows| !rows.is_empty()), || Html.span_s(inventory.map(|rows| SuiteView.overview_badge(rows).0), [
+					Engine.class_s(inventory.map(|rows| "suite-badge suite-overview-badge ${SuiteView.overview_badge(rows).1}")),
+				]), || Engine.text("")),
+			]),
 			Html.p_s(inventory.map(SuiteView.counts), [Engine.class("suite-takeaway")]),
-			Html.unsafe_html("div", [Engine.class("suite-timeline")], inventory.map(SuiteView.timeline)),
+			Html.unsafe_html("div", [Engine.class("suite-timeline")], inventory.map2(token.lift(), SuiteView.timeline)),
 			Html.div("tabs suite-lens-tabs", [
 				Html.button("Checks", [Engine.class_s(state.map(|s| if s.tab == "checks" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "checks" })),
 				Html.button("Coverage by module", [Engine.class_s(state.map(|s| if s.tab == "coverage" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "coverage" })),
-				Engine.element("a", [Engine.class("tab"), Engine.attr_s("href", sql_href.lift())], [Engine.text("Query data (SQL)")]),
+				Html.button("Query data (SQL)", [Engine.class_s(state.map(|s| if s.tab == "sql" { "tab active" } else { "tab" }))], panel.update(|s| { ..s, tab: "sql" })),
 			]),
-			Engine.switch(state.map(|s| s.tab), ["checks", "coverage"], |tab| if tab == "coverage" {
+			Engine.switch(state.map(|s| s.tab), ["checks", "coverage", "sql"], |tab| if tab == "sql" {
+				SqlView.view(token.lift())
+			} else if tab == "coverage" {
 				SuiteView.matrix(inventory, token.lift())
 			} else {
 				Html.div("suite-checks", [

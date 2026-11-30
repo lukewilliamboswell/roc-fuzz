@@ -12,7 +12,7 @@ SqlView := [].{
 		state = panel.signal()
 		posted = state.map(|s| (s.serial, s.execute)).map2(token.lift(), |(serial, query), key| (serial, query, key))
 		Html.div("suite-panel", [
-			Html.h1("SQL observatory", ""),
+			Html.h2("Query recorded data (SQL)", ""),
 			Html.p("Read from the current suite database. Each query returns up to 5,000 rows.", "muted"),
 			Html.div("toolbar", SqlView.views.map(|name| Html.button(name, [Engine.class("mono small")], panel.update(|s| { ..s, query: "SELECT * FROM ${name}" })))),
 			Html.textarea(Engine.const("SQL query"), state.map(|s| s.query), [Engine.test_id("suite-sql-text"), Engine.class("suite-sql")], panel.set_value(|s, text| { ..s, query: text })),

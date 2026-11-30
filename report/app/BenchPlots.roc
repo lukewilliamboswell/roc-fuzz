@@ -564,27 +564,6 @@ BenchPlots := [].{
 		{ svg: svg(600, 235, "Function contribution", "${Str.join_with(grid_lines, "")}${Str.join_with(layers.marks.map(|m| m.svg), "")}${chosen}${Str.join_with(case_labels, "")}"), hits: layers.marks.map(|m| m.hit).keep_if(|h| !h.id.is_empty()) }
 	}
 
-	allocation : List(Decode.Row) -> Chart.Layout
-	allocation = |rows| {
-		get = |key| Decode.number(rows.find_first(|r| Decode.text(r, "metric") == key) ?? [], "median") ?? 0
-		measures = [
-			("Requested", get("requested_bytes").max(get("alloc_bytes"))),
-			("Copied by realloc", get("realloc_moved_bytes")),
-			("Peak live", get("peak_live_bytes")),
-		]
-		high = Stats.max(measures.map(|(_, v)| v))
-		if high <= 0 {
-			return empty("No allocation traffic was recorded for this case.")
-		}
-		bars = measures.map_with_index(
-			|(name, n), i| {
-				y = 18 + i * 30
-				w = Draw.px(n / high * 310)
-				"<text x=\"141\" y=\"${(y + 14).to_str()}\" text-anchor=\"end\">${name}</text><rect x=\"150\" y=\"${y.to_str()}\" width=\"${w}\" height=\"20\" fill=\"${Chart.color(i)}\"/><text x=\"469\" y=\"${(y + 14).to_str()}\">${Fmt.fixed(n, 0)} B</text>"
-			},
-		)
-		{ svg: svg(600, 112, "Allocation traffic and working set", Str.join_with(bars, "")), hits: [] }
-	}
 }
 
 tupled_ceiling : Str, F64, F64, F64, (F64, F64 -> List((F64, F64))) -> List((F64, F64))

@@ -147,7 +147,7 @@ FuzzView := [].{
 									[
 										Html.section(
 											"Coverage and rejected inputs over time",
-											"suite-panel",
+											"suite-panel fuzz-progress-panel",
 											[
 												Html.h2("Coverage and rejected inputs over time", ""),
 												Engine.when(
@@ -155,9 +155,13 @@ FuzzView := [].{
 													|| Html.div(
 														"",
 														[
-															Chart.view("fuzz-discovery", "Coverage discovery", observations.map(|rs| Chart.layout("fuzz-discovery", "Elapsed ms", "Coverage edges", Linear, Lines, SliceUi.series(rs, "elapsed_ms", "", "tick_idx", [("cov_edges", "edges")]))), |_| []),
+															Html.p("Coverage above. Input outcomes below, grouped by measurement interval.", "bench-section-note"),
+															Chart.view("fuzz-discovery", "Coverage discovery", observations.map(DrawFuzz.coverage), |_| []),
 															Chart.view("fuzz-throughput", "Throughput by outcome", observations.map(DrawFuzz.rejections), |_| []),
-															Html.p("Accepted · rejected at decode · rejected by property · unclassified", "muted"),
+															Html.div("suite-plot-legend", [
+																Html.p("Accepted", "plot-key accepted"), Html.p("Rejected by property", "plot-key budget"),
+																Html.p("Failed to decode", "plot-key worst"), Html.p("Unclassified", "plot-key unclassified"),
+															]),
 														],
 													),
 													|| Html.p("The report contains declared examples without a recorded fuzz campaign.", "muted"),
@@ -166,7 +170,7 @@ FuzzView := [].{
 										),
 										Html.section(
 											"Typical vs. worst-case cost by input size",
-											"suite-panel",
+											"suite-panel fuzz-frontier-panel",
 											[
 												Html.h2("Typical vs. worst-case cost by input size", ""),
 												Engine.when(
@@ -174,8 +178,11 @@ FuzzView := [].{
 													|| Html.div(
 														"",
 														[
-															Chart.view("fuzz-frontier", "Cost frontier", costs.map(|rs| Chart.layout("fuzz-frontier", "Input size in bytes", "Cost", Log10, Lines, SliceUi.series(rs, "size_class_bytes", "witness_id", "metric", [("typical_median", "typical"), ("worst_value", "worst"), ("budget_limit", "budget")]))), |id| [witness.set(id)]),
-															Html.p("● Typical median · ■ Worst observed · ◆ Budget ceiling", "muted"),
+															Chart.view("fuzz-frontier", "Cost frontier", costs.map(FuzzView.frontier_plot), |id| [witness.set(id)]),
+															Html.div("suite-plot-legend", [
+																Html.p("Typical median", "plot-key typical"), Html.p("Worst observed", "plot-key worst"),
+																Html.p("Budget ceiling", "plot-key budget"),
+															]),
 															Engine.when(
 																saved.map(|n| !n.is_empty()),
 																|| Html.div(
@@ -201,6 +208,18 @@ FuzzView := [].{
 				)
 			},
 		)
+	}
+
+	frontier_plot : List(Decode.Row) -> Chart.Layout
+	frontier_plot = |rows| {
+		# A frontier may store multiple metrics. Show one unit on the y-axis.
+		metric = Decode.text(rows.first() ?? [], "metric")
+		points = rows.keep_if(|r| Decode.text(r, "metric") == metric).fold([], |out, r| {
+			out.concat(Chart.point(r, "size_class_bytes", "typical_median", "", "metric", 0))
+				.concat(Chart.point(r, "size_class_bytes", "worst_value", "witness_id", "metric", 4))
+				.concat(Chart.point(r, "size_class_bytes", "budget_limit", "", "metric", 3))
+		})
+		Chart.layout("fuzz-frontier", "Input size (bytes)", metric, Log10, Lines, points)
 	}
 
 	reduction : Decode.Row -> Str

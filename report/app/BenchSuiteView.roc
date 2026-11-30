@@ -407,7 +407,7 @@ BenchSuiteView := [].{
 			Html.div(
 				"suite-panel",
 				[
-					Chart.view("scenario-memory", "Memory traffic vs. peak live memory", metrics.map(BenchPlots.allocation), |_| []),
+					BenchSuiteView.allocation_bars("Memory traffic vs. peak live memory", metrics),
 					Html.p_s(metrics.map(BenchSuiteView.churn), [Engine.class("bench-section-note")]),
 				],
 			),
@@ -608,7 +608,7 @@ BenchSuiteView := [].{
 		Html.div(
 			"suite-lenses",
 			[
-				Chart.view("bench-alloc-traffic", "Allocation traffic and working set", metrics.map(BenchPlots.allocation), |_| []),
+				BenchSuiteView.allocation_bars("Allocation traffic and working set", metrics),
 				Html.p_s(metrics.map(BenchSuiteView.churn), [Engine.class("muted")]),
 				SliceUi.pick(sites, "frame_id", "name", "Inspect allocation site", focus),
 				ReportTable.named(
@@ -627,6 +627,36 @@ BenchSuiteView := [].{
 				),
 			],
 		)
+	}
+
+	allocation_bars : Str, Signal(ctx, List(Decode.Row)) -> Elem(ctx)
+	allocation_bars = |label, metrics| {
+		bars = metrics.map(|rows| {
+			get = |key| BenchSuiteView.median_of(rows, key) ?? 0
+			values = [
+				{ title: "Total bytes requested", color: "requested", value: get("requested_bytes").max(get("alloc_bytes")) },
+				{ title: "Bytes copied while growing buffers", color: "copied", value: get("realloc_moved_bytes") },
+				{ title: "Peak live memory", color: "live", value: get("peak_live_bytes") },
+			]
+			high = values.fold(0.F64, |largest, row| largest.max(row.value))
+			if high == 0 { [] } else { values.map(|r| { title: r.title, color: r.color, value: r.value, fraction: Fmt.share(r.value / high) }) }
+		})
+		Html.div("suite-memory-bars", [
+			Html.h3(label, ""),
+			Engine.when(bars.map(|rs| rs.is_empty()), || Html.p("No allocation traffic was recorded for this case.", "muted"), || Engine.text("")),
+			Engine.each(bars, |r| r.color, |bar| Html.div("suite-memory-bar", [
+				Html.div("suite-memory-label", [
+					Engine.text_s(bar.field(|r| r.title)),
+					Html.span_s(bar.field(|r| Fmt.unit(r.value, "bytes")), [Engine.class("mono")]),
+				]),
+				Html.div("suite-memory-track", [
+					Html.div_attrs([
+						Engine.class_s(bar.field(|r| "suite-memory-fill ${r.color}")),
+						Engine.attr_s("style", bar.field(|r| "width:${r.fraction}")),
+					], []),
+				]),
+			])),
+		])
 	}
 
 	churn : List(Decode.Row) -> Str

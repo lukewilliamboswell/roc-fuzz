@@ -8,17 +8,33 @@ import SliceUi
 
 WitnessView := [].{
 	view : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-	view = |token, id| Engine.when(
+	view = |token, id| WitnessView.render(token, id, False)
+
+	preview : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
+	preview = |token, id| WitnessView.render(token, id, True)
+
+	render : Signal(ctx, Str), Signal(ctx, Str), Bool -> Elem(ctx)
+	render = |token, id, compact| Engine.when(
 		id.map(|n| !n.is_empty()),
 		|| Engine.remount_on(id, || {
 			url = id.map(|n| "/api/witness/${n}")
 			Api.slice(token, url, |data| {
 				row = data.map(|d| Decode.first(d, "witness"))
-				Html.div("suite-panel", [
-					SliceUi.detail("Saved input", row, [ReportTable.column("witness_id", "Witness"), ReportTable.column("byte_len", "Bytes"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes (hex)")]),
-					Html.pre_s(row.map(|r| Decode.text(r, "shown_text")), [Engine.class("suite-source")]),
-					WitnessView.download(token.lift(), id.lift()),
-				])
+				details = SliceUi.detail("Saved input", row, [ReportTable.column("witness_id", "Witness"), ReportTable.column("byte_len", "Bytes"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes (hex)")])
+				excerpt = Html.pre_s(row.map(|r| Decode.text(r, "shown_text")), [Engine.class("suite-source suite-witness-text")])
+				save = WitnessView.download(token.lift(), id.lift())
+				if compact {
+					Html.div("suite-witness-preview", [
+						excerpt,
+						Engine.element("details", [], [
+							Engine.element("summary", [], [Engine.text("Input bytes and download")]),
+							details,
+							save,
+						]),
+					])
+				} else {
+					Html.div("suite-panel", [details, excerpt, save])
+				}
 			})
 		}),
 		|| Engine.text(""),

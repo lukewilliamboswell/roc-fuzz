@@ -138,7 +138,11 @@ SolveView := [].{
 									|| Html.div(
 										"suite-panel suite-proof-result",
 										[
-											Html.h2_s(property.map(|c| "${Decode.text(c, "name")} · ${Decode.text(c, "verdict")}"), [Engine.test_id("solve-verdict")]),
+											Html.h2_s(property.map(|c| {
+															name = Decode.text(c, "name")
+															result = Decode.text(c, "verdict")
+															if ["Refuted", "Crashes"].contains(result) { "Counterexample for ${name}" } else { "${name} · ${result}" }
+														}), [Engine.test_id("solve-verdict")]),
 											Html.p_s(property.map(SolveView.verdict), [Engine.class("bench-section-note")]),
 											Html.p_s(property.map(|c| Decode.text(c, "error_message")), [Engine.class("muted")]),
 											Engine.when(
@@ -244,10 +248,13 @@ SolveView := [].{
 			"# ${title}\nexpect {\n${Str.join_with(entries.map(|e| e.definition), "\n")}\n    claim_under_test(${params})\n}"
 		})
 		Engine.state(Engine.outbox({}), |store|
-			Html.div("toolbar", [
-				Html.button("Copy expect template", [], store.update_by(snippet.lift(), |box, text| box.post(text))),
-				Html.p("Replace claim_under_test with your predicate.", "muted"),
-				Engine.on_post(store.signal(), |text| [Clipboard.text(text)], Engine.ignore({})),
+			Html.div("suite-proof-template", [
+				Html.div("toolbar", [
+					Html.p("Use this assignment in a Roc test.", "muted"),
+					Html.button("Copy expect template", [], store.update_by(snippet.lift(), |box, text| box.post(text))),
+					Engine.on_post(store.signal(), |text| [Clipboard.text(text)], Engine.ignore({})),
+				]),
+				Html.pre_s(snippet.lift(), [Engine.class("suite-source")]),
 			]),
 		)
 	}
@@ -329,15 +336,16 @@ SolveView := [].{
 			x = ord * 12 + ord // 4 * 4
 			text = if set { "1" } else { "0" }
 			kind = if diff { " stroke=\"var(--warnc)\" stroke-width=\"2\"" } else if ord == 0 and set { " stroke=\"var(--bad)\" stroke-width=\"2\"" } else { "" }
-			fill = if $max == 0 { "var(--line)" } else if set { "var(--info-bg)" } else { "var(--panel)" }
+			fill = if $max == 0 { "var(--line)" } else if set { "var(--info-bg)" } else { "var(--sel)" }
 			hatch = if $max == 0 { "<path fill=\"none\" stroke=\"var(--muted)\" stroke-width=\"0.5\" d=\"M ${x.to_str()} 17 l 10 -13\"/>" } else { "" }
-			$rects = $rects.append("<rect x=\"${x.to_str()}\" y=\"3\" width=\"11\" height=\"16\" fill=\"${fill}\"${kind}/>${hatch}<text x=\"${(x + 5).to_str()}\" y=\"15\" text-anchor=\"middle\" fill=\"var(--ink)\"><title>b${$i.to_str()}</title>${text}</text>")
+			$rects = $rects.append("<rect x=\"${x.to_str()}\" y=\"3\" width=\"11\" height=\"16\" rx=\"2\" fill=\"${fill}\"${kind}/>${hatch}<text x=\"${(x + 5).to_str()}\" y=\"15\" text-anchor=\"middle\" fill=\"var(--ink)\"><title>b${$i.to_str()}</title>${text}</text>")
 			$value = $value // 2
 			$other = $other // 2
 			$max = $max // 2
 			$i = $i + 1
 		}
-		"<svg class=\"suite-tape\" viewBox=\"0 0 ${(width * 13).to_str()} 24\" role=\"img\" aria-label=\"${width.to_str()}-bit value\">${Str.join_with($rects, "")}</svg>"
+		tape_width = (width * 12 + (width - 1) // 4 * 4).to_str()
+		"<svg class=\"suite-tape\" width=\"${tape_width}\" height=\"24\" viewBox=\"0 0 ${tape_width} 24\" role=\"img\" aria-label=\"${width.to_str()}-bit value\">${Str.join_with($rects, "")}</svg>"
 	}
 
 	tree : List(Decode.Row) -> Str

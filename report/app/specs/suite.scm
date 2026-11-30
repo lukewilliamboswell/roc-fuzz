@@ -15,4 +15,7 @@
     (expect-visible (text "What each module is checked with"))
     (expect-visible (text "Collections"))
     (expect-visible (text "IntMath"))
+    (click (text "Query data (SQL)"))
+    (expect-visible (test-id "suite-sql-text"))
+    (expect-text (test-id "suite-title") "1 check needs attention")
   ))

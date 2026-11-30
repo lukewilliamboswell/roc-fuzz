@@ -93,7 +93,7 @@ SuiteApp := [].{
 					Api.display(answer, |document| {
 						target_header = document.map(|d| Decode.first(d, "target"))
 						detail = match kind {
-							"suite" => SuiteView.view(document, token, token.map(|key| Route.link(Sql, key)))
+							"suite" => SuiteView.view(document, token)
 							"bench" => Html.div("suite-lenses", [
 								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
 								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), |_| [cells.refresh.update(|n| n + 1)]),
