@@ -20,71 +20,411 @@ DrawFlame := [].{
 		inlined: Decode.text(r, "inlined") == "1",
 	}
 
-	tree : Decode.Slice, Str -> Flame.Tree
-	tree = |data, series| {
+	frame_key : Decode.Row -> Str
+	frame_key = |r| {
+		f = DrawFlame.frame(r)
+		Flame.fn_key({ name: f.name, mod_name: f.mod_name, kind: f.kind })
+	}
+
+	focus_key : Str -> Str
+	focus_key = |id| {
+		parts = id.split_on("@")
+		if parts.len() > 1 and (U64.from_str(parts.first() ?? "")).is_ok() {
+			Str.join_with(parts.drop_first(1), "@")
+		} else {
+			id
+		}
+	}
+
+	Indexed : { doc : Profile.Model, stack_ids : Dict(U64, U64), samples : List(Decode.Row) }
+
+	indexed : Decode.Slice -> DrawFlame.Indexed
+	indexed = |data| {
 		frames = Decode.rows(data, "frames")
 		stack_rows = Decode.rows(data, "stacks")
 		frame_ids = Dict.from_list(frames.map_with_index(|r, i| (Decode.uint(r, "frame_id"), i)))
 		stack_ids = Dict.from_list(stack_rows.map_with_index(|r, i| (Decode.uint(r, "stack_id"), i)))
-		stacks = stack_rows.map(|r| {
-			ids = (Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|result| result.value)) ?? []
-			ids.fold([], |xs, id| match frame_ids.get(id) { Ok(index) => xs.append(index), Err(_) => xs })
-		})
-		weights = Decode.rows(data, "weights").fold([], |xs, r| {
-			key = Decode.text(r, "series")
-			if !key.is_empty() and key != series {
-				xs
-			} else {
-				match stack_ids.get(Decode.uint(r, "stack_id")) {
-					Ok(stack) => xs.append({ stack, weight: Decode.uint(r, "weight") })
-					Err(_) => xs
+		stacks = stack_rows.map(
+			|r| {
+				ids = (Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|result| result.value)) ?? []
+				ids.fold(
+					[],
+					|xs, id| match frame_ids.get(id) {
+						Ok(index) => xs.append(index)
+						Err(_) => xs
+					},
+				)
+			},
+		)
+		{ doc: { ..Profile.empty, frames: frames.map(DrawFlame.frame), stacks }, stack_ids, samples: Decode.rows(data, "weights") }
+	}
+
+	tree : DrawFlame.Indexed, Str, (Decode.Row -> U64), Flame.Options -> Flame.Tree
+	tree = |rows, series, weight_of, opts| {
+		weights = rows.samples.fold(
+			[],
+			|xs, r| {
+				key = Decode.text(r, "series")
+				if !key.is_empty() and key != series {
+					xs
+				} else {
+					match rows.stack_ids.get(Decode.uint(r, "stack_id")) {
+						Ok(stack) => xs.append({ stack, weight: weight_of(r) })
+						Err(_) => xs
+					}
 				}
-			}
-		})
+			},
+		)
 		total = weights.fold(0.U64, |n, w| n + w.weight)
-		doc = { ..Profile.empty, frames: frames.map(DrawFlame.frame), stacks }
-		Flame.tree(doc, { key: series, unit: "", interval_ns: 0, weights, total }, { fold: False, inverted: False })
+		Flame.tree(rows.doc, { key: series, unit: "", interval_ns: 0, weights, total }, opts)
 	}
 
 	graph : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	graph = |data, series, focus| {
-		geometry = data.map2(series, |d, key| DrawFlame.tree(d, key)).map2(focus.signal(), |t, chosen| {
-			rects = Flame.layout(t, 0, 1 / 900)
-			max_depth = rects.fold(0.U64, |m, r| m.max(r.depth))
-			hits = rects.map(|r| {
-				f = Flame.fn_of(t, r.node)
-				{ id: f.name, label: "${f.name} · ${f.mod_name}", x: ((r.x + r.w / 2) * 10000).round_to_u64_try() ?? 0, y: (2 * r.depth + 1) * 5000 // (max_depth + 1), half_x: (r.w * 5000).round_to_u64_try() ?? 0, half_y: 5000 // (max_depth + 1) }
-			})
-			frame_key = rects.fold("", |seen, r| {
-				f = Flame.fn_of(t, r.node)
-				if seen.is_empty() and chosen == f.name { Flame.fn_key(f) } else { seen }
-			})
-			{ svg: if rects.is_empty() or t.grand_total == 0 { "<p class=\"muted\">No stack weights for this view.</p>" } else { Draw.flame_focused(t, rects, 900, frame_key) }, hits }
-		})
+		geometry = data.map2(series, |d, key| DrawFlame.tree(DrawFlame.indexed(d), key, |row| Decode.uint(row, "weight"), { fold: False, inverted: False })).map2(
+			focus.signal(),
+			|t, chosen| {
+				rects = Flame.layout(t, 0, 1 / 900)
+				max_depth = rects.fold(0.U64, |m, r| m.max(r.depth))
+				hits = rects.map(
+					|r| {
+						f = Flame.fn_of(t, r.node)
+						{ id: f.name, label: "${f.name} · ${f.mod_name}", x: ((r.x + r.w / 2) * 10000).round_to_u64_try() ?? 0, y: (2 * r.depth + 1) * 5000 // (max_depth + 1), half_x: (r.w * 5000).round_to_u64_try() ?? 0, half_y: 5000 // (max_depth + 1) }
+					},
+				)
+				frame_focus = rects.fold(
+					"",
+					|seen, r| {
+						f = Flame.fn_of(t, r.node)
+						if seen.is_empty() and chosen == f.name {
+							Flame.fn_key(f)
+						} else {
+							seen
+						}
+					},
+				)
+				{
+					svg: if rects.is_empty() or t.grand_total == 0 {
+						"<p class=\"muted\">No stack weights for this view.</p>"
+					} else {
+						Draw.flame_focused(t, rects, 900, frame_focus)
+					},
+					hits,
+				}
+			},
+		)
 		Chart.view("suite-flame", "Flame graph", geometry, |name| [focus.set(name)])
 	}
 
-	diff : Decode.Slice -> Chart.Layout
-	diff = |data| {
-		weights = Decode.rows(data, "weights")
-		frames = Dict.from_list(Decode.rows(data, "frames").map(|r| (Decode.uint(r, "frame_id"), Decode.text(r, "name"))))
-		stacks = Dict.from_list(Decode.rows(data, "stacks").map(|r| {
-			ids = (Scan.uints(Decode.text(r, "frame_ids_json").to_utf8(), 0).map_ok(|read| read.value)) ?? []
-			name = Str.join_with(ids.map(|id| frames.get(id) ?? "?"), " → ")
-			(Decode.text(r, "stack_id"), name)
-		}))
-		sorted = weights.keep_if(|w| !(Decode.text(w, "delta_pp").is_empty())).sort_with(|a, b| {
-			x = (Decode.number(a, "delta_pp") ?? 0).abs()
-			y = (Decode.number(b, "delta_pp") ?? 0).abs()
-			if x > y { Before } else if x < y { After } else { Same }
-		}).take_first(30)
-		points = sorted.map_with_index(|w, i| {
-			id = Decode.text(w, "stack_id")
-			delta = Decode.number(w, "delta_pp") ?? 0
-			name = stacks.get(id) ?? id
-			{ x: delta, y: (i + 1).to_f64(), id, series: if delta > 0 { 4 } else { 0 }, label: "${name} · ${if delta > 0 { "+" } else { "" }}${Fmt.fixed(delta, 2)} pp" }
-		})
-		Chart.layout("suite-flame-diff", "Change in stack share (percentage points)", "Stack share change", Linear, Dots, points)
+	Diff : { left : Flame.Tree, right : Flame.Tree }
+	Settings : { search : Str, fold : Bool, inverted : Bool }
+
+	shares : Decode.Slice, Flame.Options -> DrawFlame.Diff
+	shares = |data, opts| {
+		rows = DrawFlame.indexed(data)
+		{
+			left: DrawFlame.tree(rows, "", |r| Decode.uint(r, "weight"), opts),
+			right: DrawFlame.tree(rows, "", |r| Decode.uint(r, "diff_weight"), opts),
+		}
 	}
+
+	diff_view : Signal(ctx, Decode.Slice), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	diff_view = |data, selection| DrawFlame.workbench(data, Engine.const(""), selection, True)
+
+	bench_graph : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	bench_graph = |data, series, selection| DrawFlame.workbench(data, series, selection, False)
+
+	workbench : Signal(ctx, Decode.Slice), Signal(ctx, Str), Engine.Cell(st, Str), Bool -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	workbench = |data, series, selection, diff| {
+		initial : DrawFlame.Settings
+		initial = { search: "", fold: False, inverted: False }
+		Engine.state(
+			initial,
+			|cfg| {
+				opts = cfg.signal().map(|s| { fold: s.fold, inverted: s.inverted })
+				trees = { data: data.lift(), series: series.lift(), opts }.Engine.Signal.map(
+					|d| {
+						if diff {
+							DrawFlame.shares(d.data, d.opts)
+						} else {
+							t = DrawFlame.tree(DrawFlame.indexed(d.data), d.series, |r| Decode.uint(r, "weight"), d.opts)
+							{ left: t, right: t }
+						}
+					},
+				)
+				query = cfg.signal().map(|s| s.search)
+				zoom = trees.map2(
+					selection.signal(),
+					|d, id| {
+						node = U64.from_str(id.split_on("@").first() ?? "") ?? 0
+						if id.contains("@") and node < d.right.node_fn.len() and Flame.fn_key(Flame.fn_of(d.right, node)) == DrawFlame.focus_key(id) {
+							node
+						} else {
+							0
+						}
+					},
+				)
+				geometry = { trees, query, zoom, selection: selection.signal() }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, DrawFlame.focus_key(d.selection), diff))
+				breadcrumb = trees.map2(
+					zoom,
+					|d, node| Flame.path(d.right, node).map(
+						|i| {
+							f = Flame.fn_of(d.right, i)
+							{ id: node_key(i, f), label: f.name }
+						},
+					),
+				)
+				label = if diff {
+					"Scaling diff flame graph"
+				} else {
+					"Flame graph"
+				}
+				Html.div(
+					"suite-lenses",
+					[
+						Html.div(
+							"toolbar",
+							[
+								Html.text_input(Engine.const("Search stacks"), Search, query, [], cfg.set_value(|s, value| { ..s, search: value })),
+								Html.button(
+									"App code only",
+									[
+										Engine.class_s(
+											opts.map(
+												|o| if o.fold {
+													"chip active"
+												} else {
+													"chip"
+												},
+											),
+										),
+									],
+									cfg.update(|s| { ..s, fold: !s.fold }),
+								),
+								Html.button(
+									"Inverted",
+									[
+										Engine.class_s(
+											opts.map(
+												|o| if o.inverted {
+													"chip active"
+												} else {
+													"chip"
+												},
+											),
+										),
+									],
+									cfg.update(|s| { ..s, inverted: !s.inverted }),
+								),
+								Html.p_s(
+									trees.map2(
+										query,
+										|d, text| if text.is_empty() {
+											""
+										} else {
+											"Matched ${Fmt.share(DrawFlame.matched(d.right, text))} of selected weight"
+										},
+									),
+									[Engine.class("muted")],
+								),
+							],
+						),
+						Html.div(
+							"toolbar",
+							[
+								Engine.each(
+									breadcrumb,
+									|row| row.id,
+									|row| {
+										Html.action_button(row.field(|r| r.label), Engine.const(False), [], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
+									},
+								),
+							],
+						),
+						Chart.view(
+							if diff {
+								"suite-flame-diff"
+							} else {
+								"bench-flame"
+							},
+							label,
+							geometry,
+							|id| [selection.set(id)],
+						),
+						if diff {
+							Html.p("Red gained share. Blue lost share. Box widths show where the selected case spent its cost.", "muted")
+						} else {
+							Engine.text("")
+						},
+					],
+				)
+			},
+		)
+	}
+
+	matched : Flame.Tree, Str -> F64
+	matched = |tree_, query| {
+		if query.is_empty() or tree_.grand_total == 0 {
+			return 0
+		}
+		var $weight = 0.U64
+		var $node = 1.U64
+		while $node < tree_.node_fn.len() {
+			if matches(Flame.fn_of(tree_, $node), query) {
+				var $parent = tree_.parent.get($node) ?? 0
+				while $parent > 0 and !matches(Flame.fn_of(tree_, $parent), query) {
+					$parent = tree_.parent.get($parent) ?? 0
+				}
+				if $parent == 0 {
+					$weight = $weight + (tree_.total.get($node) ?? 0)
+				}
+			}
+			$node = $node + 1
+		}
+		$weight.to_f64() / tree_.grand_total.to_f64()
+	}
+
+	layout : DrawFlame.Diff, U64, Str, Str, Bool -> Chart.Layout
+	layout = |{ left, right }, zoom, query, selected, diff| {
+		if right.grand_total == 0 or (diff and left.grand_total == 0) {
+			return {
+				svg: if diff {
+					"<p class='muted'>A comparison needs recorded stack weights for both cases.</p>"
+				} else {
+					"<p class='muted'>No stack weights for this view.</p>"
+				},
+				hits: [],
+			}
+		}
+		rects = Flame.layout(right, zoom, 1 / 900)
+		count = rects.fold(1.U64, |h, r| h.max(r.depth + 1))
+		height = 18 * count
+		# Trees use the same stack order, including zero weights, so node
+		# indices denote the same path on both sides. Layout uses case B.
+		details = rects.map(
+			|r| {
+				f = Flame.fn_of(right, r.node)
+				a = (left.total.get(r.node) ?? 0).to_f64() / left.grand_total.to_f64()
+				b = (right.total.get(r.node) ?? 0).to_f64() / right.grand_total.to_f64()
+				delta = (b - a) * 100
+				sign = if delta > 0.005 {
+					"+"
+				} else if delta < -0.005 {
+					"−"
+				} else {
+					""
+				}
+				change = "${sign}${Fmt.fixed(delta.abs(), 2)} pp"
+				color = if diff {
+					if delta > 0.005 {
+						"var(--bad)"
+					} else if delta < -0.005 {
+						"var(--c0)"
+					} else {
+						"var(--muted)"
+					}
+				} else {
+					Chart.color(
+						match f.kind {
+							Roc => 0
+							Builtin => 2
+							Platform => 1
+							Runtime => 3
+							Host => 3
+							Instrumentation => 4
+							Unknown => 2
+						},
+					)
+				}
+				opacity = if !query.is_empty() and !matches(f, query) {
+					0.19
+				} else if diff and !sign.is_empty() {
+					0.32 + (delta.abs() / 20).min(0.63)
+				} else {
+					0.73
+				}
+				stroke = if !selected.is_empty() and (selected == Flame.fn_key(f) or selected == f.name) {
+					" stroke='var(--ink)' stroke-width='1.5'"
+				} else {
+					""
+				}
+				x = 900 * r.x
+				w = 900 * r.w
+				y = r.depth * 18
+				name = Fmt.xml(
+					Fmt.clip(
+						if sign.is_empty() {
+							f.name
+						} else {
+							"${sign} ${f.name}"
+						},
+						(w / 7).floor_to_u64_try() ?? 0,
+					),
+				)
+				label = if w >= 26 {
+					"<text x='${Draw.px(x + 3)}' y='${(y + 12).to_str()}' fill='var(--ink)'>${name}</text>"
+				} else {
+					""
+				}
+				{
+					svg: "<rect x='${Draw.px(x)}' y='${y.to_str()}' width='${Draw.px(w.max(1) - 0.5)}' height='17' fill='${color}' opacity='${Fmt.fixed(opacity, 2)}'${stroke}/>${label}",
+					hit: {
+						id: node_key(r.node, f),
+						label: "${f.name} · ${f.mod_name} · ${
+							if diff {
+								"${Fmt.share(a)} → ${Fmt.share(b)} (${change})"
+							} else {
+								Fmt.share(b)
+							}
+						}",
+						x: ((r.x + r.w / 2) * 10000).round_to_u64_try() ?? 0,
+						y: (2 * r.depth + 1) * 5000 // count,
+						half_x: (r.w * 5000).round_to_u64_try() ?? 0,
+						half_y: 5000 // count,
+					},
+				}
+			},
+		)
+		{ svg: "<svg class='flame-svg' role='img' aria-label='Stack weights' width='900' height='${height.to_str()}' viewBox='0 0 900 ${height.to_str()}'>${Str.join_with(details.map(|d| d.svg), "")}</svg>", hits: details.map(|d| d.hit) }
+	}
+}
+
+matches : Flame.Fn, Str -> Bool
+matches = |f, query| f.name.contains(query) or f.mod_name.contains(query)
+
+node_key : U64, Flame.Fn -> Str
+node_key = |id, f| "${id.to_str()}@${Flame.fn_key(f)}"
+
+expect {
+	fixture = [
+		(
+			"frames",
+			[
+				[("frame_id", "10"), ("name", "scan"), ("kind", "roc")],
+				[("frame_id", "20"), ("name", "decode"), ("kind", "roc")],
+			],
+		),
+		(
+			"stacks",
+			[
+				[("stack_id", "1"), ("frame_ids_json", "[10]")],
+				[("stack_id", "2"), ("frame_ids_json", "[20]")],
+			],
+		),
+		(
+			"weights",
+			[
+				[("stack_id", "1"), ("weight", "10"), ("diff_weight", "900")],
+				[("stack_id", "2"), ("weight", "90"), ("diff_weight", "100")],
+			],
+		),
+	]
+	diff = DrawFlame.shares(fixture, { fold: False, inverted: False })
+	l = DrawFlame.layout(diff, 0, "", "", True)
+	scan = l.hits.find_first(|h| h.label.starts_with("scan ·"))
+	scan.map_ok(|h| h.half_x) == Ok(4500) and scan.map_ok(|h| h.label.contains("+80")) == Ok(True) and DrawFlame.matched(diff.right, "scan") == 0.9
 }
