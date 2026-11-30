@@ -12,7 +12,7 @@ platform "roc-star"
 	requires {
 		target : Target
 	}
-	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Star, Target]
+	exposes [Arbitrary, Bench, Fuzz, Health, Model, Solve, Star, Target]
 	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
 	provides {
 		"roc_star_bench_floor": bench_floor_for_host!,
@@ -59,6 +59,7 @@ platform "roc-star"
 import Arbitrary
 import Bench
 import Fuzz
+import Health
 import Model
 import Solve
 import Star

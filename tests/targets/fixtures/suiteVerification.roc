@@ -62,6 +62,14 @@ queries = Solve.group(
 			variable_names: ["count"],
 			limit: 5,
 		}),
+		Solve.ask_spec({
+			name: "three-by-assumption",
+			vars: Solve.u8,
+			claim: |count| count.lt(4),
+			extras: |count| [count.eq(3)],
+			query: { near: [0], assuming: [0], within: Solve.default_budget },
+			variable_names: ["count"],
+		}),
 	],
 )
 

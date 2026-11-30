@@ -1009,16 +1009,20 @@ Term := [
 	## Inspect the concrete evaluation in operand order. An unchosen branch
 	## contributes no nodes, even if its arithmetic would fault.
 	evaluation : Term, List(U64), List(Str) -> List(EvalNode)
-	evaluation = |term, values, names| trace_value(term, values, names, [], Err(Root), [])
+	evaluation = |term, values, names| {
+		trace = trace_value(term, values, names, { id: 0, bindings: [] }, Err(Root), { nodes: [], expanded: Set.empty() })
+		trace.nodes
+	}
 
-	EvalFrame : List({ term : Term, result : Try(Value, Fault), width : U8 })
+	EvalFrame : { id : U64, bindings : List({ term : Term, result : Try(Value, Fault), width : U8 }) }
+	EvalTrace : { nodes : List(EvalNode), expanded : Set((U64, U64)) }
 
-	trace_value : Term, List(U64), List(Str), EvalFrame, Try(U64, [Root]), List(EvalNode) -> List(EvalNode)
-	trace_value = |term, values, names, bindings, parent, nodes| {
-		frame = bindings.map(|binding| binding.result)
+	trace_value : Term, List(U64), List(Str), EvalFrame, Try(U64, [Root]), EvalTrace -> EvalTrace
+	trace_value = |term, values, names, scope, parent, trace| {
+		frame = scope.bindings.map(|binding| binding.result)
 		result = run(term, values, frame)
 		op = operation(term)
-		id = nodes.len()
+		id = trace.nodes.len()
 		label = match term {
 			Var(var_id, _) => names.get(var_id) ?? "variable ${(var_id + 1).to_str()}"
 			Flag(var_id) => names.get(var_id) ?? "variable ${(var_id + 1).to_str()}"
@@ -1029,9 +1033,10 @@ Term := [
 			} else {
 				"false"
 			}
-			_ => op.name
+			Ref(index) => "definition ${index.to_str()}"
+			_ => Str.replace_each(op.name, "_", " ")
 		}
-		ref_width = |index| match bindings.get(index) {
+		ref_width = |index| match scope.bindings.get(index) {
 			Ok(binding) => binding.width
 			Err(_) => 0
 		}
@@ -1041,7 +1046,7 @@ Term := [
 			Err(_) => report_width(term, ref_width)
 		}
 		row = { id, parent, op_name: op.name, label, width, result, fault_origin: Bool.False }
-		started = nodes.append(row)
+		started = { ..trace, nodes: trace.nodes.append(row) }
 		further = match term {
 			Given(defs, body) => {
 				var $locals = List.with_capacity(defs.len())
@@ -1050,13 +1055,27 @@ Term := [
 					bits = report_width(def, |index| ($locals.get(index).map_ok(|binding| binding.width) ?? 0))
 					$locals = $locals.append({ term: def, result: run(def, values, prior), width: bits })
 				}
-				trace_value(body, values, names, $locals, Ok(id), started)
+				trace_value(body, values, names, { id, bindings: $locals }, Ok(id), started)
 			}
-			Ref(index) => match bindings.get(index) {
-				Ok(binding) => trace_value(binding.term, values, names, bindings.take_first(index), Ok(id), started)
-				Err(_) => started
+			Ref(index) => {
+				ref = (scope.id, index)
+				if started.expanded.contains(ref) {
+					started
+				} else {
+					match scope.bindings.get(index) {
+						Ok(binding) => trace_value(
+							binding.term,
+							values,
+							names,
+							{ ..scope, bindings: scope.bindings.take_first(index) },
+							Ok(id),
+							{ ..started, expanded: started.expanded.insert(ref) },
+						)
+						Err(_) => started
+					}
+				}
 			}
-			_ => trace_operands(op.args, term, values, names, bindings, id, started)
+			_ => trace_operands(op.args, term, values, names, scope, id, started)
 		}
 		match result {
 			Ok(_) => further
@@ -1066,9 +1085,10 @@ Term := [
 					DivByZero => Bool.True
 					_ => Bool.False
 				}
-				more = further.drop_first(id + 1)
+				more = further.nodes.drop_first(id + 1)
 				if local_fault and !more.any(|node| node.fault_origin) {
-					further.set(id, { ..row, fault_origin: Bool.True, label: "${label} (${Str.inspect(fault)})" }) ?? further
+					updated = further.nodes.set(id, { ..row, fault_origin: Bool.True, label: "${label} (${Str.inspect(fault)})" }) ?? further.nodes
+					{ ..further, nodes: updated }
 				} else {
 					further
 				}
@@ -1076,18 +1096,18 @@ Term := [
 		}
 	}
 
-	trace_operands : List(Term), Term, List(U64), List(Str), EvalFrame, U64, List(EvalNode) -> List(EvalNode)
-	trace_operands = |operands, term, values, names, bindings, parent, nodes| {
+	trace_operands : List(Term), Term, List(U64), List(Str), EvalFrame, U64, EvalTrace -> EvalTrace
+	trace_operands = |operands, term, values, names, scope, parent, trace| {
 		# The first operand is the test of an `if` or an implication.
 		# `if` has exactly one evaluated branch after the condition.
 		var $rest = operands
-		var $nodes = nodes
+		var $trace = trace
 		while !$rest.is_empty() {
 			child = $rest.first() ?? Truth(Bool.False)
-			child_id = $nodes.len()
-			$nodes = trace_value(child, values, names, bindings, Ok(parent), $nodes)
+			child_id = $trace.nodes.len()
+			$trace = trace_value(child, values, names, scope, Ok(parent), $trace)
 			$rest = $rest.drop_first(1)
-			match $nodes.get(child_id).map_ok(|row| row.result) {
+			match $trace.nodes.get(child_id).map_ok(|row| row.result) {
 				Ok(Ok(Bit(value))) => {
 					match term {
 						All(_) => {
@@ -1126,7 +1146,7 @@ Term := [
 				_ => {}
 			}
 		}
-		$nodes
+		$trace
 	}
 
 	word : Term, List(U64), List(Try(Value, Fault)) -> Try((U64, U8), Fault)
@@ -1201,4 +1221,11 @@ expect {
 	rows = Term.evaluation(claim, [], [])
 	origins = rows.keep_if(|row| row.fault_origin)
 	origins.map(|row| row.op_name) == ["divide"] and (rows.first().map_ok(|row| row.result) == Ok(Err(DivByZero)))
+}
+
+expect {
+	sum = Arith(Plus, Var(0, 8), Const(1, 8))
+	owned = Given([sum], Compare(Eq, Ref(0), Ref(0)))
+	rows = Term.evaluation(owned, [5], ["x"])
+	rows.keep_if(|row| row.op_name == "add").len() == 1 and rows.keep_if(|row| row.op_name == "reference").len() == 2
 }

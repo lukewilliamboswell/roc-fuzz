@@ -858,6 +858,24 @@ Solve := [].{
 
 	EnumerateTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, limit : U64, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
 
+	AskTarget(v) := {
+		name : Str,
+		vars : Vars(v),
+		claim : v -> Claim,
+		extras : v -> List(Claim),
+		query : Query,
+		variable_names : List(Str) ?? [],
+	}
+
+	## Ask for an assignment under selected assumptions. The `query` uses
+	## the same proposals, extra-claim indices and budget as `ask`.
+	ask_target : AskTarget(v) -> Target
+	ask_target = |spec| group(spec.name, [ask_spec(spec)])
+
+	## Add a query with assumptions to a group.
+	ask_spec : AskTarget(v) -> ClaimSpec
+	ask_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, spec.extras, spec.query.within, spec.variable_names, Ask(spec.query.near, spec.query.assuming)))
+
 	## Prove a claim when the suite runs. Refutations and crashes are findings.
 	prove_target : ProofTarget(v) -> Target
 	prove_target = |spec| group(spec.name, [prove_spec(spec)])
@@ -873,16 +891,16 @@ Solve := [].{
 
 	## Add a proof to a group. `variable_names` are in declaration order.
 	prove_spec : ProofTarget(v) -> ClaimSpec
-	prove_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, spec.budget, spec.variable_names, Prove))
+	prove_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Prove))
 
 	## Add a search to a group. Passing proposals chooses the closest
 	## satisfying assignment using the same ordering as `find_near`.
 	find_spec : FindTarget(v) -> ClaimSpec
-	find_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, spec.budget, spec.variable_names, Find(spec.proposed)))
+	find_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Find(spec.proposed)))
 
 	## Add an enumeration query to a group.
 	enumerate_spec : EnumerateTarget(v) -> ClaimSpec
-	enumerate_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, spec.budget, spec.variable_names, Enumerate(spec.limit)))
+	enumerate_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Enumerate(spec.limit)))
 
 	## Run related queries in order and report them under one suite target.
 	group : Str, List(ClaimSpec) -> Target
@@ -1031,10 +1049,10 @@ compile = |Solve.Vars.(vars), claim, extras| {
 	Engine.compile_with(declared.source.decls, raw, raw_extras)
 }
 
-SuiteQuery : [Prove, Find(List(U64)), Enumerate(U64)]
+SuiteQuery : [Prove, Find(List(U64)), Enumerate(U64), Ask(List(U64), List(U64))]
 
-run_claim! : U64, Str, Solve.Vars(v), (v -> Solve.Claim), U64, List(Str), SuiteQuery => U8
-run_claim! = |index, name, vars, claim, budget, variable_names, query| {
+run_claim! : U64, Str, Solve.Vars(v), (v -> Solve.Claim), (v -> List(Solve.Claim)), U64, List(Str), SuiteQuery => U8
+run_claim! = |index, name, vars, claim, extras, budget, variable_names, query| {
 	Telemetry.row!(11, [("claim_index", index.to_str())])
 	kind = match query {
 		Prove => "prove"
@@ -1044,17 +1062,24 @@ run_claim! = |index, name, vars, claim, budget, variable_names, query| {
 			"find_near"
 		}
 		Enumerate(_) => "enumerate"
+		Ask(_, _) => "ask"
+	}
+	assumptions = match query {
+		Ask(_, selected) => Telemetry.string(Telemetry.array(selected.map(Telemetry.unsigned)))
+		_ => "null"
 	}
 	base = [
 		("claim_index", index.to_str()),
 		("name", Telemetry.string(name)),
 		("query_kind", Telemetry.string(kind)),
+		("assumptions_json", assumptions),
 		("conflict_budget", Telemetry.unsigned(budget)),
 	]
 	Solve.Vars.(declare) = vars
 	declared = declare(symbolic)
 	Solve.Claim.(raw) = claim(declared.value)
-	match Engine.compile_report(declared.source.decls, raw) {
+	raw_extras = extras(declared.value).map(|Solve.Claim.(term)| term)
+	match Engine.compile_report(declared.source.decls, raw, raw_extras) {
 		Err(problem) => claim_problem!(base, problem)
 		Ok(compiled) => {
 			size = Engine.size(compiled)
@@ -1066,6 +1091,7 @@ run_claim! = |index, name, vars, claim, budget, variable_names, query| {
 			])
 			proposed = match query {
 				Find(values) => values
+				Ask(values, _) => values
 				_ => []
 			}
 			match claim_answer(compiled, query, budget) {
@@ -1128,16 +1154,8 @@ claim_answer = |compiled, query, budget| match query {
 			},
 		)
 	}
-	Find(proposed) => {
-		(answer, effort) = Engine.fresh_detail(compiled, Holding, proposed, [], budget)?
-		Ok(
-			match answer {
-				Nothing => { verdict: "None", status: 0, effort, solutions: [] }
-				GaveUp(_) => { verdict: "GaveUp", status: 1, effort, solutions: [] }
-				Values(values) => { verdict: "Found", status: 0, effort, solutions: [values] }
-			},
-		)
-	}
+	Find(proposed) => claim_find(compiled, proposed, [], budget)
+	Ask(proposed, assumed) => claim_find(compiled, proposed, assumed, budget)
 	Enumerate(limit) => {
 		result = Engine.many_within(compiled, Holding, limit, budget)?
 		Ok(
@@ -1147,6 +1165,18 @@ claim_answer = |compiled, query, budget| match query {
 			},
 		)
 	}
+}
+
+claim_find : Engine.Compiled, List(U64), List(U64), U64 -> Try(ClaimAnswer, Solve.Problem)
+claim_find = |compiled, proposed, assumed, budget| {
+	(answer, effort) = Engine.fresh_detail(compiled, Holding, proposed, assumed, budget)?
+	Ok(
+		match answer {
+			Nothing => { verdict: "None", status: 0, effort, solutions: [] }
+			GaveUp(_) => { verdict: "GaveUp", status: 1, effort, solutions: [] }
+			Values(values) => { verdict: "Found", status: 0, effort, solutions: [values] }
+		},
+	)
 }
 
 report_blast! : U64, Engine.Compiled => {}

@@ -60,8 +60,8 @@ Engine := [].{
 	compile_with = |decls, raw, raw_extras| build(decls, raw, raw_extras, Circuit.new({}))
 
 	## Compile once with operator-level clause accounting enabled.
-	compile_report : List(Decl), Term -> Try(Compiled, Term.Fault)
-	compile_report = |decls, raw| build(decls, raw, [], { ..Circuit.new({}), profile: Tracked({ attributed: 0, ops: Dict.empty() }) })
+	compile_report : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
+	compile_report = |decls, raw, extras| build(decls, raw, extras, { ..Circuit.new({}), profile: Tracked({ attributed: 0, ops: Dict.empty() }) })
 
 	build : List(Decl), Term, List(Term), Circuit.Net -> Try(Compiled, Term.Fault)
 	build = |decls, raw, raw_extras, initial| {
@@ -445,7 +445,7 @@ expect {
 	decl = { sort: Number(8), lo: 0, hi: 255 }
 	product = Arith(TimesWrap, Var(0, 8), Var(1, 8))
 	claim = Compare(Eq, product, Const(7, 8))
-	match (Engine.compile([decl, decl], claim), Engine.compile_report([decl, decl], claim)) {
+	match (Engine.compile([decl, decl], claim), Engine.compile_report([decl, decl], claim, [])) {
 		(Ok(plain), Ok(tracked)) => match tracked.net.profile {
 			Tracked(profile) => {
 				cost = profile.ops.get(("multiply_wrap", 8)) ?? { count: 0, clauses: 0 }

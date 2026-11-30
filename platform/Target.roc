@@ -167,7 +167,7 @@ Target := [Target({ name : Str, kind : Target.Kind, run! : List(U8) => U8, show 
 		Targets($members)
 	}
 
-	## Number of independently selectable properties.
+	## Number of independently selectable suite members.
 	count : Target -> U64
 	count = |value| match value {
 		Target(_) => 1
