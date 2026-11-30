@@ -1,126 +1,181 @@
 [#understand-roc-star-internals-and-advanced-features]
 = Understand roc-star internals
 
-This chapter explains how the runner executes a target, how Roc resolves
-`generator_for`, the binary input format behind saved witnesses, and the
-low-level libFuzzer escape hatch. Application authors do not need this material
-for the normal target workflow.
+This chapter explains the platform's architecture, how the runner executes
+targets in-process and under supervision, how Roc resolves `generator_for`, the
+binary framing behind saved witnesses, and the low-level libFuzzer escape hatch.
+Application authors do not need this material for the normal workflow.
 
+== Platform architecture
+
+Every roc-star application exposes one value, `target : Target`, built either
+as a single target or as a flat inventory via `Star.suite`. Behind that single
+type-erased bridge sit five target kinds:
+
+* `Property`: typed fuzz properties (`Fuzz.target`, `Fuzz.target_with`, or a
+  `Model` turned into a fuzz target).
+* `Workload` and `Scenario`: parameterized performance benchmarks (`Bench`).
+* `ModelExplore`: bounded state-machine searches (`Model`).
+* `Solve`: bit-vector integer claims (`Solve`).
+
+Compiling an application links your pure Roc code directly with roc-star's
+native host (`libhost.a`) and embedded libraries, producing one self-contained
+executable with no external daemon or runtime dependencies:
+
+[mermaid]
+....
+flowchart TD
+    app["Roc application (target : Target)"] --> bridge["Platform bridge (Property, Workload, Scenario, ModelExplore, Solve)"]
+    bridge --> sup["Native supervisor and CLI (libhost.a)"]
+    sup --> fuzz["Embedded libFuzzer (coverage-guided search)"]
+    sup --> perf["Hardware PMU, CPU sampler, and allocator hooks (Bench / Profile)"]
+    sup --> db["Embedded SQLite and 127.0.0.1 server (suite / serve)"]
+    bridge --> sat["Pure-Roc bit-vector solver (Solve + rocsat)"]
+....
+
+Each subsystem plays a distinct role:
+
+* *Supervisor process isolation*: declared examples, example preparation,
+  benchmark cases, and verification targets (`ModelExplore` and `Solve`) each
+  run in a fresh supervised child process. A crash, memory limit, or timeout in
+  a worker cannot corrupt the parent or discard evidence from earlier targets.
+  Coverage-guided exploration reuses one instrumented child for throughput.
+* *Persistent suite storage and local server*: `suite` writes every target's
+  results, captured witnesses, profiles, and source excerpts into one SQLite
+  database (`results.sqlite`). `serve` (and `--serve` on `suite`, `bench`, and
+  `profile`) starts an embedded HTTP server bound strictly to `127.0.0.1` so
+  you can inspect reports and re-run probes locally.
+* *Pure-Roc bit-vector SAT solver*: `Solve` lowers fixed-width integer claims
+  to bit-level circuits in pure Roc and solves them through the `rocsat`
+  package, requiring no external solver binary.
+* *Hardware counters and sampling profiler*: `Bench` and `Profile` read
+  hardware performance monitoring units (retired instructions and cycles via
+  process-wide counters on macOS and user-space thread counters on Linux), run
+  signal-based CPU stack sampling, and instrument the host allocator for exact
+  per-call-site allocation attribution.
+* *Embedded libFuzzer*: when built with `roc build --fuzz`, property targets
+  link LLVM's `libFuzzer` for coverage-guided mutation, corpus reduction, and
+  minimization.
+
+[#understand-the-in-process-model]
 == Understand the in-process model
 
-The embedded libFuzzer calls a target thousands of times in the same
-process. It does not start a clean executable for every generated input.
-This is what makes it fast. Roc's purity means target calls cannot leak
-application state or background work into later calls, and determinism
-makes saved inputs reliable with the same target and generator.
+During coverage-guided exploration, the embedded libFuzzer calls a property
+thousands of times inside the same worker process rather than spawning a fresh
+executable for every generated input. That in-process loop is what gives
+exploration high throughput. Roc's purity guarantees that one input cannot leak
+application state or background work into later calls, and determinism makes
+saved witnesses reliable for the same target and generator.
 
-A reliable target still needs all of the following properties:
+Because each input runs inside that tight loop, fuzz targets work best on fast,
+bounded, terminating operations that return ordinary values on invalid input;
+see xref:overview.adoc#choose-a-good-first-target[Choose a good first target]
+and xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately].
 
-* Invalid or unusual inputs return ordinary values such as `Err`, rather
-than triggering an intentional assertion or process exit.
-* One input normally finishes in less than 10 milliseconds.
-* Inputs and allocations have sensible upper bounds.
-* Every input terminates.
+The host evaluates the application's `target` expression once per process,
+before any input runs, and holds the resulting boxed value until the process
+exits. Work done in the `target` expression outside the property runs once per
+process, and anything it allocates stays outside every
+xref:observations.adoc#measure-allocations-and-validate-traces[allocation measurement];
+work done inside the property runs on every input.
 
-The runner is a poor fit when one test takes a significant fraction of a
-second, can grow without a practical memory bound, or is expected to
-terminate the process for invalid input. If a crash, timeout, or memory
-blow-up would be a bug, it remains a useful fuzzing failure.
+A saved entropy input produces the same typed value and result while the target
+and generator remain unchanged. Encoded examples decode through the binary
+parser into the same property instead. Keep the matching executable alongside
+important failure artifacts whenever exact historical reproduction matters.
 
-The runner evaluates the application's `target` once in a process, before any
-input, and holds the result until the process exits. Work done in the target
-expression, outside the property, is done once in a process; work done in the
-property is done for every input. What that expression allocates is outside
-every xref:observations.adoc#measure-allocations-and-validate-traces[allocation measurement].
-
-A saved entropy input produces the same typed value and result when the
-target and generator are unchanged. Encoded examples use the binary parser and
-the same property instead. Keep the executable alongside
-important failure artifacts when exact historical reproduction matters.
-
+[#understand-generator-dispatch]
 == Understand generator dispatch
 
-`generator_for` uses Roc's ordinary static dispatch. It is a method
-associated with the target's input type, not a runtime interface,
-registry, or callback table. Package APIs can require their own methods
-with `where` clauses, so the method does not need to be a
-compiler-defined name.
+`generator_for` uses Roc's ordinary static dispatch. It is a method associated
+with the target's input type — not a runtime interface, registry, or callback
+table. Package APIs can require their own methods with `where` clauses, so the
+method does not need to be a compiler-defined name.
 
-The pattern deliberately mirrors `Json.parser_for`:
+The pattern mirrors `Json.parser_for`:
 
-* `Json.parse` requires its result type to have a compatible
-`parser_for` method and asks that type for a JSON parser.
-* `Fuzz.target` requires its input type to have a compatible
-`generator_for` method and asks that type for a fuzz generator.
-* The checker resolves both to a specific method implementation at
-compile time. The compiled call has no dynamic-dispatch overhead.
+* `Json.parse` requires its result type to provide a compatible `parser_for`
+  method and asks that type for a JSON parser.
+* `Fuzz.target` requires its input type to provide a compatible `generator_for`
+  method and asks that type for a fuzz generator.
+* The compiler resolves both calls to concrete implementations at compile time
+  with no dynamic-dispatch overhead.
 
-Conceptually, `Fuzz.target` has this requirement:
+In `platform/Fuzz.roc`, `Fuzz.target` has this signature:
 
 [source,roc]
 ----
 target : { name : Str, examples : List(Example(a)), test : a -> Outcome, show : a -> Str } -> Target
-    where [a.generator_for : FuzzEncoding -> Generator(a)]
+	where [a.generator_for : FuzzEncoding -> Generator(a), a.Fuzz.Encodable, a.Fuzz.Parseable(errs)]
 ----
 
-`FuzzEncoding` currently contains the `Default` policy. Passing a policy
-value follows the same shape as `JsonEncoding` and leaves room for
-additional generation policies without changing the method pattern.
+`a.Fuzz.Encodable` and `a.Fuzz.Parseable(errs)` are the derived binary codec
+requirements (`encoder_for` and `parser_for`) that let source-authored examples
+encode into mutable seeds and decode back cleanly. `FuzzEncoding` currently
+contains the `Default` policy; passing a policy value mirrors `JsonEncoding`
+and leaves room for additional generation policies without changing the method
+pattern.
 
-Use `Fuzz.target` when generation is part of a reusable named input
-type. Use `Fuzz.target_with` with an explicit `Generator(a)` for a local
-structural input or when choosing between generators for the same type
-in different targets.
+Use `Fuzz.target` when generation belongs to a reusable nominal input type. Use
+`Fuzz.target_with` with an explicit `Generator(a)` for a local structural input
+or when selecting between different generators for the same type across targets.
 
 == Binary inputs and witness identity
 
-Structural values use the platform-owned binary format through Roc's existing
-`encoder_for` and `parser_for` derivation. Nominal inputs opt in with both methods.
-`Fuzz.encode(value)` creates a versioned encoded-value input; `Fuzz.entropy(bytes)`
-frames generator entropy. Source examples are encoded into actual mutable seeds.
-Host preparation copies bytes and releases temporary Roc values before running
-an input. Encoding does not invert arbitrary `Fuzz.map` functions.
+Structural values use roc-star's binary format through Roc's `encoder_for` and
+`parser_for` derivation; nominal types opt in by declaring both methods.
+`Fuzz.encode(value)` creates a versioned encoded-value input, while
+`Fuzz.entropy(bytes)` frames raw generator entropy. Source examples are encoded
+into mutable corpus seeds, and host preparation copies their bytes and releases
+temporary Roc values before running any input. Encoding does not invert
+arbitrary `Fuzz.map` functions.
 
-The frame is `RFZ`, version byte `1`, form byte (`0` entropy, `1` value), then
-payload. Bare historical bytes without the reserved `RFZ` prefix remain entropy.
-Artifacts whose interpretation changes across platform versions need their
+The binary frame starts with the ASCII magic bytes `RFZ`, a version byte (`1`),
+a form byte (`0` for entropy, `1` for an encoded value), and the payload. Bare
+historical bytes without the reserved `RFZ` prefix are treated as entropy.
+Artifacts whose interpretation changes across platform versions require their
 original executable; cross-version corpus migration is outside this API.
-Unsupported versions, malformed values and exceeded decoding budgets reject.
-The encoded-value parser allows at most 1 MiB, 4096 value nodes and 128 total
-containers, validating counts before allocation.
+Unsupported versions, malformed payloads, and exceeded decoding budgets reject
+the input cleanly. The encoded-value parser permits at most 1 MiB, 4096 value
+nodes, and 128 total containers, validating counts before allocating.
 
-Generation chooses bias. Preconditions or validated types define validity for
-both forms; a range enforced only by a generator cannot protect encoded values.
-Logical encoding is not a storage snapshot. Preserve original entropy when
-aliasing, capacity or slices are part of a witness. `retain` copies original
-bytes, then prints a saved declaration and a decoded representative.
+Because encoded examples and mutated encoded seeds bypass the generator and
+enter the property directly through the binary parser, enforce validity in
+property preconditions or validated types rather than relying on generator
+bounds alone (see
+xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately]).
+Logical encoding is not a memory-layout snapshot: preserve original entropy
+bytes whenever aliasing, list capacity, or slice boundaries matter to a bug.
+`retain` copies the original bytes verbatim, then prints a `Fuzz.saved`
+declaration alongside the decoded representative.
 
-Float encoding follows Roc's floating-point value semantics. Do not rely on
-NaN payloads surviving compiler operations; use integer bit inputs for
-payload-sensitive properties. With the October 27 compiler, dictionary keys
-that are structural records or tuples can crash compiler specialization during
-codec derivation. `--specialize=no` avoids that compiler limitation; ordinary
-scalar and tag keys work with the default backend.
+Float encoding follows Roc's floating-point value semantics. Do not rely on NaN
+payload bits surviving compiler operations; use integer bit inputs for
+payload-sensitive properties. Dictionary keys that are structural records or
+tuples can fail during compiler specialization of derived codecs; pass
+`--specialize=no` if you encounter that limitation, or use scalar and tag keys,
+which work with the default backend.
 
+[#use-the-libfuzzer-interface]
 == Use the libFuzzer interface
 
-`TARGET raw [LIBFUZZER_ARG...]` passes arguments directly to the
-embedded libFuzzer CLI. Run this for its complete option list:
+`TARGET raw [LIBFUZZER_ARG...]` passes arguments directly to the embedded
+libFuzzer CLI. Run this for its complete native option list:
 
 [source,sh]
 ----
 TARGET raw -help=1
 ----
 
-Prefer `run`, `show`, `replay`, `minimize`, and `reduce-corpus` for the
-normal workflow. Low-level flags such as `-max_total_time` and
-`-max_len` belong behind `raw`; `run` accepts the stable
-xref:campaigns.adoc#command-reference[friendly options].
-`raw` is an escape hatch for libFuzzer features the friendly command layer does
-not yet expose directly.
+Prefer `run`, `explore`, `show`, `replay`, `minimize`, and `reduce-corpus` for
+normal workflows. Low-level flags such as `-max_total_time` and `-max_len`
+belong behind `raw`; the friendly commands accept the stable
+xref:campaigns.adoc#command-reference[command reference options]. `raw` is an
+escape hatch for libFuzzer controls that the friendly layer does not expose
+directly.
 
 == Further reading
 
-* https://llvm.org/docs/LibFuzzer.html[LLVM libFuzzer documentation]
-covers the in-process execution model, options, corpus behavior, output,
-and FAQ.
+* https://llvm.org/docs/LibFuzzer.html[LLVM libFuzzer documentation] covers the
+  in-process execution model, native options, corpus behavior, status output,
+  and FAQ.

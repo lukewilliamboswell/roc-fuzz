@@ -24,7 +24,10 @@ suite, and the early
 https://github.com/lukewilliamboswell/roc-star/blob/trunk/trophy-case/README.md[trophy
 case] demonstrating the bugs this approach could find.
 
-The platform in this repository extends Brendan's experiment into a modern Roc
-workflow with typed generators, reusable target construction, and a
-self-contained executable built directly with `roc build --fuzz`. This work
-would not exist without the foundation he developed.
+The platform in this repository builds on Brendan's foundation to offer a
+unified correctness and performance platform for pure Roc code: typed fuzz
+properties, campaign observations (goals, trace rules, and allocation
+baselines), state-machine models, fixed-width integer proofs, performance
+workloads and profiling, and SQLite-backed suite reporting — all compiled into
+a self-contained executable directly with `roc build` and `roc build --fuzz`.
+This work would not exist without the foundation he developed.

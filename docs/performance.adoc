@@ -1,28 +1,85 @@
+[#measure-and-profile-performance]
 = Measure and profile performance
 
-A fuzz campaign answers "can any input break this property". It is a poor
-guide to cost: its inputs are small and chosen to reach new branches, not to
-load the code. To learn what an operation costs and how that cost grows, write
-a workload that stresses it on purpose and measure that.
+Correctness and performance belong in the same toolbox. Optimizing a hot path
+regularly breaks an edge-case invariant, and fixing a correctness bug regularly
+introduces a hidden quadratic rescan, an unexpected copy, or unbounded
+recursion. Keeping workloads, budgets, and properties in one `Star.suite` lets
+you check both after every change.
 
-* A *workload* runs the code under measurement on an input you build for the
-  purpose, at several sizes or at one. `TARGET bench` measures it.
-* A *profile* shows where the time and memory of a set of saved inputs go.
-  `TARGET profile` takes one over declared examples, a corpus, or a single
-  input such as a saved failure.
+Unit tests and ordinary fuzzing campaigns rarely expose how cost scales: their
+inputs are small and chosen to reach new branches, not to stress size growth or
+pathological shapes. Because testing is not all-or-nothing, you can pull a pure
+sub-system—a parser, queue, encoder, or layout pass—out of a larger codebase
+and pick the performance tool that answers your current question, before you
+design a fix, while you tune the code, and in CI after it ships.
 
-Both report retired instructions, time and allocations, attribute them to Roc
-functions and source lines, and give the results in two views: an interactive
-report for you, in a browser, and `--agent`, a Markdown report for a coding
-agent. Without either, they print a summary on the console.
+Every tool in this chapter builds on three core measurements:
+
+Retired instructions:: The number of machine instructions the CPU actually
+executed to completion during an operation. Instruction counts repeat almost
+identically from run to run on the same machine, making them the most reliable
+figure for comparing before and after a change.
+Wall time:: The elapsed clock time a caller actually waits for. It reflects
+memory latency, cache behavior, and CPU speed, so use it to confirm that fewer
+instructions translate into real speedup—while expecting a few percent of noise
+from whatever else the machine is doing.
+Exact allocations, requested bytes, and peak live bytes:: Tracked directly by
+the platform's allocator on every run. They expose hidden copies, reallocation
+churn, and memory retention that instruction counts alone can mask.
+
+Match the tool to the question you are asking:
+
+[cols="2,3,2",options="header"]
+|===
+| Tool | Question it answers | Primary command
+
+| *Workloads & scenarios (`Bench`)*
+| How does cost grow as input size increases, which functions drive that growth,
+  and does it stay under my complexity ceiling (`max_growth`)?
+| `TARGET bench`
+
+| *Per-input budgets (`Target.with_budget` / `--max-*`)*
+| Does *any* example or explored input exceed a hard ceiling on instructions,
+  allocations, or stack depth?
+| `TARGET check` / `explore`
+
+| *Worst-case cost search (`--maximize`, `--max-growth`, `cost`)*
+| Which input shapes trigger worst-case blowups when I do not yet know what to
+  benchmark?
+| `TARGET explore --maximize=...` + `TARGET cost`
+
+| *Profiling (`profile`)*
+| Which Roc functions, source lines, and allocation sites carry the cost on
+  examples, a corpus, or one slow or failing input?
+| `TARGET profile`
+|===
+
+The tools feed directly into one another as you learn the domain:
+
+[mermaid]
+....
+flowchart LR
+  hunt["Hunt worst-case inputs<br/>(explore --maximize)"] --> shrink["Shrink and measure<br/>(minimize --keep-cost, cost)"]
+  shrink --> prof["Locate hot lines<br/>(TARGET profile)"]
+  prof --> fix["Fix and check invariants<br/>(TARGET check / suite)"]
+  fix --> lock["Lock in regressions<br/>(Bench max_growth and Target.with_budget)"]
+....
+
+Every tool prints a console summary by default, supports `--agent` for compact
+Markdown output suited to a coding agent, and feeds interactive browser reports
+through `TARGET suite` + `TARGET serve` (or live `--serve` during a tuning
+session).
 
 [#inspect-a-suite-report]
 == Run a suite and open its report
 
-Put proofs, model searches, properties and workloads in `Star.suite`. The
-executable's `suite` command runs Solve, Model, Fuzz, Profile, then Bench.
-Each target finishes before the next one starts. Profile uses the property's
-declared examples and the corpus collected by the campaign.
+Put proofs (`Solve`), state-machine searches (`Model`), properties (`Fuzz`),
+and workloads (`Bench`) together in `Star.suite`. The executable's `suite`
+command runs all five disciplines in series—Solve, Model, Fuzz, Profile, then
+Bench—and records their evidence in one shareable SQLite database. Each target
+finishes before the next one starts. The Profile stage runs over each
+property's declared examples and any corpus collected by its Fuzz campaign.
 
 [source,sh]
 ----
@@ -31,33 +88,54 @@ roc build --debug my_suite.roc --output=my-suite
 ./my-suite serve results.sqlite
 ----
 
-On an ordinary build, Fuzz checks the declared examples and their baselines.
-Build with `--fuzz` to search for new inputs and collect coverage. To
-measure without coverage instrumentation, use a plain build for the Bench and
-Profile stages. `--only=solve,model` selects disciplines and `--target=NAME`
-selects one named target. `--time=SECONDS` sets the fuzz campaign duration and
-`--timeout=SECONDS` bounds each target. For benchmark sweeps, `--sentinel`
-remeasures the smallest case at the end to check for timing drift. Use
-`--source-dir=DIR` to add a source lookup root for the Bench and Profile views.
-On a fuzz build, `--shrink-findings` also tries to minimize a captured
-campaign failure and saves a smaller witness when it reproduces the same
-kind of finding.
-Use `suite --serve` to open the report
-while the suite is running. Choose a new path for each report. Without
-`--db`, the executable names the file for you in the working directory.
-When the suite finishes, the live Bench and Profile views can run individual
-measurements again. A probe records new cases or selected saved inputs in the
-same database and keeps the original measurements available for comparison.
+Choose the build mode to match what you want from the run (see
+xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both]
+for the full matrix):
 
-Start on the suite page to see what finished, what failed, and which
-measurements have caveats. Open a target to see its evidence. Instruction
-counts use a process-wide counter on macOS and a user-space thread counter on
-Linux. The report uses wall time where counters are unavailable. A single
-measurement has unknown dispersion.
+* Build with `roc build --debug` (no `--fuzz`) for undistorted `Bench` and
+  `Profile` numbers with Roc function names and source lines. On this build,
+  `Solve` and `Model` run in full, while `Fuzz` checks declared examples and
+  allocation baselines and records a caveat that `--fuzz` is required to
+  explore new inputs.
+* Build with `roc build --fuzz --debug` (or `--fuzz`) when you want `Fuzz` to
+  explore for new inputs, check `MaxStackBytes` budgets, or record reached
+  edges and source lines in `Profile`. Because `--fuzz` adds comparison-tracing
+  hooks that inflate CPU time unevenly, run a mixed suite's exploration and
+  performance stages from separate builds when you need both full fuzzing and
+  clean benchmark numbers: `suite --only=solve,model,fuzz` on the `--fuzz`
+  build and `suite --only=profile,bench` on the `--debug` build.
 
-The finished `results.sqlite` is the shareable artifact, including captured
-inputs and source text. Open it with the executable's `serve` command, or
-inspect it directly with SQL.
+Common `suite` options:
+
+`--only=DISCIPLINES`:: Select a comma-separated subset of disciplines, such as
+`--only=solve,model` or `--only=bench`.
+`--target=NAME`:: Run only one named target from the suite.
+`--time=SECONDS`:: Set the duration of each fuzz campaign.
+`--timeout=SECONDS`:: Bound each target's execution time.
+`--sentinel`:: Remeasure the smallest benchmark case at the end of a sweep to
+check for machine timing drift.
+`--source-dir=DIR`:: Add a source lookup root for the `Bench` and `Profile`
+source views.
+`--shrink-findings`:: On a `--fuzz` build, try to minimize any captured
+campaign failure and save a smaller witness when it reproduces the same kind of
+finding.
+`--db=PATH`:: Choose a new database path for each report. Without `--db`, the
+executable names the file for you in the working directory.
+`--serve`:: Open the interactive report while the suite is running. Once the
+suite finishes, the live `Bench` and `Profile` views let you run follow-up
+probes—re-measuring individual cases or selected saved inputs—and store those
+probes in the same database while keeping the original measurements intact for
+comparison.
+
+Start on the suite overview page to see what finished, what failed, and which
+measurements carry caveats, then open any target to inspect its evidence.
+Instruction counts use a process-wide hardware counter on macOS and a
+user-space thread counter on Linux; the report falls back to wall time where
+hardware counters are unavailable. A single measurement has unknown dispersion.
+
+The finished `results.sqlite` is a self-contained, shareable artifact that
+includes captured inputs and source text. Open it later with `TARGET serve`, or
+query it directly with SQL:
 
 [source,sql]
 ----
@@ -66,15 +144,16 @@ FROM v_suite_overview
 ORDER BY seq_order;
 ----
 
-Use `sqlite3 -readonly results.sqlite` or the report's SQL tab to run the
-query. Finished targets remain in the database if a later worker crashes.
-The server listens on `127.0.0.1`. Use `--port=N` to choose the port and
-`--no-open` to print the URL.
+Run the query with `sqlite3 -readonly results.sqlite` or inside the report's
+SQL tab. Finished targets remain recorded in the database even if a later
+worker crashes. The server listens on `127.0.0.1` only; pass `--port=N` to pick
+a port and `--no-open` to print the URL without launching a browser.
 
 == Write a workload
 
-`Bench.workload` takes the cases to run, a `setup` that builds the input for
-one case, and the `run` to measure:
+A *workload* runs your code on purpose-built inputs across several sizes to
+measure how cost grows. `Bench.workload` takes the cases to run, a `setup`
+function that builds one case's input, and the `run` function to measure:
 
 [source,roc]
 ----
@@ -82,212 +161,227 @@ import star.Bench
 import star.Star
 
 target = Star.suite([
-    queue_model,
-    Bench.workload({
-        name: "steady state",
-        cases: [250, 500, 1000, 2000, 4000, 8000],
-        setup: |n| { queue: prefilled(n), n },
-        run: |input| steady(input.queue, input.n),
-        max_growth: Linear,
-    }),
-    Bench.scenario({
-        name: "parse the sample config",
-        setup: || sample_config,
-        run: |text| parse(text),
-    }),
+	queue_model,
+	Bench.workload({
+		name: "steady state",
+		cases: [250, 500, 1000, 2000, 4000, 8000],
+		setup: |n| { queue: prefilled(n), n },
+		run: |input| steady(input.queue, input.n),
+		max_growth: Linear,
+	}),
+	Bench.scenario({
+		name: "parse the sample config",
+		setup: || sample_config,
+		run: |text| parse(text),
+	}),
 ])
 ----
 
-`setup` is not measured. It builds a fresh input before every run and hands
-it to the runner, which passes it on to `run`. The compiler cannot see
-through that hand-over, so a `run` whose input is a constant, such as
-`sample_config` above, is still measured running instead of being computed
-while the executable is built. The runner holds the input and the result of
-`run` until the measurement has stopped and releases them afterwards, so a
-`run` that only reads a large input is not charged for freeing it, and the
-work that produces the result is not optimised away. `run` therefore shares
-its input: if it updates the input in place, the update copies it first.
-When updating the input is the operation, such as inserting into a prefilled
-structure, use `Bench.in_place`: its `update` owns the input and returns the
-updated value, which is released after the measurement. In
-`examples/bench/teardown.roc`, setting every element of a 16000-element list
-costs about 912 k instructions and one 125 KiB copy as a `workload`, and
-about 880 k instructions with no allocation as `in_place`.
+`setup` is outside the measurement. Before every measured run, `setup` builds a
+fresh input and hands it to the native runner, which passes it on to `run`.
+This boundary prevents the compiler from seeing through the hand-over: a `run`
+operating on a constant such as `sample_config` is still measured executing
+rather than folded at build time, and the work that produces `run`'s result
+cannot be optimized away.
 
-`Bench.scenario` is a workload with one fixed case and no size. Use it for a
-representative job, such as rendering one real document, where the question is
-where the time goes and not how it grows. `Bench.workload!`,
-`Bench.in_place!` and `Bench.scenario!` take effectful `setup!` and `run!`.
+The runner also keeps both the input and the result alive until the measurement
+stops, releasing them afterward. That teardown isolation guarantees a read-only
+operation on a large structure is not charged for freeing its input.
 
-A workload is a `Target`, so it sits in the same file and the same
-`Star.suite` as the fuzz and model targets for that code. `check`, `explore`
-and the other correctness commands skip a workload and say so.
-`TARGET --list-targets` marks each one as a `bench workload` or
-`bench scenario`, and `TARGET bench --list` lists every workload with its
-cases.
+Because the runner holds a reference to the input while `run` executes, `run`
+*shares* that input. In Roc, reference-counted collections such as `List` use
+copy-on-write: updating a collection mutates it in place only when it is
+*uniquely owned* (reference count 1) and copies it first when another reference
+shares it. When updating the input in place is the operation you want to
+measure—such as inserting into a prefilled structure—use `Bench.in_place`. Its
+`update` callback receives unique ownership of the input and returns the
+updated value, which the runner releases after the measurement stops. In
+`examples/bench/teardown.roc`, setting every element of a 16,000-element list
+costs about 912 k instructions and one 125 KiB copy as a `workload`, versus
+about 880 k instructions and zero allocations as `in_place`.
+
+`Bench.scenario` is a workload with one fixed case and no size axis. Use it for
+a representative job—such as parsing a realistic config file in
+`examples/bench/jsonBench.roc`—where the question is where time and memory go
+rather than how they scale. `Bench.workload!`, `Bench.in_place!`, and
+`Bench.scenario!` are the effectful siblings taking `setup!` and `run!` (or
+`update!`).
+
+Because every workload is a `Target`, it lives in the same file and the same
+`Star.suite` as the fuzz and model targets for that sub-system (see
+`examples/bench/queueBench.roc`, `examples/bench/jsonBench.roc`, and
+`examples/bench/textBench.roc`). Correctness commands such as `check` and
+`explore` skip workloads and note that they did. `TARGET --list-targets` marks
+each one as a `bench workload` or `bench scenario`, and `TARGET bench --list`
+lists every workload along with its declared cases.
 
 === Choose the cases
 
-A case is a number, its size, or a record of named parameters:
+A case is either a single number (its size) or a record of named parameters:
 
 [source,roc]
 ----
 Bench.workload({
-    name: "layout by density",
-    cases: [{ nodes: 1000, density: 1 }, { nodes: 1000, density: 2 }, { nodes: 1000, density: 4 }, { nodes: 1000, density: 8 }],
-    setup: |c| random_graph(c.nodes, c.density),
-    run: |graph| layout(graph),
+	name: "layout by density",
+	cases: [
+		{ nodes: 1000, density: 1 },
+		{ nodes: 1000, density: 2 },
+		{ nodes: 1000, density: 4 },
+		{ nodes: 1000, density: 8 },
+	],
+	setup: |c| random_graph(c.nodes, c.density),
+	run: |graph| layout(graph),
 })
 ----
 
-The growth is fitted against each number that varies across the cases. Give
-it at least three values spanning a factor of four, ideally doubling, and make
-it the quantity the cost depends on: items in a list, bytes of a document,
-rows of a table. When several parameters vary, as on a grid, each is fitted
-with the others held at their most common values. A parameter that is a `Str`,
-`Bool` or tag names the case without being a size.
+Growth is fitted against every numeric parameter that varies across the cases.
+Supply at least three values spanning a factor of four—ideally doubling—and
+choose the quantity that drives the work: items in a list, bytes in a document,
+or rows in a table. When several parameters vary on a grid, each one is fitted
+with the others held at their most common values. A `Str`, `Bool`, or tag field
+labels the case without acting as a size axis.
 
-A field named `seed` is not a parameter. Cases that differ only in their seed
-are instances of one case: each is measured on its own, and the case's figure
-is the median instance, reported with the spread of the instances. Use it for
-a family whose inputs vary in cost at one size, such as random formulas, where
-a single instance per size can show a step that is only one unlucky instance.
-`Bench.seeded(sizes, count)` makes `count` instances of every size:
+A field named `seed` is treated specially rather than as a parameter. Cases
+that differ only in their `seed` are instances of the same case: each is
+measured independently, and the case reports the median instance along with the
+spread across instances. Use seeds whenever cost varies across inputs of the
+same size—such as shuffled dictionary keys in `examples/bench/textBench.roc` or
+random formulas—so one unlucky instance does not distort the scaling curve.
+`Bench.seeded(sizes, count)` builds `count` seeded instances for every size:
 
 [source,roc]
 ----
 Bench.workload({
-    name: "random 3-SAT at the threshold",
-    cases: Bench.seeded([25, 50, 75, 100, 125, 150], 8),
-    setup: |c| random_3sat(c.size, c.seed),
-    run: |formula| solve(formula),
+	name: "random 3-SAT at the threshold",
+	cases: Bench.seeded([25, 50, 75, 100, 125, 150], 8),
+	setup: |c| random_3sat(c.size, c.seed),
+	run: |formula| solve(formula),
 })
 ----
 
 === Fit against another size
 
-When the cost follows something other than the case's parameters, `measure`
-names what to fit against: sizes read from each case's input with
-`Bench.input`, or from the result of `run` with `Bench.output`. Each returns a
-number or a record of numbers, and runs once per case outside the
-measurement:
+Sometimes cost follows a property of the built input or output rather than the
+case parameter itself. Pass `measure` using `Bench.input` or `Bench.output` to
+extract a number or record of numbers to fit against. The extractor runs once
+per case outside the measurement:
 
 [source,roc]
 ----
 Bench.workload({
-    name: "virtual chains",
-    cases: [32, 64, 128, 256, 512],
-    setup: |n| stage(graph(n)),
-    run: |s| insert_virtual_chains(s),
-    measure: Bench.input(|s| { unit_edges: s.unit_edges.len() }),
+	name: "virtual chains",
+	cases: [32, 64, 128, 256, 512],
+	setup: |n| stage(graph(n)),
+	run: |s| insert_virtual_chains(s),
+	measure: Bench.input(|s| { unit_edges: s.unit_edges.len() }),
 })
 ----
 
-Fitted against `n`, this workload is quadratic; its graphs have about n²/4
-unit edges, and fitted against those it is linear. The same applies to an
-input that grows faster than its size, such as nested indentation, whose
-bytes grow as the square of the depth: `measure: Bench.input(|text|
-text.count_utf8_bytes())` fits against the bytes. With a record of several
-sizes, each is fitted on its own and the first is the axis of the findings.
+Fitted against `n`, that workload looks quadratic; its graphs have roughly
+n²/4 unit edges, and fitted against `unit_edges` it is linear. The same applies
+when serialized bytes grow faster than item count—such as formatted numbers in
+`examples/bench/jsonBench.roc` (`parse numbers by bytes`) or nested indentation
+whose byte length grows as the square of nesting depth:
+`measure: Bench.input(|text| text.count_utf8_bytes())` fits directly against
+bytes. When `measure` returns a record of several sizes, each axis is fitted on
+its own and the first field is the axis reported in findings.
 
 === Declare the growth you expect
 
-`max_growth` is the fastest the cost may grow: `Constant`, `Logarithmic`,
-`Linear`, `NLogN`, `Quadratic`, `Cubic`, `Power(k)` for n^k, or
-`Exponential`. The cost is retired instructions, or time where hardware
-counters are unavailable. It is a ceiling, judged along every axis the growth
-is fitted against:
+`max_growth` declares the fastest complexity class a workload's cost may grow:
+`Constant`, `Logarithmic`, `Linear`, `NLogN`, `Quadratic`, `Cubic`,
+`Power(k)` for `n^k`, or `Exponential` (default `Unlimited`). Cost means retired
+instructions, or wall time where hardware counters are unavailable. It acts as
+a ceiling checked along every fitted axis:
 
-* a cost that grows faster than the ceiling beyond doubt is a finding, and
-  `bench` exits with status 1, so a workload with a ceiling is a check for CI;
-* a cost that grows no faster passes, and its super-linear growth, being
-  declared, is not reported as a finding;
-* a cost whose growth the sizes cannot settle (too few cases, a step,
-  runs that vary too much) is reported as not judged and does not fail;
-* when a cost grows clearly slower than its ceiling, the report names the
-  tighter ceiling it could declare.
+* a cost that grows faster than the ceiling beyond doubt is reported as a
+  finding and causes `bench` to exit with status `1`, making any workload with
+  `max_growth` a scaling regression check for CI;
+* a cost that stays at or below the ceiling passes, and an intentionally
+  super-linear ceiling (such as `Quadratic`) suppresses super-linear warnings;
+* a cost that the measured sizes cannot settle (too few cases, a sudden step,
+  or noisy runs) is reported as not judged and does not fail;
+* when a cost grows clearly slower than its ceiling, the report suggests the
+  tighter ceiling you can declare.
 
-`examples/bench/escapeScan.roc` declares `max_growth: Linear` for a scan with
-a planted quadratic rescan, and `bench` reports it over the ceiling and exits
-with status 1.
+`examples/bench/escapeScan.roc` declares `max_growth: Linear` on a scanner with
+a planted quadratic rescan; running `bench` reports it over the ceiling and
+exits with status `1`.
 
 [#run-a-bench]
 == Run a bench
 
-Build without `--fuzz`, and with `--debug` so that costs can be attributed to
-functions and lines:
+Build without `--fuzz`, and with `--debug` so costs can be attributed to Roc
+functions and source lines:
 
 [source,sh]
 ----
-roc build --debug queue.roc --output=queue-bench
+roc build --debug examples/bench/queueBench.roc --output=queue-bench
 ./queue-bench bench
 ./queue-bench bench 'steady state'
 ----
 
-Coverage instrumentation slows comparisons and counters several-fold and
-unevenly. `bench` runs on a `--fuzz` build and warns that its numbers are
-distorted.
+Coverage instrumentation in a `--fuzz` build slows comparisons and counters
+several-fold and unevenly. `bench` still runs on a `--fuzz` build, but warns
+that its numbers are distorted.
 
 For each case, `bench` warms up and then repeats `setup` and `run` until it has
-at least 10 runs and half a second of measured time, stopping at three seconds
-of measured time. Only `run` counts towards these limits, so an expensive
-`setup` does not cut the runs short; a case whose setup takes most of the time
-stops at three times the limit in wall time, and the output says so and how
-long setup takes per run. `bench` records every run on its own. It then
-samples the CPU for that case, with the same rule, and takes an exact
-allocation profile of one run. `--time`, `--min-time`, `--min-runs` and
-`--max-runs` change the limits; `TARGET bench --help` lists every option.
+recorded at least 10 runs and 0.5 seconds of measured time, stopping at 3
+seconds of measured time. Only `run` counts toward these limits, so an
+expensive `setup` does not cut the measurement short; a case dominated by
+`setup` stops at three times the wall-time limit, reporting that it did and how
+long `setup` took per run. `bench` records each run individually, then takes a
+CPU sampling pass with the same time rule and an exact allocation profile of
+one run. Adjust limits with `--time`, `--min-time`, `--min-runs`, and
+`--max-runs`; run `TARGET bench --help` for the complete list.
 
-Cases run in order of size whatever order `cases` lists them in, and a case
-listed twice is measured once. Sizes 0 and 1 are measured but left out of the
-growth fit, which works on the logarithm of the size; the output says so, and
-says why when there are too few sizes to fit. A workload with no cases is
-reported as not measured and the others still run. A run shorter than the
-clock's tick shows as `<42 ns`, and shares are not shown from fewer than 50 CPU
-samples.
+Cases run in ascending size order regardless of the order listed in `cases`,
+and duplicate cases are measured once. Sizes `0` and `1` are measured but
+excluded from the growth fit, which operates on the logarithm of size; the
+output notes when sizes were excluded or when too few sizes remain to fit. A
+workload with no cases is reported as not measured while the rest continue. A
+run shorter than the clock's tick prints as `<42 ns`, and function shares are
+omitted when fewer than 50 CPU samples were collected.
 
-Cases are values the runner can change without a rebuild:
+You can adjust case sizes from the command line without rebuilding:
 
-`--sizes=A,B,C`:: runs each workload at those sizes instead of the declared
-ones: the varying parameter takes each value, for every combination of the
-other parameters and seeds.
-`--sizes=NAME=A,B,C`:: does the same for one workload, or for the case
-parameter `NAME` of every workload that has one, such as
-`--sizes=density=1,2,4,8`. Give it once per workload or parameter.
-`--max-size=N`:: leaves out the cases whose size is above N.
-`--scale=F`:: multiplies the sizes by F.
-`--where=PARAM=V,W`:: keeps only the cases whose parameter is one of the
+`--sizes=A,B,C`:: Replace the varying parameter of every workload with these
+sizes, for every combination of other parameters and seeds.
+`--sizes=NAME=A,B,C`:: Override the sizes for one named workload or for the
+case parameter `NAME` across every workload that has it (for example,
+`--sizes=density=1,2,4,8`). Repeat once per workload or parameter.
+`--max-size=N`:: Skip cases whose size exceeds `N`.
+`--scale=F`:: Multiply every case size by `F`.
+`--where=PARAM=V,W`:: Keep only cases where `PARAM` matches one of the listed
 values.
 
-Each workload's output says when its sizes came from the command line:
+The output notes whenever sizes came from the command line:
 
 [source,sh]
 ----
 ./queue-bench bench 'steady state' --sizes=500,1000,2000,4000,8000,16000
 ----
 
-`bench` exits with status 1 when a case fails or a cost grows faster than
-its declared `max_growth`. `--fail-on=super-linear` also fails on any
-super-linear growth finding, declared ceiling or not, for a CI check over
-workloads that declare none; `--fail-on=none` reports without failing on
-growth.
+`bench` exits with status `1` when a case fails or a cost exceeds its declared
+`max_growth` (the default `--fail-on=max-growth`). Pass
+`--fail-on=super-linear` in CI to fail on any super-linear growth finding even
+on workloads without a declared ceiling, or `--fail-on=none` to report without
+failing on growth.
 
-Each case runs in a process of its own. A case that crashes (a `crash`, a
-failed safety check such as an integer overflow, a stack overflow) or runs out
-of memory is reported as `FAILED` with its message and whether it failed in
-`setup` or in `run`, the other cases and workloads still run, the report is
-written, and `bench` exits with status 1. An inline `expect` does not fail a
-case: `roc build` leaves inline expects out of the executable, with or without
-`--debug`. A case that runs longer than `--timeout=SECONDS` (by default
-ten times what the passes ask for, at least five minutes) or whose process
-holds more than `--memory-limit=MB` (by default half the machine's memory) is
-killed and reported the same way, and a crash by a signal is named, such as a
-stack overflow. `--in-process` runs every case in the `bench` process instead,
-for a debugger; a crash then ends the bench, after a line that names the
-case. Ctrl-C or a TERM stops the case that is running and skips the rest, and
-the report is still written for what was measured. When standard output is
-not a terminal, `bench` prints a line per workload on standard error as it
-goes.
+Each case runs in its own child process. If a case crashes (a `crash`, an
+integer overflow, or a stack overflow) or runs out of memory, `bench` reports
+`FAILED` with the error message and whether it failed in `setup` or `run`,
+continues with the remaining cases and workloads, writes the report, and exits
+with status `1`. Inline `expect` statements do not fail a case because
+`roc build` omits them with or without `--debug`. A case that runs past
+`--timeout=SECONDS` (default: ten times the requested pass budget, at least
+five minutes) or exceeds `--memory-limit=MB` (default: half the machine's RAM)
+is killed and reported the same way, naming signals such as stack overflow.
+Pass `--in-process` when attaching a debugger; a crash then ends the bench
+immediately after naming the failing case. `Ctrl-C` or `SIGTERM` stops the
+active case, skips the rest, and still writes a report for completed cases.
+When standard output is not a terminal, `bench` writes one progress line per
+workload to standard error.
 
 [source,text]
 ----
@@ -307,214 +401,433 @@ steady state  (workload, 6 cases)
   self time (size 8000, 2021 samples): memmove 68.1%, ...
 ----
 
-Each row is one case. The figures are medians over the runs, and `±MAD` is the
-median absolute deviation as a share of the median.
+Each row summarizes one case. Values are medians across runs, and `±MAD` is the
+*median absolute deviation* as a percentage of the median—a measure of spread
+that is not skewed by one stray outlier run.
 
-Instructions:: Retired instructions of one `run`. They repeat almost exactly
-from run to run, so they are the figure to compare before and after a change.
-On macOS the count includes what the kernel retires for the process, such as
-zeroing fresh memory on first touch. `bench` keeps freed blocks of 64 KiB and
-more for the next run of the same case, so runs after the first reuse pages
-that are already mapped (a 1 MiB `List.repeat` measures 197 k instructions
-±0.0%, against 708 k ±0.2% when each run mapped its memory afresh). When a
-count still varies between runs, the case says so. On Linux the count is user
-space only.
-Time:: Wall time of one `run`. It varies by a few percent with whatever else
-the machine is doing. A case shorter than a few microseconds is near the
-clock's resolution.
-Allocs, bytes, peak live:: Allocations made, bytes requested, and the most
-bytes live at once during one `run`. They are exact.
+Instructions:: Retired instructions of one `run`. Because they repeat almost
+identically, compare instructions first when judging a change. On macOS the
+count includes kernel work performed for the process, such as zeroing newly
+mapped pages on first touch. `bench` retains freed blocks of 64 KiB or larger
+for the next run of the same case so later runs reuse mapped pages (a 1 MiB
+`List.repeat` measures 197 k instructions ±0.0%, compared with 708 k ±0.2% when
+mapping fresh pages every run). When counts still vary across runs, the case
+notes it. On Linux the count covers user space only.
+Time:: Wall time of one `run`, typically varying by a few percent with system
+activity. Cases shorter than a few microseconds approach the clock's
+resolution.
+Allocs, bytes, peak live:: Allocations made, total bytes requested, and the
+most bytes live at once during one `run`. All three are exact.
 
-Every allocation goes through the platform's allocator, which counts and
-tracks it. That bookkeeping is part of the measured instructions and time, so
-a workload that allocates often costs a little more here than in an
-application built on another platform.
+Every allocation passes through the platform's counting allocator. That
+bookkeeping is part of the measured instructions and time, so an
+allocation-heavy workload costs slightly more here than on a bare application
+platform.
 
 === Read the growth and the findings
 
-`growth` splits each cost into a fixed part, paid whatever the size, and a
-part that grows with the size, and names the shape of the growing part:
-constant, log n, linear, n log n, quadratic or cubic. "linear: 10.5 M fixed +
-510 k per unit of size" is a cost of 10.5 M at size 0 plus 510 k for each unit.
-For another shape it gives the growing part at the largest size. It needs at
-least three sizes spanning a factor of four.
+`growth` separates each metric into a fixed overhead (paid regardless of size)
+and a growing part, then names the simplest shape that fits the measurements:
+`constant`, `log n`, `linear`, `n log n`, `quadratic`, or `cubic`. For example,
+`linear: 10.5 M fixed + 510 k per unit of size` means 10.5 M at size 0 plus
+510 k per unit; other shapes show the growing share at the largest size.
+Fitting requires at least three sizes spanning a factor of four.
 
-The shape is the simplest that fits the measurements about as well as the
-best `fixed + c * n^k`, allowing for each case's noise. When the sizes cannot
-tell two shapes apart, `growth` says "between linear and n log n" instead of
-choosing; add sizes or widen their range to settle it. A cost that fits none
-of the shapes is given as `n^k` with the class it is closest to, as in
-"n^1.38 (super-linear)" or "n^1.99 (quadratic)". The fixed and growing parts
-printed add up to the largest measurement; when the fitted shape misses that
-measurement by more than 5%, the line says by how much. A cost that grows faster than
-any power up to n^4 is fitted as an exponential, "exponential: about 1.62x per
-unit of size" for a naive Fibonacci, or reported as "faster than any fitted
-polynomial (at least n^4)"; a cost that rises and falls between sizes, as a
-search over random instances can, is "irregular". A cost that grows severalfold
-is never called constant. A cost that
-does most of its changing between two neighbouring sizes, and fits no shape,
-is reported as "a step between n=128 and n=256": look for a limit or a change
-of method there, not for a growth class.
+The reported shape is the simplest curve that fits the points about as well as
+the best `fixed + c * n^k`, accounting for per-case noise:
 
-No shape is given for a metric whose runs vary by more than 10% (the median
-over the cases), and none for time when the machine looked busy: when times of
-the same case vary that much, or the sampler's signals arrived coalesced
-because the measured thread waited for a CPU, `bench` prints a warning, and
-instructions and allocations are still exact. When time and instructions
-disagree about the growth, a note says so; findings use instructions. The JSON report
-also keeps `exponent`, the slope of cost against size on log-log axes over the
-measured sizes: with a large fixed part it is well below the growing part's
-exponent.
+* When the sizes cannot separate two shapes, `growth` reports a range such as
+  `between linear and n log n`; add sizes or widen the range to settle it.
+* A cost matching none of the standard classes prints as `n^k` with the nearest
+  class, such as `n^1.38 (super-linear)` or `n^1.99 (quadratic)`.
+* The printed fixed and growing parts add up to the largest measurement; if the
+  fitted curve misses that point by more than 5%, the line states by how much.
+* Growth steeper than `n^4` is fitted as exponential (`exponential: about 1.62x
+  per unit of size` for naive Fibonacci) or reported as `faster than any fitted
+  polynomial (at least n^4)`.
+* A cost that rises and falls between sizes (as random searches can) is
+  `irregular`, and a cost that grows severalfold is never called `constant`.
+* A cost that jumps mostly between two adjacent sizes without fitting a smooth
+  curve is reported as `a step between n=128 and n=256`—look for a threshold or
+  algorithm switch there rather than a polynomial class.
 
-A `finding` names the functions that carry the growth. `bench` works out each
-function's cost in every case, fits that against the size too, and reports the
-functions that explain the increase from the smallest case to the largest, with
-their share of the largest case. Findings are ordered by how far the growth is
-from linear and how much of it the named functions explain.
+`bench` omits the growth shape for any metric whose median per-case dispersion
+exceeds 10%, and omits time growth when the machine looked busy (high run-to-run
+time variance or coalesced sampler signals caused by CPU contention);
+instructions and allocations remain exact. When time and instructions disagree
+on growth, a note flags the difference and findings follow instructions. The
+JSON report also records `exponent`, the raw log-log slope across the measured
+sizes (which sits well below the growing part's exponent whenever fixed cost is
+large).
 
-In the output above, time and instructions grow only a little faster than
-linear, but requested bytes grow as the square of the size: two functions each
-copy a whole list at every step. A cost that grows faster in bytes than in
-allocations is a sign of this.
+A `finding` blames the specific functions driving the growth. `bench` computes
+each function's cost across every case, fits that cost against size as well,
+and names the functions explaining the increase from smallest to largest case
+together with their share of the largest case. Findings are ordered by how far
+the growth exceeds linear and how much of it the blamed functions explain.
 
-Other findings do not depend on growth. At the largest case, `bench` reports
-bytes copied to make a list unique before an update in place (a list built
-from a constant, such as a top-level `List.repeat`, is static data and its
-first update copies all of it), bytes moved by reallocation (a list that grows
-by appending, or loses its capacity), and bytes requested far beyond the peak
-live. Each names the allocation sites, ranked by bytes, and the
-`allocation sites` line lists the largest ones for every workload.
+In the `steady state` output above, time and instructions grow only modestly
+faster than linear, while requested bytes grow quadratically (`n^1.99`): two
+functions copy an entire list on every step. Requested bytes growing faster
+than allocation count is a classic signature of repeated full-collection copies.
 
-`stacks` says how far the function shares can be trusted. A sample is
-attributed to every function on its stack, so a stack that stops short of the
-workload's entry point loses all the callers above where it stopped. The line
-gives the share of CPU samples whose stack reaches the entry point (and the
-case with the fewest), the samples dropped or too deep to keep whole, and how
-many samples per second were taken against the rate asked for. When fewer than
-98% of the samples reach the entry point, the findings say their shares are
-lower bounds; below 80% they name no functions. The same figures are in
+Other findings inspect the largest case even without growth: bytes copied to
+make a shared list unique before an in-place update (note that a list built
+from a top-level constant such as `List.repeat` is static data whose first
+update always copies it), bytes moved by reallocation (a list growing without
+pre-sized capacity), and requested bytes far above peak live bytes (allocation
+churn). Each names the allocation sites ranked by bytes, and `allocation sites`
+lists the top sites for every workload.
+
+`stacks` reports how trustworthy function attribution is. Because every CPU
+sample is attributed to every function on its call stack, an unwound stack that
+stops before the workload entry point loses all callers above that point. The
+line reports the share of samples reaching the entry point (plus the worst
+case), dropped or truncated stacks, and delivered versus requested sample
+rates. Below 98%, finding shares are marked as lower bounds; below 80%,
+findings do not blame individual functions. The same diagnostics appear in
 `bench.json` per case (`unwind`) and per workload (`stacks`).
 
-`self time` lists where the samples of the largest case landed, including
-builtins and the allocator. Time in `memmove` or `memcpy` is time spent copying.
+`self time` shows where samples landed directly at the largest size, including
+runtime builtins and the allocator. Heavy self time in `memmove` or `memcpy`
+points straight at excessive copying.
 
 === Open the report
 
 For a shareable interactive report, run `TARGET suite --only=bench` and open
-its SQLite database with `TARGET serve`. The standalone `bench` command
-writes its results under `.roc-star/bench` or the directory given with
-`--output`.
+the resulting SQLite file with `TARGET serve` (see <<inspect-a-suite-report>>).
+The standalone `bench` command writes machine-readable files under
+`.roc-star/bench` (or `--output=DIR`):
 
-`bench.json`:: Every case, run, profile and stack, in format `roc-star-bench/0`.
-`folded/`:: Folded stacks for each case, for other flame graph tools, named
-`WORKLOAD.CASE.PROFILE.folded` with every byte other than a letter, digit, `-`
-or `_` written as `%XX`.
-`bench-summary.json`:: Each workload's medians and growth from the last run
-that measured it, which the next `--agent` run compares against. A run of
-some workloads keeps the entries of the others. A workload no longer in the
-suite, removed or renamed, is named in the next report and dropped.
+`bench.json`:: Every case, run, profile, and stack in format
+`roc-star-bench/0`.
+`folded/`:: Folded call stacks for external flame graph tools—plain text files
+where each line lists semicolon-separated callers followed by a sample count—named
+`WORKLOAD.CASE.PROFILE.folded` (bytes other than letters, digits, `-`, or `_`
+are percent-encoded as `%XX`).
+`bench-summary.json`:: Each workload's medians and growth from the previous run
+at this output directory, used by `--agent` to report changes after a fix.
+Re-running one workload preserves the stored entries for the others; removed or
+renamed workloads are noted once and dropped.
 
-A flame graph shows which functions the samples were in, and through which
-callers. Width is share of samples; the x-axis is not time. Use it after a
-finding to see what the named function was doing: wide boxes under it are the
-callees that cost the most.
+In a flame graph, each box represents a function stacked above its caller and
+below its callees. Box width is the share of samples (the horizontal axis is
+*not* chronological time). After a finding names a function, locate it in the
+flame graph: wide boxes underneath it show which callees consume its cost.
 
 === Probe a finding from the report
 
-`--serve` keeps the executable running after the bench and opens the same
-report, served by the executable itself, where you can measure again:
+For a quick local tuning loop without creating a suite database, pass `--serve`
+to `bench`. The executable stays running after the sweep and serves the
+interactive report locally so you can re-measure immediately:
 
 [source,sh]
 ----
 ./queue-bench bench --serve
 ----
 
-On a workload's page, *Run again* measures it at the same sizes, *Add a larger
-size* adds one twice the largest, *Double every size* moves the whole sweep up,
-and the size list takes any sizes you type. The page shows which case is being
-measured and lets you cancel. When a run ends, every view of that workload
-updates, and *Change since the previous run* compares the sizes both runs
-measured.
+On a workload's page, *Run again* repeats the sweep at the same sizes, *Add a
+larger size* appends a case twice the current largest, *Double every size*
+shifts the whole sweep up, and the size field accepts any custom list of sizes.
+The page shows live progress, supports cancellation, updates every view when a
+run finishes, and shows *Change since the previous run* over the sizes both
+runs measured.
 
-Each run is a new process of the executable with the options of the first run,
-including `--timeout` and `--memory-limit`, so a case that crashes, hangs or
-runs out of memory is shown as failed, with its reason, and the server keeps
-going. Runs write their reports under `serve-runs/` in the output
-directory. `--port=N` chooses the port and `--no-open` prints the URL instead
-of opening it. Ctrl-C stops the server and any run in progress.
+Each re-run executes in a fresh child process with the original options
+(including `--timeout` and `--memory-limit`), so a crash, hang, or out-of-memory
+case is reported cleanly while the server stays alive. Probe outputs are saved
+under `serve-runs/` inside the output directory. Use `--port=N` to pick a port,
+`--no-open` to print the URL without opening a browser, and `Ctrl-C` to stop
+the server and any active run.
 
-The server listens on 127.0.0.1 only, and answers only a page opened with the
-URL it prints: the URL carries a random access token for this run.
+The standalone server listens on `127.0.0.1` only and answers only requests
+bearing the random access token embedded in the URL it prints. Both standalone
+and suite reports show Roc source lines whenever they find matching `.roc`
+files under the working directory, the executable's directory, or
+`--source-dir=DIR`.
 
-The report shows source lines when it can find the `.roc` files. It searches
-below the working directory and the executable's directory; name another place
-with `--source-dir=DIR`.
+[#performance-budgets]
+== Guard per-input performance budgets
 
+A `Bench.workload` checks how your code scales on synthetic inputs you thought
+to construct. A *performance budget* protects the other side of the coin: it
+checks *every* kept example and *every* input discovered during exploration
+against a hard resource ceiling.
+
+When a kept input exceeds a budget, roc-star treats it as a
+`performance_budget` finding—failing the run and saving the offending input as
+a witness just like a crash. You can inspect it with `show`, reproduce it with
+`replay`, shrink it with `minimize`, and locate its hot lines with `profile`.
+Rejected inputs (`Fuzz.reject`) are not checked against budgets.
+
+Attach budgets directly to any property `Target`—whether created with
+`Fuzz.target`, `Fuzz.target_with!`, `Fuzz.from_bytes`, or
+`Model.walk_target`—using `Target.with_budget`:
+
+[source,roc]
+----
+import star.Fuzz
+
+target = Fuzz.from_bytes({
+	name: "checksum",
+	examples: [Fuzz.example({ name: "abc", revision: "1", make: || [97, 98, 99] })],
+	test,
+}).with_budget([MaxInstructionsPerByte(2_000), MaxAllocs(16)])
+----
+
+Declare budgets on each individual target *before* combining them in
+`Star.suite`. Calling `.with_budget(...)` more than once appends to the
+existing list, and a later limit for the same quantity replaces an earlier one.
+
+`Target.Budget` provides nine limits, each paired with a command-line flag:
+
+[cols="2,2,3",options="header"]
+|===
+| `Target.Budget` variant | Command-line flag | What it bounds (per kept input)
+
+| `MaxInstructions(U64)`
+| `--max-instructions=N`
+| Total retired instructions for one call into the property.
+
+| `MaxInstructionsPerByte(U64)`
+| `--max-instructions-per-byte=N`
+| Retired instructions per input byte.
+
+| `MaxAllocs(U64)`
+| `--max-allocs=N`
+| Total heap allocations made during the call.
+
+| `MaxAllocsPerByte(U64)`
+| `--max-allocs-per-byte=N`
+| Heap allocations per input byte.
+
+| `MaxAllocBytes(U64)`
+| `--max-alloc-bytes=N`
+| Total bytes requested from the allocator.
+
+| `MaxAllocBytesPerByte(U64)`
+| `--max-alloc-bytes-per-byte=N`
+| Requested bytes per input byte.
+
+| `MaxPeakLiveBytes(U64)`
+| `--max-peak-live-bytes=N`
+| Highest simultaneous live heap bytes during the call.
+
+| `MaxReallocMovedBytes(U64)`
+| `--max-realloc-moved-bytes=N`
+| Total bytes copied while reallocating growing lists or buffers.
+
+| `MaxStackBytes(U64)`
+| `--max-stack-bytes=N`
+| Peak call-stack depth in bytes (measured on a `--fuzz` build).
+|===
+
+On the command line, you can also pass `--max-ns=N` or `--max-ns-per-byte=N`
+(and `-per-byte` on any metric flag) to enforce an ad-hoc limit for a single
+run. Any `--max-...` flag passed on the command line overrides a declared
+`Target.with_budget` limit on the same quantity without requiring a rebuild,
+which makes it easy to tighten a ceiling while tuning.
+
+Two rules keep budget checks fair and repeatable:
+
+* *Noisy metrics are confirmed over five runs.* Allocation, byte, reallocation,
+  and stack-byte metrics are exact and trigger on the first violation. Because
+  retired instructions (and wall time) can vary slightly from run to run,
+  roc-star re-runs an over-budget candidate and fails it only when the
+  *minimum of five runs* still exceeds the budget.
+* *Per-byte budgets apply a length floor.* A 2-byte input still pays fixed call
+  overhead, which would make `cost / 2` unfairly large. Per-byte budgets divide
+  by `max(input_length, floor)`, where the floor defaults to *32 bytes*. Change
+  it with `--per-byte-floor=N` when your target uses larger framing or very
+  tiny inputs.
+
+For a complete example, `examples/perf/stackBudget.roc` adds
+`.with_budget([MaxStackBytes(65_536)])` to an unbounded recursive bracket
+parser. Running exploration finds an over-budget input, saves it, and lets you
+minimize it immediately:
+
+[source,sh]
+----
+roc build --fuzz examples/perf/stackBudget.roc --output=stack-budget
+./stack-budget explore --time=60
+./stack-budget minimize FAILURE minimal.bin
+./stack-budget show minimal.bin
+----
+
+See `examples/perf/checksum.roc` for a linear-time target that pairs
+`MaxInstructionsPerByte(2_000)` with `MaxAllocs(16)` so neither an accidental
+quadratic loop nor stray heap allocations can slip past `check` or `explore`.
+
+[#worst-case-cost-search]
+== Hunt for worst-case inputs
+
+Workloads test the input shapes you already suspect are slow, and budgets enforce
+ceilings you already chose. Sometimes, however, you do not yet know *which*
+input shape triggers a blowup:
+
+* `examples/perf/escapeRescan.roc` scans ordinary text in one pass, but re-reads
+  everything before every `\u` escape—turning a string of `\u` pairs quadratic
+  while random bytes rarely contain more than one pair.
+* `examples/perf/naiveSort.roc` uses first-element pivot quicksort: fast on
+  random bytes, quadratic (and deeply recursive) on sorted runs or repeated
+  byte values.
+* `examples/perf/nestedDepth.roc` parses nested brackets recursively: shallow
+  on random bytes, linear stack depth on `[[[[...`.
+* `examples/perf/checksum.roc` is a linear Fletcher-16 baseline where every byte
+  costs the same, so the worst input is simply the longest.
+
+*Cost-guided exploration* turns the fuzzer into an adversary searching for
+expensive inputs. On a `--fuzz` build, pass `--maximize=METRIC` to `explore`
+(or `run`). Whenever an input climbs past the current high-water mark for a
+metric, roc-star reports that increase to libFuzzer as new coverage, so the
+engine keeps the input in its corpus and mutates it further to drive cost even
+higher.
+
+Key search options:
+
+`--maximize=METRIC[,METRIC...]`:: Hunt for the costliest input across one or
+more comma-separated metrics: `instructions`, `allocs`, `alloc-bytes`,
+`peak-live-bytes`, `realloc-moved-bytes`, `stack-bytes`, or `ns`. Append
+`-per-byte` to any metric (such as `instructions-per-byte`), or pass `all` to
+track every metric at once.
+`--per-byte`:: Also maximize every listed metric per input byte (subject to
+`--per-byte-floor`, default 32 bytes).
+`--worst-dir=DIR`:: Directory where the costliest witness per metric and
+`summary.json` are saved (default `.roc-star/worst`).
+`--cost-feedback=on|off`:: Defaults to `on`. Set `--cost-feedback=off` to
+record the worst inputs encountered during ordinary coverage exploration
+without steering mutations toward higher cost.
+`--max-growth=METRIC:EXPONENT`:: Assert a complexity ceiling over the worst
+input found across input size classes—for example
+`--max-growth=instructions:1` for at most linear worst-case growth. This
+automatically enables maximizing `METRIC`. At the end of exploration, if at
+least 6 size classes yield a clean power-law fit (`r² >= 0.9`) whose exponent
+exceeds `EXPONENT` by more than `0.2` (slack for fixed per-call overhead),
+exploration fails with a `performance_budget` finding and exits non-zero,
+pointing to the witness and `summary.json`.
+
+Two companion commands help you measure and distill what the search finds:
+
+`TARGET cost [PATH...] [--runs=N]`:: Measure saved input files or directories
+in-process (defaulting to `.roc-star/worst` when no path is given). Prints one
+row per input showing instructions, instructions per byte, allocations,
+requested bytes, peak live bytes, reallocation-moved bytes, stack bytes, wall
+time (`ns`), input length, and budget verdict, then fits instruction growth
+across the measured inputs. Instructions and `ns` take the minimum of `N` runs
+(default `7`), while every other metric is exact. Exits `1` if any kept input
+exceeds an active budget, and supports `--agent`.
+`TARGET minimize INPUT OUTPUT --keep-cost=METRIC[:PERCENT]`:: Shrink an
+expensive witness while keeping at least `PERCENT` of its original cost
+(default `90`, for example `--keep-cost=instructions-per-byte:90`). Internally,
+roc-star converts that threshold into a temporary budget so the minimizer strips
+unrelated padding bytes while preserving the pattern that causes the blowup.
+
+=== Putting the workflow together
+
+A practical loop moves from discovery to permanent regression protection:
+
+[source,sh]
+----
+# 1. Hunt for the costliest input shape on a --fuzz build
+roc build --fuzz examples/perf/escapeRescan.roc --output=escape-rescan
+./escape-rescan explore --maximize=instructions --per-byte --time=30
+
+# 2. Shrink the worst input while keeping at least 90% of its cost per byte
+./escape-rescan minimize \
+  .roc-star/worst/instructions-per-byte \
+  worst-min.bin \
+  --keep-cost=instructions-per-byte:90
+
+# 3. Inspect the decoded trigger and compare exact costs
+./escape-rescan show worst-min.bin
+./escape-rescan cost .roc-star/worst/ worst-min.bin
+
+# 4. Profile that witness on a plain --debug build to pinpoint hot lines
+roc build --debug examples/perf/escapeRescan.roc --output=escape-rescan-profile
+./escape-rescan-profile profile worst-min.bin
+----
+
+Once `show` and `profile` reveal the adversarial shape (such as repeated `\u`
+escapes), fix the bug and lock in the fix permanently: add a `Bench.workload`
+with `max_growth: Linear` (as in `examples/bench/escapeScan.roc`) and, where a
+hard per-input cap makes sense, attach `.with_budget(...)` (as in
+`examples/perf/stackBudget.roc` and `examples/perf/checksum.roc`).
+
+Try the same loop on `examples/perf/naiveSort.roc` with
+`--maximize=instructions --per-byte` (or `--max-growth=instructions:1.5`), and
+on `examples/perf/nestedDepth.roc` with `--maximize=stack-bytes`.
+
+[#profile-saved-inputs]
 == Profile saved inputs
 
-`profile` measures the declared examples and any files or directories you
-name:
+`TARGET profile` measures declared examples alongside any input files or
+directories you pass—such as a corpus directory, a worst-case witness, or a
+saved failure:
 
 [source,sh]
 ----
 roc build --debug sort.roc --output=sort-profile
-./sort-profile profile corpus/
+./sort-profile profile .roc-star/corpus/
 ./sort-profile profile .roc-star/reports/RUN/failures/crash-HASH
 ----
 
-It runs the inputs in a loop for five seconds, or `--time=SECONDS`, and
-reports:
+It runs the inputs in a loop for 5 seconds (or `--time=SECONDS`, or a fixed
+`--iterations=N`) and reports:
 
-* the Roc functions by share of CPU samples, and the hottest functions of all
-  code by self time;
-* allocation sites by count and by bytes, each at the innermost line of your
-  code on the allocating stack;
-* the costliest inputs, with their instructions, time and allocations;
-* how cost scales with input size across the inputs;
-* on a `--fuzz` build, which edges, lines and functions the inputs reached.
+* the Roc functions ranked by share of CPU samples, plus the hottest functions
+  across all code by self time;
+* allocation sites by count and by bytes, attributed to the innermost line of
+  your code on the allocating call stack;
+* the costliest inputs with their instructions, time, and allocations;
+* how cost scales with input size across the measured inputs;
+* on a `--fuzz` build, which edges, lines, and functions those inputs reached.
 
-It writes `profile.json` in format `roc-star-profile/0` and folded stacks
-under `.roc-star/profile` or `--output`. `--serve` keeps the executable
-running so you can see an input decoded and profile it again on its own.
-Each re-profile runs in a child process.
+`profile` writes `profile.json` in format `roc-star-profile/0` and folded
+stacks under `.roc-star/profile` (or `--output=DIR`). Pass `--serve` to keep
+the executable running so you can inspect any decoded input and re-profile it
+on its own in a child process.
 
-To search for inputs that cost more than the ones you have, use the
-cost-guided search on a `--fuzz` build, `TARGET explore --maximize=METRIC`.
+Use `profile` to see where a *specific* input spends time and memory—such as the
+witness of a performance budget, a worst-case input from `--maximize`, or the
+slowest entry in a corpus. A corpus as a whole is a weak scaling benchmark:
+most corpus entries are tiny, so its scaling summary describes that mix of
+inputs rather than worst-case growth. Use <<worst-case-cost-search>> to discover
+adversarial inputs, and a `Bench.workload` when the question is how cost grows
+with size.
 
-Use `profile` to see where a particular input spends its time, such as the
-witness of a performance budget or the slowest input of a corpus. A corpus as a
-whole is a weak workload: most of its inputs are tiny, and its scaling figures
-describe that mix of inputs, not the worst case. Prefer a workload when the
-question is how a cost grows.
+Build without `--fuzz` (`roc build --debug`) for the truest CPU profile. A
+`--fuzz` build adds coverage, but its comparison-tracing callbacks take a large
+share of CPU samples; the report marks those frames as instrumentation and
+offers a filtered view without them.
 
-A plain `--debug` build gives the truest CPU profile. A `--fuzz` build adds
-coverage, at the price of comparison-tracing callbacks that take a large share
-of the samples; the report marks those frames as instrumentation and offers a
-view without them.
-
+[#let-a-coding-agent-iterate]
 == Let a coding agent iterate
 
-`--agent` prints one compact Markdown report in place of the console output,
-with the same shape as for the correctness commands in
-xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent]:
+`--agent` prints a single compact Markdown report in place of standard console
+output, matching the structure described in
+xref:campaigns.adoc#hand-the-results-to-a-coding-agent[Hand the results to a coding agent].
+It works on `bench`, `profile`, `cost`, and correctness commands (including
+budget and worst-case findings):
 
 [source,sh]
 ----
 ./queue-bench bench --agent
 ----
 
-Each finding carries the evidence, the blamed functions with their source
-line and call path, and the command that re-checks that workload alone. A bench
-run with `--agent` also compares each workload with its last measurement at
-the same output path (kept in `bench-summary.json`), so the report after a fix
-states what changed. Re-running one workload does not lose the others'
-measurements. When there is nothing to compare with, the section says why.
-Each value carries its spread, and the comparison is made at the largest size
-both runs measured, for time, instructions, allocations, requested bytes and
-peak live bytes. A difference smaller than three combined standard errors of
-the two medians (or 1%, or 70 instructions) is reported as within noise, and
-time is not compared when the machine looked busy. Workloads the
-earlier state has and this run did not measure are listed.
+Each finding includes the quantitative evidence, the blamed functions with
+their source line and call path, and the exact command to re-check that
+workload alone. A `bench --agent` run also compares every measured workload
+against its previous measurement at the same output directory (stored in
+`bench-summary.json`), so the report immediately states what changed after a
+fix. Re-running a single workload keeps the stored entries for the others, and
+when no prior summary exists the report explains why.
+
+Comparisons are computed at the largest size measured by both runs across time,
+instructions, allocations, requested bytes, and peak live bytes, each carrying
+its spread. Any difference smaller than three combined standard errors of the
+two medians (or 1%, or 70 instructions) is reported as within noise, and time
+is not compared when the machine looked busy. Workloads present in the prior
+state that were not measured in the current run are listed explicitly.
 
 [source,text]
 ----
@@ -526,48 +839,55 @@ compared with the bench-summary.json the previous run left here (plain build the
 
 == What the figures can and cannot show
 
-* A growth figure describes the sizes you measured. It says nothing about
-  larger sizes, or about inputs of another shape.
+* A growth curve describes only the sizes and input shapes you measured. It
+  does not prove behavior at much larger sizes or on inputs of a different
+  shape.
 * A function's growth comes from its share of CPU samples, so a function with
-  few samples has a noisy figure. Raise `--cpu-samples` or `--cpu-time` for a
-  steadier one.
-* Roc inlines heavily. Costs are attributed through inlined calls using debug
-  information, so a build without `--debug` reports addresses, not functions.
-* Closures have no names of their own. The report names one by the definition
-  that contains it, such as "the closure in turned", and the raw frames name
-  it `Module:LINE#N`, numbering the closures of one line; a closure keeps its
-  name across builds while its line does. `~` before the line means the line
-  was inferred from the closure's code.
-* A source excerpt comes from the file the report names, found below the
-  working directory, the executable's directory, `--source-dir` and Roc's
-  package cache (`$ROC_CACHE_DIR/packages`, else `~/.cache/roc/packages`). A
-  file with the module's name whose lines do not match the debug info
-  (another copy of the source), or that changed after the executable was
-  built, is not used, and the report says which file and why.
-* A function's line is its definition. For a function that exists only
-  inlined, the line comes from the source when it is found; otherwise the
-  report gives the first line of its code, marked "near".
-* The sampler asks for a sample every `--interval-us`. On a busy machine the
-  workload's thread is sometimes off the CPU, and the samples asked for while
-  it waits arrive as one, so fewer are taken; the `stacks` line gives both
-  rates. Shares stay unbiased, only noisier.
-* Time is the figure that matters to a user and the least repeatable. Compare
-  instructions to judge a change, and use time to confirm it.
-* A run includes the runner's entry into the measured region and its return.
-  `bench` measures that floor once, as an identity `run` on an empty input
-  (about 56 instructions on Apple Silicon), reports it in `bench.json`
-  (`floor`) and subtracts it from every run's instructions and cycles, not
-  from time. A run within 16 instructions of the floor shows as `~0 (floor)`
-  and is reported as not distinguishable from an empty run. Within a few ticks
-  of the clock a time is shown as the mean of the runs (`~28 ns (mean)`), and
-  time is not fitted when every case takes under a microsecond.
+  few samples has a noisy curve. Raise `--cpu-samples` or `--cpu-time` for a
+  steadier estimate.
+* Roc inlines aggressively. Costs are attributed through inlined calls using
+  DWARF debug information, so building without `--debug` reports raw addresses
+  instead of function names and lines.
+* Closures have no source names of their own. Reports name one by its enclosing
+  definition (such as `the closure in turned`), and raw frames identify it as
+  `Module:LINE#N` (numbering closures on one line, stable across builds while
+  that line does not move). A leading `~` means the line was inferred from the
+  closure's code.
+* Source excerpts come from matching `.roc` files located under the working
+  directory, the executable's directory, `--source-dir`, and Roc's package
+  cache (`$ROC_CACHE_DIR/packages`, or `~/.cache/roc/packages`). A file whose
+  lines do not match the executable's debug info or that was modified after the
+  build is skipped, and the report states which file and why.
+* A function's line number points to its definition. For a function that exists
+  only inlined, the line comes from the source when available; otherwise the
+  report gives the first line of its code, marked `near`.
+* The CPU sampler requests a sample every `--interval-us` microseconds. On a
+  busy machine, the measured thread spends time off-CPU and missed timer
+  signals coalesce into one, lowering the delivered sample rate; the `stacks`
+  line prints both requested and delivered rates. Shares stay unbiased, only
+  noisier.
+* Wall time is what users feel and the noisiest metric. Use retired
+  instructions to judge whether a change reduced work, and use wall time to
+  confirm the improvement.
+* Every measured run includes the runner's entry into and exit from the
+  measured region. `bench` measures that overhead floor once using an identity
+  `run` on an empty input (about 56 instructions on Apple Silicon), records it
+  in `bench.json` (`floor`), and subtracts it from every run's instructions and
+  cycles (not from wall time). A run within 16 instructions of the floor prints
+  as `~0 (floor)` and is marked indistinguishable from an empty run. Within a
+  few ticks of the clock, time is shown as the mean across runs
+  (`~28 ns (mean)`), and time growth is not fitted when every case takes under
+  one microsecond.
 
-Retired instructions and cycles are available on Apple Silicon macOS and on
-Linux x86-64 when the kernel permits access to hardware perf events. Linux
-counts user-space execution on the measuring thread. If the PMU or its events
-are unavailable, bench and profile still report time and allocations.
+Retired instructions and CPU cycles come from the CPU's hardware *Performance
+Monitoring Unit* (PMU). They are available on Apple Silicon macOS and on Linux
+x86-64 whenever the kernel permits hardware perf events (Linux counts
+user-space execution on the measuring thread). If the PMU or its events are
+unavailable—for example inside a restricted container—`bench` and `profile`
+still report wall time and exact allocations.
 
-Linux x86-64 uses the executable's ELF unwind tables for CPU and allocation
-stacks, including in code compiled without frame pointers. Missing unwind
-information can still cut a stack short. Use `--unwind=frame-pointers` to
-compare against a frame-pointer walk.
+On Linux x86-64, CPU and allocation stack traces are unwound using the
+executable's *ELF unwind tables* (compiler-generated metadata that describes
+how to walk back up the call stack even when functions omit frame pointers).
+Missing unwind metadata can still cut a stack short; pass
+`--unwind=frame-pointers` to compare against a traditional frame-pointer walk.

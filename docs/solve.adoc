@@ -1,25 +1,56 @@
+[#prove-facts-about-integer-arithmetic]
 = Prove facts about integer arithmetic
 
-A fuzz target tries many inputs. The `Solve` module answers for every input at
-once: state a claim about some fixed-width integers, and it either proves the
-claim for every value they can take or returns values where it fails. It is at
-its best on the questions fuzzing rarely settles: does this sum overflow for
-some pair of `U64`s, does this bounds check let a table past the end, is this
-bit trick the same as its definition.
+A single pair of `U32` values has 2^64^ — over 18 quintillion — combinations.
+Hand-written examples and even long fuzz runs can sample only a tiny fraction
+of that space, so an integer overflow, sign mistake, or off-by-one error can
+easily hide in a handful of edge cases out of billions.
 
-A claim covers only what it says, in fixed-width integers. Use `Solve` for the
-arithmetic at the heart of a check, such as a guard or a calculation, and fuzz
-the code around it. Use both on the same definition when you can: the proof
-covers every value of the term, and a fuzz target that compares the term with
-the compiled code checks that the term means what the code does.
+The `Solve` module checks a claim about fixed-width integers across *every*
+possible combination at once. State the property you expect, and `Solve` either
+*proves* it holds without crashing for all values, or hands back exact concrete
+values that break or crash it.
 
-`Solve` is part of the platform, so an application that imports `star.Solve`
-needs nothing else, and an application that does not pays nothing for it.
+`Solve` is built into the roc-star platform — no external solver needs to be
+installed, and applications that do not import `star.Solve` pay nothing for it.
 
+== Slice out arithmetic kernels and combine tools
+
+`Solve` operates strictly on fixed-width integers and booleans, not on whole
+applications. It shines when you slice out pure arithmetic kernels and ask
+questions that sampling rarely settles:
+
+* *Safety and guard checks:* does this sum or product ever overflow for any
+  inputs that pass my guard? Can this division ever divide by zero? Does this
+  bounds check keep an index inside the buffer?
+* *Equivalence oracles:* does this fast bit-twiddling or wrapping calculation
+  agree with a plain, wider specification for *every* possible input?
+
+Use `Solve` before writing surrounding code to verify a tricky formula or
+wrap-around rule, during development to catch corner cases immediately, and
+afterwards in `roc test` and suite reports so regressions cannot slip back in.
+Pair `Solve` with `Fuzz`, `Model`, or `Bench` on the wider sub-system: prove
+the arithmetic core across every input with `Solve`, and fuzz the compiled code
+around it — including checking that the symbolic term and the compiled Roc
+function agree.
+
+[#declare-free-variables-and-a-claim]
 == Declare free variables and a claim
 
-The midpoint of a binary search is the classic. Put the proof in an `expect`
-and run `roc test`:
+You do not need prior experience with SAT or SMT solvers to use `Solve`. Every
+question is built from three plain ideas:
+
+* *Free variables* are placeholders that stand for *any* integer of a chosen
+  bit width, not one concrete number. Declaring `{ lo: Solve.u32, hi: Solve.u32 }.Solve`
+  tells the solver to reason over all 2^64^ pairs at once.
+* *Terms* (`Solve.Uint`) are symbolic expressions built from free variables and
+  constants, such as `(v.lo + v.hi) // 2`. Evaluating arithmetic on `Solve.Uint`
+  does not compute one answer; it builds a description of the calculation.
+* *Claims* (`Solve.Claim`) are true/false statements about terms, such as "if
+  `lo <= hi`, then `lo <= mid` and `mid <= hi`".
+
+Binary-search midpoint is the classic example. Put the proof in an `expect` and
+run `roc test`:
 
 [source,roc]
 ----
@@ -36,59 +67,111 @@ expect Solve.prove(
 ) == Ok(Crashes({ lo: 1, hi: 4_294_967_295 }))
 ----
 
-`{ lo: Solve.u32, hi: Solve.u32 }.Solve` declares two free variables. Inside
-the claim each is a `Solve.Uint`, a term that stands for a number not yet
-chosen. The claim is a `Solve.Claim`, a statement for the solver built from
-those terms:
+Inside the claim, terms follow familiar Roc rules with two small differences:
 
-* `+`, `-`, `*`, `//`, `%` and number literals work on terms as they do on
-  `U32`.
-* Comparisons are methods, `eq`, `neq`, `lt`, `lte`, `gt` and `gte`, because
-  Roc's `<` must return a `Bool`.
-* `Solve.all`, `Solve.any`, `implies` and `Solve.if_else` stand in for `and`,
-  `or` and `if`, and stop early in the same way.
+* `+`, `-`, `*`, `//`, `%`, and number literals work on `Solve.Uint` just as
+  they do on `U32`.
+* Comparisons are methods (`eq`, `neq`, `lt`, `lte`, `gt`, `gte`), because
+  Roc's `<` operator must return a concrete `Bool` rather than a symbolic
+  `Solve.Claim`.
+* `Solve.all`, `Solve.any`, `implies`, and `Solve.if_else` take the place of
+  `and`, `or`, and `if`, and short-circuit left to right in the same way.
 
-`naive` has no type annotation, so the same definition runs on `U32`s and
-builds a term on `Solve.Uint`s. Write the code under test that way and the
-function you prove is the function you ship. The answer above covers every pair
-of `U32`s and names one where `lo + hi` overflows. Change the body to
-`lo + (hi - lo) // 2` and the same claim is `Proved`.
+Notice that `naive` has no type annotation. Because Roc operators desugar to
+method calls, the *exact same function* runs on concrete `U32` values in
+production and builds symbolic `Solve.Uint` terms inside `Solve.prove`. Write
+arithmetic helpers without fixed concrete annotations when you can, and the
+function you prove is the exact function you ship.
 
-The runnable version, with the careful midpoint proved and fuzzed, is
-`examples/midpoint.roc`.
+The answer above covers all 2^64^ pairs of `U32`s and pinpoints one where
+`lo + hi` overflows (`1 + 4_294_967_295`). Change the body to
+`lo + (hi - lo) // 2`, and the exact same claim returns `Ok(Proved)`. The
+complete runnable version — both proved and cross-checked against compiled
+`U32` execution in a fuzz target — is in `examples/midpoint.roc`.
 
-Other free variables: `Solve.u8` to `Solve.u64`, `Solve.uint(width)` for any width
-from 1 to 64, ranges such as `Solve.u64_in(0, 999_999)`, `Solve.bool` for a
-truth value, and `Solve.several(Solve.u8, 8)` for a fixed number of them as a
-list. A narrow range in a wide type is cheap: `Solve.u64_in(0, 999_999)`
-computes like a `U64` but gives the solver only 20 bits to choose.
+Other free-variable declarations:
 
-== Save the answer in a suite report
+* `Solve.u8`, `Solve.u16`, `Solve.u32`, `Solve.u64`, and `Solve.uint(width)`
+  for any bit width from 1 to 64.
+* Bounded ranges such as `Solve.u8_in(lo, hi)` through `Solve.u64_in(lo, hi)`
+  and `Solve.uint_in(width, lo, hi)`. A narrow range inside a wide type is
+  cheap: `Solve.u64_in(0, 999_999)` does 64-bit arithmetic while giving the
+  solver only 20 bits to choose.
+* `Solve.bool` for a free boolean (`Solve.Claim`).
+* `Solve.several(Solve.u8, 8)` for a fixed-length `List` of free variables, and
+  `Solve.map` to wrap a single variable or shape a custom record.
 
-Use `Solve.prove_target` to run a named claim with a suite. The report keeps
-the verdict, solver effort and any counterexample. Supply `variable_names`
-in the same order as the variable declaration to label the values.
+== Save proofs and queries in a suite report
+
+To keep proofs and solver queries alongside fuzz, model, and benchmark targets
+in one executable and one SQLite report, wrap them as suite targets:
+
+* `Solve.prove_target` proves a single claim; refutations and crashes count as
+  findings.
+* `Solve.find_target` records one satisfying assignment (optionally steered
+  near `proposed` values).
+* `Solve.enumerate_target` records up to `limit` distinct assignments.
+* `Solve.ask_target` runs a query with `extras` and selected `assuming` indices
+  (matching `Solve.ask`).
+* `Solve.group(name, specs)` — or its record-argument equivalent
+  `Solve.suite_target({ name, claims })` — collects related `prove_spec`,
+  `find_spec`, `enumerate_spec`, and `ask_spec` queries under one suite member,
+  even when each query declares different free variables.
+
+Supply `variable_names` in declaration order to label values in the report:
 
 [source,roc]
 ----
+import star.Solve
 import star.Star
 
-proof = Solve.prove_target({
-    name: "wrapping addition",
-    vars: Solve.u8,
-    claim: |n| n.plus_wrap(1).minus_wrap(1).eq(n),
-    variable_names: ["n"],
+careful = |lo, hi| lo + (hi - lo) // 2
+
+midpoint_proof = Solve.prove_target({
+    name: "midpoint stays in bounds",
+    vars: { lo: Solve.u32, hi: Solve.u32 }.Solve,
+    claim: |v| {
+        mid = careful(v.lo, v.hi)
+        v.lo.lte(v.hi).implies(Solve.all([v.lo.lte(mid), mid.lte(v.hi)]))
+    },
+    variable_names: ["lo", "hi"],
 })
 
-target = Star.suite([proof])
+wrap_checks = Solve.group(
+    "wrapping-arithmetic",
+    [
+        Solve.prove_spec({
+            name: "wrapping add round-trips",
+            vars: Solve.u8,
+            claim: |n| n.plus_wrap(1).minus_wrap(1).eq(n),
+            variable_names: ["n"],
+        }),
+        Solve.enumerate_spec({
+            name: "factors of 12 in 4 bits",
+            vars: { x: Solve.uint(4), y: Solve.uint(4) }.Solve,
+            claim: |v| (v.x * v.y).eq(12),
+            limit: 10,
+            variable_names: ["x", "y"],
+        }),
+    ],
+)
+
+target = Star.suite([midpoint_proof, wrap_checks])
 ----
 
-`Solve.find_target` saves a satisfying assignment, and
-`Solve.enumerate_target` saves multiple assignments. Use `Solve.group`
-with claim specifications to collect related questions under one target.
-Build the application and run `TARGET suite --only=solve --db=solve.sqlite`,
-then open it with `TARGET serve solve.sqlite`. Compare conflicts with the
-budget before expanding a claim that is close to `GaveUp`.
+Build the application, run the `Solve` members into a SQLite database, and open
+the interactive report:
+
+[source,sh]
+----
+./arith-suite suite --only=solve --db=solve.sqlite
+./arith-suite serve solve.sqlite
+----
+
+The report records each query's verdict, conflict count against its budget,
+formula size, and any counterexample or solution assignments. Check how close a
+query's conflicts came to its budget before widening bit widths or adding more
+arithmetic to a claim near `GaveUp`.
 
 == Read the answer
 
@@ -97,73 +180,78 @@ budget before expanding a claim that is close to `GaveUp`.
 |Answer |Meaning
 
 |`Ok(Proved)`
-|The claim is true and evaluates without crashing for every value of the
-free variables.
+|The claim evaluates to true without crashing for every combination of values
+of its free variables.
 
 |`Ok(Refuted(v))`
-|`v` makes the claim false.
+|The concrete values in `v` make the claim false.
 
 |`Ok(Crashes(v))`
-|Evaluating the claim on `v` overflows or divides by zero, where Roc would
+|Evaluating the claim on `v` overflows or divides by zero — where Roc would
 crash.
 
 |`Err(GaveUp(effort))`
-|The solver spent its budget first. The answer is inconclusive: nothing is
-known about the claim.
+|The solver hit its conflict budget before settling the claim. Nothing is
+established yet.
 
 |`Err(WidthMismatch(..))` and others
-|The claim is ill-formed whatever the values: for example an 8-bit term
-compared with a 16-bit one.
+|The claim itself is ill-formed regardless of values, such as comparing an
+8-bit term with a 16-bit term.
 |===
 
-The record inside `Refuted` and `Crashes` is the record of free variables with
-numbers filled in. Compare it with a literal record, as above, or take a number out with
-`v.lo.value()`. Every set of values is run through a plain evaluator of terms
-before it is returned, so `Refuted` and `Crashes` never depend on the solver
-being right. `Proved` does: it says the solver ruled out every value and found
-nothing. roc-star checks the solver against brute-force enumeration at small
-widths in its own tests.
+The value inside `Refuted`, `Crashes`, and `Found` has the exact same record
+shape as your variable declaration, filled in with solved concrete numbers. You
+can compare it directly with a literal record in an `expect`, or extract plain
+Roc values with `v.lo.value()` (`U64`), `v.x.value_signed()` (`I64`), or
+`v.flag.value()` (`Bool` for `Solve.bool`).
 
-`Solve.evaluate(vars, claim, values)` runs a claim on ordinary values without
-the solver, and `term.eval()` runs a term with no free variables left in it. Use them to
-test a term against the Roc code it describes; the fuzz target in
-`examples/midpoint.roc` does exactly that on every input.
+Every returned assignment (`Refuted`, `Crashes`, and `Found`) is double-checked
+through a plain, non-solver term evaluator before being returned, so a
+counterexample never depends on the solver being bug-free. `Proved` and `None`
+do rely on the solver having ruled out every combination; roc-star tests the
+solver against exhaustive brute-force enumeration at small bit widths.
+
+`Solve.evaluate(vars, claim, values)` runs a claim on concrete `U64` values
+without invoking the solver, and `term.eval()` evaluates a term that contains
+no free variables. Use them to verify that a symbolic term matches compiled Roc
+code, just as the fuzz target in `examples/midpoint.roc` does on every input.
 
 == Overflow crashes, as in Roc
 
-A term means what the same expression means in Roc. `+`, `-` and `*` crash when
-the result does not fit the width, and `//` and `%` crash on a zero divisor, so
-a `Proved` claim is also proof that nothing in it overflowed. `Crashes` reflects
-Roc, where overflow crashes; in hardware and embedded C it wraps or truncates
-silently. When overflow is what the code intends, or what you want to ask
-about, use the other forms:
+A `Solve` term follows Roc's exact runtime semantics. `+`, `-`, and `*` crash
+on overflow, and `//` and `%` crash on a zero divisor. A `Proved` claim is
+therefore a proof of *both* the property and crash-freedom. (If you are
+modelling hardware or embedded C where arithmetic wraps or truncates silently,
+use the `_wrap` forms instead.)
 
 [cols="1,2",options="header"]
 |===
 |Form |Meaning
 
 |`a.plus_wrap(b)`, `minus_wrap`, `times_wrap`
-|Wrap around, as `U32.plus_wrap` does. Never crash.
+|Wrap around on overflow, like `U32.plus_wrap`. Never crash.
 
 |`a.plus_overflows(b)`, `minus_overflows`, `times_overflows`
-|A claim: would the plain form crash?
+|A `Solve.Claim` asking whether the plain checked operation would crash.
 
 |`a.to_width(33)`
-|The same number in more bits, to compute with a bit to spare. Crashes when
-narrowing a number that does not fit; `to_width_wrap` keeps the low bits.
+|Resize to another bit width to compute with extra headroom. Narrowing crashes
+if the value does not fit; `to_width_wrap` keeps the low bits.
 
-|`lt_signed`, `plus_signed`, `to_width_signed` and the other `_signed` forms
-|Read the bits as a two's complement integer, as `I8` to `I64` do, and crash
-where those crash.
+|`lt_signed`, `plus_signed`, `to_width_signed`, and other `_signed` forms
+|Interpret the same bits as a *two's complement* signed integer — the standard
+bit encoding used by `I8` through `I64`, where the top bit carries the sign and
+the lowest negative number has no positive counterpart — crashing where `I8` to
+`I64` crash.
 |===
 
-A guard written first protects what follows, because `implies`, `Solve.all` and
-`Solve.if_else` evaluate left to right and stop early.
-`v.y.neq(0).implies((v.x // v.y).lte(v.x))` never divides by zero. Leave the
-guard out and the answer is `Crashes({ x: 0, y: 0 })`, not a wrong answer.
+Because `implies`, `Solve.all`, `Solve.any`, and `Solve.if_else` evaluate left
+to right and short-circuit, a guard written first protects the arithmetic that
+follows. `v.y.neq(0).implies((v.x // v.y).lte(v.x))` never divides by zero;
+remove the guard and `Solve.prove` returns `Crashes({ x: 0, y: 0 })`.
 
-Signed questions read the same bits differently. The textbook absolute value
-crashes on one `I32`:
+Signed questions read the same bits through `_signed` operations. The textbook
+absolute-value function crashes on one `I32`:
 
 [source,roc]
 ----
@@ -173,92 +261,114 @@ expect Solve.prove(Solve.map(Solve.u32, |x| { x: x }), |v| absolute(v.x).gte_sig
     == Ok(Crashes({ x: 2_147_483_648 }))
 ----
 
-The answer is a bit pattern: `v.x.value_signed()` reads 2,147,483,648 as
-`I32.lowest`, whose negation does not fit.
+The returned `2_147_483_648` is the raw unsigned bit pattern of `I32.lowest`;
+`v.x.value_signed()` reads it as `-2_147_483_648`, whose negation overflows 32
+signed bits.
 
 == Give a question a budget
 
-The solver counts its work in conflicts: dead ends it meets and learns from. The
-count depends only on the question, never on the machine or the build, so a
-budget is not a timeout: a question that fits a budget once fits it every time,
-and a larger budget never changes an answer that was given.
+When the solver explores a branch of bit assignments and reaches a
+contradiction, that dead end is called a *conflict*; the solver learns a clause
+from it so it does not repeat the mistake. `Solve` measures its work in
+conflicts rather than wall-clock time. Because the conflict count depends only
+on the claim — never on CPU speed or build flags — a budget is completely
+deterministic across laptops and CI, and increasing a budget never changes an
+answer that was already settled.
 
-* `find`, `find_near`, `prove` and `enumerate` stop at `Solve.default_budget`, a
-  million conflicts, and return `Err(GaveUp(effort))`. An optimised build spends
-  a million conflicts in about a minute.
-* `find_within`, `find_near_within`, `prove_within` and `enumerate_within` take
-  the budget as an argument and answer `GaveUp(effort)` as an ordinary result.
-* `Solve.effort(vars, claim, Prove)` reports what a question costs, for choosing
-  a budget.
+* `find`, `find_near`, `prove`, and `enumerate` use `Solve.default_budget`
+  (1,000,000 conflicts, roughly one minute in an optimised build) and return
+  `Err(GaveUp(effort))` if it runs out.
+* `find_within`, `find_near_within`, `prove_within`, and `enumerate_within`
+  accept an explicit conflict budget (or `Solve.no_limit`) and return
+  `Ok(GaveUp(effort))` as an ordinary verdict.
+* `Solve.effort(vars, claim, Prove)` measures how many conflicts a question
+  takes so you can pick a sensible budget, and `Solve.size(vars, claim)`
+  reports the compiled formula size.
 
-Multiplication of two free variables is what makes a question hard, and it gets
-several times harder with each bit. Proving `a * b == b * a` with wrapping
-products takes about a thousand conflicts at 5 bits and 913,801 at 10 bits,
-about forty seconds of an optimised build. At 8 bits it takes about a second
-optimised; at 16 bits it gives up at the default budget. Comparisons, sums,
-differences, bitwise operations and division by a constant power of two stay
-cheap at 64 bits.
+Multiplying two free variables is the main source of solver difficulty, and its
+cost grows several times with each extra bit. Proving `a * b == b * a` with
+wrapping products takes roughly 1,000 conflicts at 5 bits, about one second
+optimised at 8 bits, 913,801 conflicts (about 40 seconds optimised) at 10 bits,
+and exceeds `default_budget` at 16 bits. By contrast, comparisons, addition,
+subtraction, bitwise operations, and division or remainder by a constant power
+of two stay cheap all the way to 64 bits.
 
-`roc test` uses the default backend, which runs the solver thirty to a hundred
-and fifty times slower than `roc test --opt=speed`. A claim that needs a few
-thousand conflicts is comfortable there. For anything larger use `--opt=speed`,
-or give the test a small budget of its own and expect `GaveUp`.
+Plain `roc test` runs on the default compiler backend, where the solver is 30
+to 150 times slower than under `roc test --opt=speed`. Claims needing a few
+thousand conflicts run comfortably in plain `roc test`; for heavier proofs,
+pass `--opt=speed` or use a smaller explicit budget with `_within`.
 
-== Find values and steer them
+== Find values and steer fuzz generators
 
-`Solve.find(vars, claim)` returns `Ok(Found(v))` with values that make the claim
-hold, or `Ok(None)` when there are none. `Solve.enumerate(vars, claim, limit)`
-lists up to `limit` different ones.
+`Solve` does not only prove claims — it can also *construct* values that
+satisfy them:
 
-`Solve.find_near(vars, claim, proposed)` takes one proposed number per free
-variable, in declaration order, and returns the solution nearest them by a fixed
-rule: earlier free variables win, and within a number the higher bits win. A proposal that
-already satisfies the claim comes back unchanged, and proposing zeros gives the
-smallest solution. The API reference for `find_near` states the rule in full.
+* `Solve.find(vars, claim)` returns `Ok(Found(v))` with values making the claim
+  hold, or `Ok(None)` if no such values exist.
+* `Solve.enumerate(vars, claim, limit)` returns up to `limit` distinct
+  satisfying assignments.
+* `Solve.find_near(vars, claim, proposed)` takes one proposed `U64` per free
+  variable in declaration order and returns the satisfying solution nearest to
+  those proposals by a fixed bit-priority rule: earlier free variables win, and
+  within each number higher bits win. A proposal that already satisfies the
+  claim comes back unchanged, and proposing all zeros yields the smallest
+  solution whenever the variable ranges start at zero.
 
-Steering turns a claim into a generator: a fuzzer's bytes propose and the
-solver repairs what does not fit. Build the claim once with `Solve.prepare_with`
-and ask it many times with `Solve.ask`. Extra claims given to `prepare_with` cost
-nothing until a `Query` assumes them by position. Hold the prepared claim in a
-top-level constant, which the compiler works out once; a claim prepared inside
-the test is prepared again for every input.
+Steering connects `Solve` directly to fuzzing and purposeful seeds. When valid
+states satisfy tight relational constraints — ordering invariants, bounded
+windows, or wrap-around boundaries — random bytes almost never land on them,
+and maintaining hand-written golden tables covers only the cases you remember
+to list. Instead, state the validity rules once as a `Solve.Claim`, let the
+fuzzer's bytes propose raw numbers, and let `Solve` repair each proposal into a
+valid corner-case state.
 
-`examples/slidingWindow.roc` generates the states of a sliding-window link,
-three counters that must stay in order with at most eight messages in flight,
-and asks for states whose window crosses the wrap of the 16-bit wire numbers.
-Almost no random triple of numbers is such a state.
+For repeated queries inside a fuzz target, compile the formula once with
+`Solve.prepare` or `Solve.prepare_with` in a top-level constant (so the
+compiler prepares it once rather than on every fuzz input) and query it per
+input with `Solve.ask`. Extra claims passed to `prepare_with` cost nothing
+until a `Query` switches them on by index in `assuming`.
 
-As an input generator `Solve` complements a hand-written generator; it does not
-replace one. Each input costs a question to the solver. `examples/slidingWindow.roc`,
-three counters and one optional extra claim, runs about 200 inputs a second on
-an Apple Silicon Mac. A larger state, a whole link with its frames and
-acknowledgements, ran about 15 to 23 inputs a second built by the solver, where
-a hand-written generator for the same states ran about 138,000. Reach for it to
-build states that satisfy rules you have already written as a claim, and that a
-generator would need its own careful code to reach.
+`examples/slidingWindow.roc` uses this pattern on a sliding-window protocol
+with three counters (`acked <= got <= sent <= acked + 8`) and an optional extra
+claim forcing the window across the 16-bit wire-number wrap at 65,536. About
+one valid state in 12,000 crosses that wrap, and almost no random triple is a
+valid state at all; `Solve.ask` reaches wrapping states immediately from raw
+fuzzer proposals.
+
+As a generator, `Solve` complements hand-written generators rather than
+replacing them, because each fuzz input invokes the solver. On an Apple Silicon
+Mac, `examples/slidingWindow.roc` (three counters plus one optional extra
+claim) runs around 200 inputs per second. A larger full-link state with frames
+and acknowledgements ran 15 to 23 inputs per second via the solver, compared to
+around 138,000 inputs per second with a hand-written constructive generator.
+Reach for `Solve` when the constraints are already written as a claim, or to
+mint rare corner-case seeds that a custom generator would need delicate code to
+reach.
 
 == Limits
 
 * *Fixed widths only.* Every number is 1 to 64 bits wide. There are no
-  unbounded integers, no `U128` or `I128`, no floats and no `Dec`.
-* *No lists or strings.* `Solve.several` gives a fixed number of free variables
-  as a list, but the length is not a free variable, and a claim cannot index a list by a
-  term.
+  unbounded integers, no `U128` or `I128`, no floats, and no `Dec`.
+* *No dynamic lists or strings.* `Solve.several` builds a fixed-length list of
+  free variables, but the length is not a free variable and a claim cannot
+  index a list by a symbolic term.
 * *No signed division or remainder.* `//` and `%` are unsigned.
-* *Multiplication is costly.* Each product of two free variables builds a
-  multiplier;
-  questions about products slow down several times per bit, as the numbers
-  above show. `times_signed` builds a multiplier of twice the width.
-* *The default backend is slow.* Expect thirty to a hundred and fifty times the
-  optimised time under a plain `roc test`.
-* *A term is not the code.* When the claim restates code by hand instead of
-  calling one unannotated definition, nothing ties the two together. Test the
-  term against the code with `Solve.evaluate`, `eval` or a fuzz target.
-* *`Proved` rests on the solver.* `Refuted`, `Crashes` and `Found` are checked
-  by the evaluator; `Proved` and `None` are not.
-* *Shared terms are told apart by a 64-bit fingerprint.* `x.shared()` keeps a
-  term that is reused step after step from doubling, and two different shared
-  terms with the same fingerprint would be taken for one. With a thousand
-  shared terms the chance is about one in ten trillion.
+* *Multiplication is costly.* Every product of two free variables builds a
+  bit-level multiplier whose difficulty grows several times per bit, as shown
+  above. `times_signed` builds a double-width multiplier.
+* *The default backend is slow.* Expect 30 to 150 times the optimised runtime
+  under plain `roc test`; use `--opt=speed` for larger claims.
+* *A term is not automatically the shipped code.* When a claim restates an
+  expression by hand instead of calling one unannotated function, nothing ties
+  the two together. Cross-check the term against compiled Roc code using
+  `Solve.evaluate`, `eval`, or a fuzz target.
+* *`Proved` and `None` rest on the solver.* `Refuted`, `Crashes`, and `Found`
+  are checked independently by the plain evaluator; `Proved` and `None` are
+  not.
+* *Shared terms are identified by a 64-bit fingerprint.* `x.shared()` prevents
+  repeatedly reused sub-expressions from blowing up exponentially; two
+  distinct shared terms colliding on the same fingerprint would silently merge
+  (with 1,000 shared terms, the collision probability is roughly one in ten
+  trillion).
 
 The link:api/Solve/index.html[`Solve` API reference] documents every function.

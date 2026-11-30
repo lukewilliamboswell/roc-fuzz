@@ -1,33 +1,45 @@
+[#check-what-passing-does-not-show]
 = Check what passing does not show
 
-A property sees the value an operation returns. A campaign that passes shows
-that no input it ran broke the property; it does not show which cases those
-inputs reached, or how the code arrived at its answers. A target can check
-three more things:
+"Zero failures" is weak evidence on its own. A campaign that passes only proves
+that none of the inputs it ran broke the property. It can pass vacuously: your
+generator might have rejected 90% of inputs, never produced a valid document,
+silently taken a slow fallback path, or doubled its heap allocations while
+still returning the right answer.
 
-* *Goals* name events that some input in a campaign must reach. They are judged
-  once, over the whole campaign, and a campaign that misses one is
-  `inconclusive` rather than passed.
-* *Trace rules* constrain the order and number of named events within one
-  input, such as "decode before check, and check exactly once".
-* *Allocation measurements* report allocator statistics for named regions of
-  the property. Assert on them in the property, and hold each declared
-  example's observations under an accepted baseline: CI fails when a value
-  rises above it and reports one that falls below it.
+You do not need every check on day one. Start with a plain correctness oracle,
+then layer `Star` observations onto a target iteratively as you learn which
+cases must be reached, which internal paths matter, and what memory footprint
+to lock in:
 
-Marking an event, registering trace rules and measuring are effects, so a
-target that uses them has an effectful `test!` and is built with
-`Fuzz.target_with!`. A target made from a
-`Model` declares and marks its machine's goals itself;
-xref:modelling.adoc#read-goals-in-the-campaign-report[Read goals in the campaign report]
-shows what that adds.
+* *Campaign goals (`with_goals` + `Star.mark!`)* prove that at least one kept
+  input actually reached each important case. Missing a goal makes the
+  campaign `inconclusive` rather than silently green.
+* *Logical trace rules (`Star.trace_rules!`)* constrain the order and counts of
+  named events within a single input—for example, "decode before check, check
+  exactly once, and never hit the fallback"—without brittle timestamps.
+* *Allocation measurements and assertions (`Star.measure!`,
+  `Star.expect_allocs_at_most!`, `Star.expect_no_leaks!`)* inspect exact heap
+  allocator behavior inside named regions of your property.
+* *Allocation baselines (`check`, `accept`)* turn each declared example's
+  deterministic observations into a ratchet: CI fails if allocations rise above
+  the accepted ceiling and highlights improvements when they drop.
+
+Marking events, registering trace rules, and measuring allocations are platform
+effects, so a target that uses them defines an effectful `test!` and builds
+with `Fuzz.target_with!`. A target created from a `Model` declares and marks
+its machine's goals automatically; see
+xref:modelling.adoc#read-goals-in-the-campaign-report[Read goals in the
+campaign report]. Goals, trace results, and allocation observations also appear
+in xref:performance.adoc#inspect-a-suite-report[suite reports].
 
 [#campaign-goals]
 == Declare campaign goals
 
-A goal is a named event that some kept input must reach, among the declared
-examples, the saved corpus and exploration. A trace rule is judged on every
-input; a goal is judged once, over a campaign.
+A *campaign goal* is a named milestone that at least one kept input must reach
+across the campaign—combining declared examples, the starting corpus, and
+exploration. While a trace rule is judged on *every* input, a goal is judged
+once over the whole campaign:
 
 [source,roc]
 ----
@@ -46,28 +58,28 @@ target = Fuzz.target_with!({
 }).with_goals(["parsed a document", "refused a document"])
 ----
 
-`with_goals` puts the inventory on the target, so the runner knows every goal
-before any input runs and can name the ones no input reached.
+Attaching `with_goals` to the target gives the runner the full inventory before
+any input executes, so it can report every goal that no input ever reached.
 
-An input reaches a goal when an event of that name occurs anywhere in its
-property: a `Star.mark!`, or the completion of a `Star.measure!` region. The
-event is an ordinary one, so
-xref:observations.adoc#declare-logical-trace-rules[trace rules] apply to it in its region. Only a
-kept input counts: an input that marks a goal and then returns `Fuzz.reject`,
-or that fails, reaches nothing.
+An input reaches a goal whenever an event with that name occurs in the
+property—either through `Star.mark!` or when a `Star.measure!` region of that
+name completes. Because a goal mark is an ordinary event,
+<<declare-logical-trace-rules,trace rules>> apply to it in its region. Only a
+*kept* input counts: an input that marks a goal and then returns `Fuzz.reject`,
+or fails, reaches nothing.
 
-Names are unique, nonempty and at most 128 bytes, the limit of an event name,
-and a target declares at most 1024. A command run on a target whose inventory
-breaks these rules stops before any input with exit status `2`, and the
-message names the goal at fault. In a suite, each member declares its own goals
-before `Star.suite` combines them; calling `with_goals` on the combined suite
-crashes.
+Goal names must be unique, nonempty, and at most 128 bytes (the event-name
+limit), with at most 1024 goals per target. A target that breaks these rules
+stops before running any input with exit status `2` and names the offending
+goal. In a `Star.suite`, attach `with_goals` to each member before combining
+them; calling `with_goals` on a combined suite crashes.
 
-Goals grade a campaign; they do not steer it. During exploration the first
-input to reach a goal counts as new coverage, so the corpus keeps a witness for
-every goal reached and `reduce-corpus` preserves one. Nothing directs
-exploration toward a goal no input has reached. A target without goals has
-exactly the coverage it would have otherwise.
+Goals *grade* a campaign; they do not *steer* search toward unreached goals.
+During exploration, the first input to reach a goal counts as new coverage, so
+the corpus retains a witness for every reached goal and `reduce-corpus`
+preserves it. Nothing directs libFuzzer toward a goal that no input has reached
+yet. A target with no declared goals has the exact same coverage behavior it
+would have otherwise.
 
 [#grade-goals]
 == Grade a campaign with goals
@@ -75,63 +87,64 @@ exactly the coverage it would have otherwise.
 Each command grades the inputs it runs:
 
 * `check` grades the declared examples;
-* `explore` grades the corpus it starts from, which includes copies of the
-  examples, and the inputs the search makes; and
-* `run` grades the examples, then exploration.
+* `explore` grades the starting corpus (which includes copies of declared
+  examples) plus the inputs generated during search; and
+* `run` grades the declared examples and then exploration.
 
 [source,sh]
 ----
-./fuzz-target run .roc-star/corpus --report-dir=.roc-star/evidence --time=60
+./my-target run .roc-star/corpus --report-dir=.roc-star/evidence --time=60
 ----
 
-The console line ends with `reached 2 of 3 goals` and names up to eight goals
-never reached. The report's `goals` object holds the tally: `status`
-(`reached`, `unreached`, or `none_declared`), `required`, the counts, the names
-in `unreached`, and an `inventory` entry per goal, in declaration order. An entry
-gives `inputs`, the number of kept executions that reached the goal, and
-`first`, its witness: the first input that reached it. A witness's `source` is
-`example`, `corpus` for an input exploration started from, or `exploration`
-for one the search made, with `attempt` counting exploration's executions from
-one. `summary.md` lists the goals never reached and then a table of the reached
-ones with their witnesses.
+The console summary ends with `reached 2 of 3 goals` and names up to eight
+unreached goals. In `report.json`, the `goals` object records `status`
+(`reached`, `unreached`, or `none_declared`), `required`, the counts, the
+`unreached` names, and an `inventory` entry per goal in declaration order. Each
+entry reports `inputs` (kept executions that reached the goal) and `first`, its
+*witness*—the first input that reached it—with `source` (`example`, `corpus`,
+or `exploration` with 1-based `attempt`). `summary.md` lists unreached goals
+first, followed by a table of reached goals and their witnesses.
 
-A campaign that breaks no rule and leaves a goal unreached is `inconclusive`,
-with exit status `1`. It lacks evidence the target asked for, as an exploration
-that keeps no input does. Reaching a goal is never a finding, and neither is
-missing one. A campaign with poor inputs can pass every property and rule while
-reaching few goals; fix it by changing the generator or by declaring an example
-that reaches the missing goal.
+A campaign that breaks no property or trace rule yet leaves a goal unreached is
+`inconclusive` and exits with status `1`. Treat `inconclusive` as a safety net
+rather than a nuisance: missing a goal is not a defect in your code under test,
+it is a warning that the campaign lacked the evidence you asked for (just like
+an exploration that keeps zero inputs). Fix it by tightening your generator or
+by adding a purposeful `Fuzz.example` seed that enters the missing case.
 
-Pass `--allow-unreached-goals` where partial evidence is expected, such as a
-`check` whose goals are left to exploration: the outcome then ignores goals,
-and the report still lists them, with `required` false. `accept` reports goals
-and its result does not depend on them.
+Pass `--allow-unreached-goals` when partial evidence is intentional—for
+example, a fast `check` whose harder goals are left for exploration. The run's
+outcome then ignores unreached goals while the report still lists them with
+`required` set to `false`. `accept` reports goals without failing on them.
 
+[#keep-a-goals-witness]
 === Keep a goal's witness
 
-Exploration saves the first input it ran that reached each goal as
-`goals/goal-N.bin` in the report directory, where `N` is the goal's position in
-the inventory, counted from zero. Make that input an example, so that every
-`check` reaches the goal without exploring:
+Exploration saves the first input that reached each goal as `goals/goal-N.bin`
+inside the report directory, where `N` is the goal's 0-based position in the
+inventory. You can turn a discovered witness into a permanent declared example
+so every future `check` reaches that goal without exploring:
 
 [source,sh]
 ----
-./fuzz-target replay .roc-star/evidence/goals/goal-2.bin
-./fuzz-target retain .roc-star/evidence/goals/goal-2.bin --name reaches-fork --output=fuzz/regressions
+./my-target replay .roc-star/evidence/goals/goal-2.bin
+./my-target retain .roc-star/evidence/goals/goal-2.bin --name reaches-fork --output=quality/regressions
 ----
 
-`replay` runs the one input and names the goals it reached; its report's
-`goals` has status `not_graded`, because one input is not a campaign. `retain`
-copies the bytes to `fuzz/regressions/reaches-fork.bin` and prints a
-`Fuzz.saved` declaration. Add that declaration to the target's examples and
-rebuild: the witness is now a declared example, and `check` reaches that goal
-on every run.
+`replay` executes that single input and lists the goals it reached (its report
+sets `goals.status` to `not_graded`, because one input is not a campaign).
+`retain` copies the raw bytes to `quality/regressions/reaches-fork.bin` and
+prints a `Fuzz.saved` declaration. Add that declaration to the target's
+`examples` and rebuild: `check` now reaches that goal on every run.
 
+[#measure-allocations-and-validate-traces]
 == Measure allocations and validate traces
 
-Every property callback has an automatic `$property` region. Decoding and
-entropy generation finish before that region starts. Named regions use one
-native engine:
+Every property callback runs inside an automatic `$property` region. Input
+decoding and entropy generation complete before `$property` starts, so they do
+not pollute your measurements. Inside an effectful `test!`, you can wrap
+specific operations in named regions with `Star.measure!` or manual
+`Star.start_measure!` / `finish!` windows:
 
 [source,roc]
 ----
@@ -140,9 +153,8 @@ Star.start_measure! : Str => Star.Measurement
 Star.Measurement.finish! : Star.Measurement => Star.Stats
 ----
 
-Use `test!` with `Fuzz.target_with!` when adding measurements or trace marks to
-a target that previously used a pure `test`. This complete target checks a
-prepend operation and its allocation behavior:
+This complete target checks both the correctness and allocation behavior of
+`List.prepend`, along with trace rules verifying the execution order:
 
 [source,roc]
 ----
@@ -176,9 +188,10 @@ target = Fuzz.target_with!({
 })
 ----
 
-Replace `PLATFORM_URL` with the release's platform URL. The property enforces its
-size bound for encoded mutations as well as generated values. Inside an
-effectful `test!`, a manual window uses the same engine:
+Replace `PLATFORM_URL` with the release's platform URL. Notice that `test!`
+enforces the length limit for mutated encoded seeds as well as generated lists.
+When you need to start and stop a measurement across multiple statements, use a
+manual window:
 
 [source,roc]
 ----
@@ -191,53 +204,70 @@ if value.first() != Ok(0) or value.drop_first(1) != input {
 if stats.reallocs != 0 { crash "prepend unexpectedly reallocated" }
 ----
 
-Finish manual windows exactly once, in nesting order. Invalid handles, abandoned
-windows, instrumentation limits and arithmetic overflow fail explicitly. The
-returned value is still alive at the measurement boundary. Nested windows are
-inclusive: a parent contains its children's allocator operations.
+Finish each manual window exactly once, in nesting order. Nested windows are
+inclusive: an outer region includes the allocator calls of its children. The
+returned value stays alive across the measurement boundary so its memory is
+reflected in exit-live statistics.
 
-The platform transfers measured results through an opaque ownership container
-before finishing the region. This keeps every returned field alive even when
-the caller reads only `stats` or discards the result. The private container is
-measurement bookkeeping and is excluded from allocator statistics and explicit
-counters in every enclosing region. Ordinary application `Box.box` allocations
-remain counted. The invocation-wide leak check includes both kinds of storage.
-
-What the application's `target` expression allocates is bookkeeping in the same
-way. The runner
-xref:internals.adoc#understand-the-in-process-model[evaluates it once in a process],
-so it is in no region's statistics and no counter, and each input's leak check
-starts with it already live.
+`Star.measure!` uses private platform bookkeeping to keep the returned value
+alive until the region finishes; that bookkeeping is excluded from every
+region's statistics and counters, while ordinary application `Box.box`
+allocations remain counted (and the invocation-wide leak check covers both).
+Likewise, anything allocated once while evaluating the top-level `target`
+expression is outside per-input measurements; see
+xref:internals.adoc#understand-the-in-process-model[the in-process model].
 
 [#separate-counts]
 === Understand the statistics
 
-`allocs`, `reallocs`, `deallocs`:: Separate Roc allocator hook counts. A realloc
-counts once as a realloc; its internal allocation and release are not counted
-again. `allocs + reallocs` gives the number of allocation requests.
-`requested_bytes`:: Sum of each allocation's requested length and each realloc's
-full new length. This includes Roc's own allocation headers and excludes the
-host's bookkeeping header. It measures traffic, rather than RSS or copied bytes.
-`entry_live_allocs`, `entry_live_bytes`:: Roc allocations already live at entry,
-including input storage. Allocations made before a window contribute its entry
-and peak memory, rather than its allocation count.
-`exit_live_allocs`, `exit_live_bytes`:: Memory alive when the window finishes.
-This can include a returned value and is not itself a leak.
-`peak_live_bytes`:: Actual maximum live requested bytes during the window,
-including entry-live memory and simultaneous old/new blocks during realloc.
+Each finished region returns a `Star.Stats` record with exact, deterministic
+allocator figures:
 
-The broader invocation leak check runs after the complete target adapter returns.
-It includes input preparation and teardown, which the property region excludes.
-`--no-detect-leaks` disables that check. Metrics remain separate from trace rules
-and from diagnostic capture completeness.
+`allocs`, `reallocs`, `deallocs`:: Separate counts of Roc allocator calls. A
+  reallocation counts once under `reallocs`—not again as an allocation and a
+  deallocation. Total allocation requests equal `allocs + reallocs`.
+`requested_bytes`:: Total bytes requested by every allocation plus the full new
+  size requested by every reallocation (including Roc's own allocation headers
+  and excluding platform bookkeeping). This measures *allocator traffic*, not
+  copied bytes and not resident set size (RSS—the physical RAM pages mapped by
+  the operating system).
+`entry_live_allocs`, `entry_live_bytes`:: Roc allocations already alive when
+  the region begins, such as the decoded input. They contribute to entry and
+  peak live memory, not to the region's `allocs` count.
+`exit_live_allocs`, `exit_live_bytes`:: Roc allocations still alive when the
+  region finishes. This normally includes the returned value and is not itself
+  a leak.
+`peak_live_bytes`:: Maximum total live requested bytes at any instant during
+  the region, including memory live at entry and any overlap when both the old
+  and new blocks exist during a reallocation.
 
-Ordinary Roc assertions can inspect any statistic. The allocation assertion
-helpers `expect_allocs_at_most!` and `expect_allocs_at_least!` take zero-argument
-callbacks (`|| operation(input)`) and count allocations plus reallocations.
-Low-level process counters remain available for tightly focused assertions;
-assert on differences, never their absolute process-wide totals.
+Separately from named regions, the runner runs an invocation-wide leak check
+after the complete target callback returns (covering input preparation and
+teardown as well). Pass `--no-detect-leaks` to disable that check.
 
+You can assert on any field of `Star.Stats` with ordinary Roc `if` / `crash`
+checks, or use the built-in helpers:
+
+* `Star.expect_allocs_at_most!(limit, || ...)` crashes if `allocs + reallocs`
+  exceeds `limit`—handy for verifying that an operation mutates uniquely owned
+  storage in place.
+* `Star.expect_allocs_at_least!(limit, || ...)` crashes if `allocs + reallocs`
+  falls below `limit`—useful for verifying copy-on-write on shared storage.
+* `Star.expect_no_leaks!(|| ...)` crashes if the callback leaves net live
+  allocations behind after its return value is dropped.
+
+Low-level process counters (`Star.alloc_count!`, `Star.live_alloc_count!`,
+`Star.realloc_count!`, `Star.dealloc_count!`, `Star.requested_bytes!`) are also
+available for tightly focused checks. Always assert on the *difference* between
+two reads, never on a raw process-wide total.
+
+[#declare-logical-trace-rules]
 === Declare logical trace rules
+
+Sometimes an operation returns the right answer even though it took the wrong
+internal path—silently falling back to a slower algorithm, validating twice, or
+skipping a step. Logical trace rules check the order and count of named events
+within one input, with no brittle wall-clock timestamps:
 
 [source,roc]
 ----
@@ -251,97 +281,104 @@ check_result(measured.value)
 Star.mark!("checked")
 ----
 
-Register rules before the region's first event. Events are direct marks and
-completed immediate-child regions. `Before(a, b)` requires both events and every
-`a` before every `b`; `Count(event, n)` requires exactly `n`; `Forbidden(event)`
-requires none. A grandchild completion is an event of its immediate parent.
+Register rules before the region's first event (you can also register one rule
+at a time with `Star.before!`, `Star.count!`, and `Star.forbidden!`). Events in
+a region are direct `Star.mark!` calls and completed immediate-child
+`Star.measure!` or `Star.start_measure!` regions; a grandchild completion
+belongs to its immediate parent.
 
-Rules are evaluated online even after diagnostic capture fills. Detailed replay
-exports ordered events, explicit gaps and unfinished regions. Parent identifiers
-and occurrence numbers distinguish repeated names. Neither traces nor assertions
-contain timestamps. Capture truncation does not turn an invalid trace into a
-passing one and does not invalidate completed allocation statistics.
+* `Before(a, b)` requires both events to occur and every `a` to happen before
+  every `b`.
+* `Count(event, n)` requires `event` to occur exactly `n` times.
+* `Forbidden(event)` requires `event` to occur zero times.
+
+Rules are checked online even if bounded diagnostic capture fills up, so
+capture truncation never turns an invalid trace into a passing one and never
+invalidates completed allocation statistics. Run
+`./my-target replay INPUT --detailed` to inspect ordered events, explicit gaps,
+and unfinished regions.
 
 [#allocation-ratchets]
 == Hold allocations under a baseline
 
-Allocation observations are deterministic, so each declared example's
-observations can be accepted once and used as ceilings on every later check.
-`TARGET check` runs each declared example once in a fresh process.
-`TARGET accept` runs the same complete inventory once and atomically records
-valid observations. No warm-up or statistical repetition is needed.
+Because Roc allocation counts and byte totals are completely deterministic—no
+wall-clock noise, no warm-up runs, no statistical retries—you can record each
+declared example's observations once and use them as a *ratchet*: a ceiling
+that fails CI when memory usage silently rises, while passing and pointing out
+when an optimization lowers it.
 
-The default file is `<declared-target-name>_baseline.json` in the working
-directory: a target named `my_target` uses `my_target_baseline.json`. Override it
-with `--baseline=PATH`. Entries are separate by host target and `--profile=NAME`.
-An absent entry reports `unbaselined` and permits normal execution.
+Allocation baselines complement
+xref:performance.adoc#performance-budgets[performance budgets
+(`Target.with_budget`)]: a performance budget is a cap *you write* for every
+kept input (covering retired instructions, allocations, or stack bytes), while
+an allocation baseline holds the exact per-example ceilings recorded by
+`accept`.
+
+`TARGET check` runs every declared example once in a fresh process and compares
+its regions against the baseline. `TARGET accept` runs the same inventory once
+and atomically writes the accepted baseline file. By default the file is
+`<declared-target-name>_baseline.json` in the working directory (override with
+`--baseline=PATH`), with separate entries per host target and
+`--profile=NAME`. When no baseline entry exists yet, the run reports
+`unbaselined` and proceeds normally.
 
 === Read the comparison
 
-Each accepted value is a ceiling for the same statistic of the same region of
-the same example. A performance budget (`Target.with_budget`) is also a
-ceiling, one you write for every input; a baseline holds the ceilings `accept`
-recorded for each declared example. `check` and `run` compare these
-statistics:
+Each accepted number is a ceiling for the same statistic of the same region of
+the same example. `check` and `run` compare:
 
-* `allocs`, `reallocs` and `requested_bytes`, the allocator work;
-* `peak_live_bytes`, the memory held at once; and
-* `entry_live_allocs`, `entry_live_bytes`, `exit_live_allocs` and
-  `exit_live_bytes`, the memory alive at the region's boundaries.
+* `allocs`, `reallocs`, and `requested_bytes` (allocator work);
+* `peak_live_bytes` (maximum memory held at once); and
+* `entry_live_allocs`, `entry_live_bytes`, `exit_live_allocs`, and
+  `exit_live_bytes` (memory live at the region's boundaries).
 
-`deallocs` is recorded and not compared. It follows from the others
-(`entry_live_allocs + allocs = exit_live_allocs + deallocs`), and a higher
-count alone can be an improvement, such as a region that frees memory it was
-given.
+`deallocs` is recorded for visibility but not compared: it follows from the
+other counts (`entry_live_allocs + allocs = exit_live_allocs + deallocs`), and
+a higher deallocation count alone can be an improvement when a region frees
+inherited memory.
 
-The comparison sets `baseline_status` in the report:
+The comparison sets `baseline_status` in `report.json`:
 
-`matched`:: Every value equals its ceiling.
-`improved`:: No value is above its ceiling, and some are below. The run
-  passes, and the console lists the lower values with the `accept` command that
-  tightens the baseline to them.
-`exceeded`:: A value is above its ceiling. The outcome is `finding`, `run`
-  skips exploration, and the console names the example, region and statistic
-  with the observed and accepted values.
-`changed`:: An example is new, is no longer declared, or has another
-  revision, input SHA-256 or region inventory than the accepted one, or the
-  metric version changed. Its ceilings describe another measurement, so they
-  are not compared. The outcome is `baseline_changed`, and `run` skips
-  exploration until `accept` records the example.
+`matched`:: Every observed value equals its ceiling.
+`improved`:: No value exceeded its ceiling, and at least one dropped below it.
+  The run passes and prints the `accept` command to tighten the ratchet.
+`exceeded`:: At least one value rose above its ceiling. The outcome is
+  `finding`, `run` skips exploration, and the console names the example,
+  region, statistic, observed value, and ceiling. An increase outranks an
+  improvement elsewhere in the same run.
+`changed`:: An example was added or removed, or its revision, input SHA-256,
+  region inventory, or metric version changed. Because the old ceilings no
+  longer describe the same measurement, the outcome is `baseline_changed` and
+  `run` skips exploration until `accept` records the updated example.
 
-The report's `baseline_comparison` lists every value above or below its
-ceiling, every changed example with the reason, and `next_command`, the
-`accept` that acts on the comparison. A value above its ceiling outranks the
-others: a run whose allocations rose in one region and fell in another is
-`exceeded`.
-
-Failed or rejected examples, assertions, crashes, timeouts, incomplete
-observations and failed baseline writes preserve the existing accepted file.
-Check and acceptance never repeat examples to produce a more convenient result.
+`report.json`'s `baseline_comparison` lists every raised, lowered, or changed
+entry along with `next_command`. Failed or rejected examples, crashes,
+timeouts, incomplete observations, or failed writes always leave the existing
+baseline file untouched.
 
 === Review and accept allocation observations
 
 [source,sh]
 ----
-./fuzz-target check
-./fuzz-target accept --profile=default
-./fuzz-target check
+./my-target check
+./my-target accept --profile=default
+./my-target check
 ----
 
-`accept` lowers ceilings to the observed values, records new and changed
-examples, and drops examples that are no longer declared. It never raises a
-ceiling by default: when an observed value is above one, `accept` writes
-nothing, lists the values that would rise and exits with status `1`. Raise them
-explicitly once the increase is understood:
+By default, `accept` behaves as a one-way ratchet: it tightens lower ceilings,
+records new or changed examples, and removes dropped ones, but refuses to raise
+any existing ceiling (writing nothing, listing the values that would rise, and
+exiting with status `1`). Once an increase is intentional and reviewed, raise
+the ceiling explicitly:
 
 [source,sh]
 ----
-./fuzz-target accept --allow-increase
+./my-target accept --allow-increase
 ----
 
-The console then lists each raised value with its old and new ceiling, beside
-the values it tightened. `--allow-increase` applies only to `accept`.
+The console prints each raised ceiling alongside any values it tightened.
+`--allow-increase` applies only to `accept`.
 
-Commit the accepted file after reviewing it. CI runs `check` or `run` and never
-accepts changes automatically; `TARGET measure INPUT` prints one input's named
-observations as JSON for review.
+Commit the accepted baseline file after reviewing it. CI runs `check` or `run`
+and never accepts changes automatically. To inspect one input's named region
+statistics as JSON at any time, run `./my-target measure INPUT`.

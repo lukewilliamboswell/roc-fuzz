@@ -1,17 +1,21 @@
-= Fuzz your first function
+[#fuzz-your-first-function]
+= Start with your first sub-system
 
-This tutorial adds a fuzz target beside a small Roc module, runs it, inspects a
-failure, fixes the bug, and preserves the lesson as a regression test. You do
-not need prior fuzzing experience or knowledge of the embedded engine.
+This tutorial walks through the full loop on one small, pure Roc sub-system:
+state a correctness oracle with a couple of seeds, let exploration find a real
+bug, inspect and minimize the witness, fix the code, retain the regression,
+and then evolve the same file into a suite that checks correctness and
+performance together. You do not need prior fuzzing or benchmarking
+experience.
 
-The example uses a stack because its rule is easy to state: after pushing an
-item, popping must return that item and the original stack. The demo keeps the
-application module beside its target only to make the tutorial self-contained;
-a real target normally imports an existing module from the application.
+The example uses a stack because its rule is plain: pushing an item and then
+popping must return that item and the original stack. The tutorial places the
+module beside its target so the walkthrough is self-contained; in a real
+project, your target imports an existing module from your application.
 
-== Create the application module
+== Slice out the sub-system
 
-Create `fuzz/stack/Stack.roc`:
+Create `quality/stack/Stack.roc`:
 
 [source,roc]
 ----
@@ -28,16 +32,22 @@ Stack := [].{
 }
 ----
 
-This version contains a plausible implementation mistake: `push` appends the
-new item to the end, while `pop` removes an item from the front. A test using
-only an empty stack would pass, so the defect is easy to overlook.
+This module has a realistic mistake: `push` appends the new item to the back
+of the list, while `pop` removes from the front. Notice how easy that bug is to
+miss with small hand-picked tests: an `expect` on an empty stack `[]` passes,
+and even a test pushing `0` onto `[0]` passes because both ends look the same.
 
-The fuzz target is a separate development application that imports this module;
-the shipped application does not need to depend on roc-star.
+The roc-star target is a separate development application that imports
+`Stack`; the shipped application never needs to depend on roc-star.
 
-== Write the target
+== Write a correctness oracle and two seeds
 
-Create `fuzz/stack/main.roc`:
+Instead of maintaining a large table of golden input/output pairs, write one
+correctness oracle that checks the push-then-pop rule for *any* initial stack,
+and give it two small `Fuzz.example` seeds (`empty` and `single-zero`) that
+run deterministically and seed the search corpus.
+
+Create `quality/stack/main.roc`:
 
 [source,roc]
 ----
@@ -59,7 +69,10 @@ test = |initial| {
 }
 
 target = Fuzz.target_with({
-    examples: [],
+    examples: [
+        Fuzz.example({ name: "empty", revision: "1", make: || [] }),
+        Fuzz.example({ name: "single-zero", revision: "1", make: || [0] }),
+    ],
     name: "stack-push-pop",
     generator: Fuzz.list(Fuzz.u8, 8),
     test,
@@ -70,97 +83,98 @@ target = Fuzz.target_with({
 Replace `PLATFORM_URL` with the platform URL in the notes of the
 https://github.com/lukewilliamboswell/roc-star/releases/latest[latest release].
 
-The target connects the three ideas from the previous chapter:
+This target connects the pieces introduced in the previous chapter:
 
 [cols="1,2",options="header"]
 |===
 |Part |Role in this target
 
 |Generator
-|`Fuzz.list(Fuzz.u8, 8)` supplies lists containing up to eight `U8` values.
+|`Fuzz.list(Fuzz.u8, 8)` generates lists containing up to eight `U8` values.
 
-|Application operation
-|The test calls `Stack.push` and `Stack.pop`.
+|Seeds (`examples`)
+|`empty` (`[]`) and `single-zero` (`[0]`) run deterministically on every check
+and seed coverage-guided exploration with both empty and non-empty lists.
 
-|Property
+|Operation
+|`test` calls `Stack.push` followed by `Stack.pop`.
+
+|Correctness oracle
 |After pushing `0`, the popped value must be `0` and the remaining stack must
-equal the generated `initial` value.
+equal `initial`.
 |===
 
-`Fuzz.keep` means the generated case completed normally and satisfied the
-property. `crash` means roc-star must save the case as a failure. `show` tells
-roc-star how to render the generated value for a person.
+`Fuzz.keep` tells roc-star that the input completed normally and satisfied the
+oracle. `crash` tells roc-star to stop and save that input as a failing
+witness. `show` formats a saved input as a readable Roc value.
 
-The application header selects an immutable roc-star release. Install the
-compatible Roc compiler documented with that release separately. For another project, select a release from
-https://github.com/lukewilliamboswell/roc-star/releases[GitHub Releases] and use
-the compiler documented with that release. Roc obtains the platform through its
-normal package mechanism; there is no separate roc-star installer.
+The application header pins an immutable roc-star release URL. Install a
+compatible Roc compiler separately (as documented with that release); Roc
+fetches the platform through its normal package mechanism, so there is no
+separate roc-star installer.
 
-== Build and find the bug
+== Build, find the bug, and retain the witness
 
-Build a self-contained fuzzing executable:
-
-[source,sh]
-----
-roc build --fuzz fuzz/stack/main.roc --output=stack-fuzz
-----
-
-Start with the bounded default run:
+Build a self-contained executable with coverage instrumentation enabled:
 
 [source,sh]
 ----
-./stack-fuzz run --report-dir=.roc-star/first-run
+roc build --fuzz quality/stack/main.roc --output=stack-target
 ----
 
-roc-star generates initial stacks and repeatedly runs the property. An empty
-stack passes even with the bug, while a non-empty stack can expose the mismatch
-between the two ends. The supervisor prints the outcome and report location:
+Run the default bounded campaign:
+
+[source,sh]
+----
+./stack-target run --report-dir=.roc-star/first-run
+----
+
+First, `run` checks both declared seeds (`[]` and `[0]`). Both happen to pass
+even with the bug. Then coverage-guided exploration starts mutating from those
+seeds and almost immediately produces a non-empty stack containing a non-zero
+value, exposing the mismatch between `push` and `pop`. The supervisor prints
+the outcome and report path:
 
 [source,console]
 ----
 Report: .roc-star/first-run/report.json
 ----
 
-The report directory contains `report.json`, a human summary and the child's
-captured `run.log`. That log contains libFuzzer's progress and failure details;
-native crash artifacts are under `failures/`. For this finding, the supervisor
-also preserves the exact failing input as `original-input.bin`. Choose a fresh
-report directory when repeating the run.
+The report directory contains `report.json`, a Markdown summary, and the
+captured `run.log`. Native crash artifacts live under `failures/`, and the
+supervisor preserves the exact failing bytes as `original-input.bin`. Choose a
+fresh report directory when repeating a run.
 
-Saved inputs can contain generator entropy or encoded values. Inspect the
-decoded representative with `show` instead of opening the binary as text:
-
-[source,sh]
-----
-./stack-fuzz show .roc-star/first-run/original-input.bin
-----
-
-For this target, `show` prints the generated initial stack. Reproduce the failure
-in a fresh process:
+Saved witnesses contain generator entropy or encoded values, so render them
+with `show` rather than opening the binary file as text:
 
 [source,sh]
 ----
-./stack-fuzz replay .roc-star/first-run/original-input.bin
+./stack-target show .roc-star/first-run/original-input.bin
 ----
 
-Then ask roc-star for a smaller reproducing input:
+Reproduce the failure in a fresh process:
 
 [source,sh]
 ----
-./stack-fuzz minimize \
+./stack-target replay .roc-star/first-run/original-input.bin
+----
+
+Ask roc-star to shrink the witness into a smaller reproducing input:
+
+[source,sh]
+----
+./stack-target minimize \
   .roc-star/first-run/original-input.bin .roc-star/minimized-crash
-./stack-fuzz show .roc-star/minimized-crash
-./stack-fuzz replay .roc-star/minimized-crash
+./stack-target show .roc-star/minimized-crash
+./stack-target replay .roc-star/minimized-crash
 ----
 
-Minimization is most useful for structured or long inputs, but using the same
-workflow here establishes the habit.
+Minimization shines most on large structured inputs, and practicing it here
+makes the habit automatic.
 
-== Fix and preserve the failure
-
-The two stack operations disagree about which end is the top. Fix `push` in
-`Stack.roc`:
+Now fix `push` in `quality/stack/Stack.roc` so both operations use the front of
+the list:
 
 [source,roc]
 ----
@@ -168,35 +182,38 @@ push : List(a), a -> List(a)
 push = |items, item| List.prepend(items, item)
 ----
 
-Rebuild the executable and replay the minimized input. It should now complete
-without a failed property:
+Rebuild, verify that the minimized witness now passes, and run a clean
+campaign:
 
 [source,sh]
 ----
-roc build --fuzz fuzz/stack/main.roc --output=stack-fuzz
-./stack-fuzz replay .roc-star/minimized-crash
-./stack-fuzz run
+roc build --fuzz quality/stack/main.roc --output=stack-target
+./stack-target replay .roc-star/minimized-crash
+./stack-target run
 ----
 
-Retain the exact witness and add its printed `Fuzz.saved` declaration to the
-target's `examples` list:
-
-[source,sh]
-----
-./stack-fuzz retain .roc-star/minimized-crash --name previous-crash --output=fuzz/regressions
-----
-
-After adding the printed declaration, rebuild so the executable contains the
-new example, then check it:
+Retain the witness as a source-tracked regression artifact and add the printed
+`Fuzz.saved` entry to `examples` in `quality/stack/main.roc`:
 
 [source,sh]
 ----
-roc build --fuzz fuzz/stack/main.roc --output=stack-fuzz
-./stack-fuzz check
+./stack-target retain .roc-star/minimized-crash \
+  --name previous-crash \
+  --output=quality/regressions
 ----
 
-You can also append a normal unit test using the minimized non-empty stack to
-`Stack.roc`:
+Rebuild so the executable includes the retained example, then verify all
+declared examples deterministically with `check`:
+
+[source,sh]
+----
+roc build --fuzz quality/stack/main.roc --output=stack-target
+./stack-target check
+----
+
+You can also add a plain `expect` for the minimized stack directly in
+`quality/stack/Stack.roc` (using the value `show` printed if it picked a
+different element):
 
 [source,roc]
 ----
@@ -211,58 +228,150 @@ expect {
 }
 ----
 
-Run it with the rest of the module's tests:
+Run it with `roc test`:
 
 [source,sh]
 ----
-roc test fuzz/stack/Stack.roc
+roc test quality/stack/Stack.roc
 ----
 
-Use the actual value printed by `show` if minimization found a different
-one-element list. The regression test protects this known case on every test
-run; the fuzz target continues exploring other values and future implementation
-changes.
-
-A bounded run that finds no failure is still a successful run. It means the
-property held for the cases explored during that run, not that the operation is
-proved correct.
+A clean bounded run means the oracle held for every case explored within that
+budget, not that the module is proved bug-free. The retained witness and
+`expect` permanently guard the regression you found while future campaigns keep
+searching new territory.
 
 == Understand a normal run
 
 By default, `run` checks every declared example once in a fresh process, then
-explores for 60 seconds. It keeps useful inputs under `.roc-star/corpus` and
-saves failures in the run's report directory under `.roc-star/reports/`. The corpus is a set
-of inputs that reached behavior worth revisiting; later runs reuse it and
-continue searching from those discoveries.
+explores for 60 seconds. It keeps inputs that reached new behavior in
+`.roc-star/corpus` and writes run reports under `.roc-star/reports/`. Later
+runs reuse that corpus so exploration builds on earlier discoveries.
 
-During a clean run, `NEW` means the engine retained an input that reached new
-behavior and `DONE` means the configured bound was reached. The
-xref:campaigns.adoc#tune-a-run[campaign status glossary] explains the remaining
-fields and tuning options.
+In the campaign log, `NEW` means the engine kept an input that reached new
+code behavior, and `DONE` means the configured time or run bound finished. See
+the xref:campaigns.adoc#tune-a-run[campaign status glossary] for the remaining
+fields and options.
 
-== Design the next target
+== Evolve the same file into a suite
 
-Choose one fast application operation and one rule that should hold for every
-input, and give it its own target.
-xref:target-design.adoc#start-from-the-operation[Design effective targets]
-lists the common shapes of such a rule and shows how to generate records,
-declare examples and share one executable between properties.
-xref:observations.adoc#check-what-passing-does-not-show[Check what passing does not show]
-adds goals, trace rules and allocation checks to a target, and
-xref:campaigns.adoc#run-and-maintain-fuzzing-campaigns[Run and maintain fuzzing campaigns]
-explains corpora, tuning and unstable failures. A component that breaks in
-sequences of calls is better described as a
-xref:modelling.adoc#model-a-component-and-check-it[model], and arithmetic on
-fixed-width integers can be
-xref:solve.adoc#prove-facts-about-integer-arithmetic[proved]. Run `TARGET --help` for the command
-summary and browse the link:api/index.html[generated API reference] for
-generator, combinator, and target signatures.
+Once your first correctness oracle is in place, you can grow the same file
+iteratively. Suppose you also want to verify that draining a stack of `n` items
+with `Stack.pop` scales linearly rather than copying the list on every step.
+
+Update `quality/stack/main.roc` to combine the fuzz target and a
+`Bench.workload` inside `Star.suite`:
+
+[source,roc]
+----
+app [target] { star: platform "PLATFORM_URL" }
+
+import star.Bench
+import star.Fuzz
+import star.Star
+import Stack
+
+test : List(U8) -> Fuzz.Outcome
+test = |initial| {
+    item = 0
+    pushed = Stack.push(initial, item)
+
+    match Stack.pop(pushed) {
+        Ok({ value, rest }) if value == item and rest == initial => Fuzz.keep
+        Ok(_) => crash "pop did not undo push"
+        Err(Empty) => crash "the stack was empty after push"
+    }
+}
+
+drain : List(U8) -> U64
+drain = |items| {
+    var $stack = items
+    var $count = 0
+    var $done = Bool.False
+    while !$done {
+        match Stack.pop($stack) {
+            Ok({ value: _, rest }) => {
+                $stack = rest
+                $count = $count + 1
+            }
+            Err(Empty) => {
+                $done = Bool.True
+            }
+        }
+    }
+    $count
+}
+
+push_pop_target = Fuzz.target_with({
+    examples: [
+        Fuzz.example({ name: "empty", revision: "1", make: || [] }),
+        Fuzz.example({ name: "single-zero", revision: "1", make: || [0] }),
+    ],
+    name: "stack-push-pop",
+    generator: Fuzz.list(Fuzz.u8, 8),
+    test,
+    show: |initial| Str.inspect(initial),
+})
+
+drain_workload = Bench.workload({
+    name: "stack-drain",
+    cases: [250, 500, 1000, 2000],
+    setup: |n| List.repeat(1, n),
+    run: |items| drain(items),
+    max_growth: Linear,
+})
+
+target = Star.suite([push_pop_target, drain_workload])
+----
+
+To get undistorted performance numbers with Roc function and source-line
+attribution, build without `--fuzz` and with `--debug`, run the suite into a
+SQLite report, and open it in your browser:
+
+[source,sh]
+----
+roc build --debug quality/stack/main.roc --output=stack-target
+./stack-target suite --db=stack.sqlite
+./stack-target serve stack.sqlite
+----
+
+On a `--debug` build, `suite` checks the fuzz target's declared examples,
+profiles them, and measures `stack-drain` across all four sizes, confirming
+that draining scales linearly (`max_growth: Linear`). (As a quick experiment,
+try adding a second workload that calls `Stack.push` `n` times with
+`max_growth: Linear`: `bench` will flag quadratic growth because `List.prepend`
+copies the list on every push—exactly the kind of correctness-versus-performance
+tradeoff a unified suite surfaces early.)
+
+== Where to go next
+
+Match the next chapter to the question you want to answer on your own code:
+
+* xref:target-design.adoc#start-from-the-operation[Design effective targets]
+  for choosing correctness oracles, building typed generators for records and
+  domain types, adding seeds, and organizing multi-target suites.
+* xref:observations.adoc#check-what-passing-does-not-show[Check what passing does not show]
+  to declare campaign goals, enforce trace rules, and lock allocation baselines.
+* xref:modelling.adoc#model-a-component-and-check-it[Model a component and check it]
+  when bugs hide in multi-step sequences of calls on stateful code.
+* xref:solve.adoc#prove-facts-about-integer-arithmetic[Prove facts about integer arithmetic]
+  to prove fixed-width integer formulas and guards for every possible value.
+* xref:performance.adoc#measure-and-profile-performance[Measure and profile performance]
+  and xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report]
+  for `Bench` workloads, `Target.with_budget` ceilings, worst-case cost search,
+  CPU/allocation profiling, and SQLite suite reports.
+* xref:campaigns.adoc#run-and-maintain-fuzzing-campaigns[Run campaigns, corpora, and commands]
+  for corpora, run bounds, diagnosing unstable failures, and the full command
+  reference.
+
+Run `TARGET --help` for a quick command summary and browse the
+link:api/index.html[generated API reference] for exact module signatures.
 
 == Repository and release examples
 
-The repository's `examples/` applications use relative paths to the local platform;
-prepare its native inputs before building them. Published releases provide a
-`roc-star-examples-VERSION.zip` download containing complete runnable applications
-with that release's content-addressed platform URL. Neither the platform nor
-an archived example pins a compiler: a daily compatibility check runs the latest
-release's archived examples, unchanged, on the newest Roc nightly.
+The repository's `examples/` applications use relative paths to the local
+platform; prepare its native inputs before building them. Published releases
+provide a `roc-star-examples-VERSION.zip` download containing complete runnable
+applications pinned to that release's content-addressed platform URL. Neither
+the platform nor an archived example pins a compiler: a daily compatibility
+check runs the latest release's archived examples, unchanged, on the newest
+Roc nightly.
