@@ -20,6 +20,7 @@ main! = |_args| {
 	# The report server: its HTTP checks, access token and child processes.
 	zig.run!(["test", "src/perf/bench_serve.zig", "-lc"])?
 	zig.run!(["test", "src/perf/report.zig", "-lc"])?
+	zig.run!(["test", "src/report_db.zig", "-lc", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c"])?
 	Env.with_temp_dir!(
 		|temporary| {
 			fixture = Path.join(temporary, "quality-runner-fixture")

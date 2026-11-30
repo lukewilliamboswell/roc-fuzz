@@ -30,6 +30,20 @@
       "origin": "reviewed"
     },
     {
+      "id": "sqlite",
+      "name": "SQLite amalgamation",
+      "version": "3.54.1",
+      "producer": "Organization: SQLite",
+      "license": "LicenseRef-SQLite-Public-Domain",
+      "license_url": "https://sqlite.org/copyright.html",
+      "identity": "pkg:generic/sqlite@3.54.1",
+      "download": "https://sqlite.org/2026/sqlite-amalgamation-3540100.zip",
+      "sha256": "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9",
+      "modified": "",
+      "target": "",
+      "origin": "reviewed"
+    },
+    {
       "id": "zig-runtime",
       "name": "Zig runtime and compiler runtime",
       "version": "0.17.1",
@@ -128,6 +142,13 @@
       "relation": "contains",
       "scope": "",
       "basis": "targets/*/libfuzzer.a is libFuzzer from this crate, compiled by Zig"
+    },
+    {
+      "from": "Subject",
+      "to": "sqlite",
+      "relation": "contains",
+      "scope": "",
+      "basis": "targets/*/libhost.a contains SQLite compiled from the vendored C amalgamation under src/sqlite/"
     },
     {
       "from": "Subject",
