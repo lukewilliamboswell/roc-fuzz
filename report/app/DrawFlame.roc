@@ -242,14 +242,19 @@ DrawFlame := [].{
 							],
 						),
 						Html.div(
-							"toolbar",
+							"toolbar suite-flame-crumbs",
 							[
 								Engine.each(
 									breadcrumb,
 									|row| row.id,
 									|row| {
-										Html.action_button(row.field(|r| r.label), Engine.const(False), [], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
+										Html.action_button(row.field(|r| r.label), Engine.const(False), [Engine.class("suite-crumb-chip")], Engine.handle_by(row.field(|r| r.id), |id, _| [selection.set(id)]))
 									},
+								),
+								Engine.when(
+									zoom.map(|z| z > 0),
+									|| Html.button("Reset zoom", [Engine.class("chip")], Engine.handle(|_| [selection.set("")])),
+									|| Engine.text(""),
 								),
 							],
 						),
@@ -264,9 +269,20 @@ DrawFlame := [].{
 							|id| [selection.set(id)],
 						),
 						if diff {
-							Html.p("Red gained share. Blue lost share. Box widths show where the selected case spent its cost.", "muted")
+							Html.div("suite-plot-legend", [
+								Html.p("Gained share (+)", "plot-key worst"),
+								Html.p("Lost share (−)", "plot-key typical"),
+								Html.p("Unchanged share", "plot-key"),
+								Html.p("Box width shows the selected case's share. Click any frame to zoom.", "muted"),
+							])
 						} else {
-							Engine.text("")
+							Html.div("suite-plot-legend", [
+								Html.p("Roc code", "plot-key typical"),
+								Html.p("Platform", "plot-key kind-platform"),
+								Html.p("Builtins", "plot-key kind-builtin"),
+								Html.p("Runtime / host", "plot-key budget"),
+								Html.p("Click any frame to zoom in.", "muted"),
+							])
 						},
 					],
 				)
@@ -310,7 +326,8 @@ DrawFlame := [].{
 		}
 		rects = Flame.layout(right, zoom, 1 / 900)
 		count = rects.fold(1.U64, |h, r| h.max(r.depth + 1))
-		height = 18 * count
+		row_h = 21.U64
+		height = row_h * count
 		# Trees use the same stack order, including zero weights, so node
 		# indices denote the same path on both sides. Layout uses case B.
 		details = rects.map(
@@ -344,42 +361,43 @@ DrawFlame := [].{
 							Runtime => 3
 							Host => 3
 							Instrumentation => 4
-							Unknown => 2
+							Unknown => 6
 						},
 					)
 				}
 				opacity = if !query.is_empty() and !matches(f, query) {
-					0.19
+					0.18
 				} else if diff and !sign.is_empty() {
-					0.32 + (delta.abs() / 20).min(0.63)
+					0.42 + (delta.abs() / 22).min(0.54)
 				} else {
-					0.73
+					0.82
 				}
+				text_fill = if opacity >= 0.42 { "#ffffff" } else { "var(--ink)" }
 				stroke = if !selected.is_empty() and (selected == Flame.fn_key(f) or selected == f.name) {
-					" stroke='var(--ink)' stroke-width='1.5'"
+					" stroke='var(--ink)' stroke-width='1.8'"
 				} else {
 					""
 				}
 				x = 900 * r.x
 				w = 900 * r.w
-				y = r.depth * 18
+				y = r.depth * row_h
 				name = Fmt.xml(
 					Fmt.clip(
-						if sign.is_empty() {
-							f.name
-						} else {
+						if diff and !sign.is_empty() {
 							"${sign} ${f.name}"
+						} else {
+							f.name
 						},
-						(w / 7).floor_to_u64_try() ?? 0,
+						(w / 7.2).floor_to_u64_try() ?? 0,
 					),
 				)
-				label = if w >= 26 {
-					"<text x='${Draw.px(x + 3)}' y='${(y + 12).to_str()}' fill='var(--ink)'>${name}</text>"
+				label = if w >= 28 {
+					"<text x='${Draw.px(x + 4)}' y='${(y + 14).to_str()}' fill='${text_fill}'>${name}</text>"
 				} else {
 					""
 				}
 				{
-					svg: "<rect x='${Draw.px(x)}' y='${y.to_str()}' width='${Draw.px(w.max(1) - 0.5)}' height='17' fill='${color}' opacity='${Fmt.fixed(opacity, 2)}'${stroke}/>${label}",
+					svg: "<rect x='${Draw.px(x)}' y='${y.to_str()}' width='${Draw.px(w.max(1) - 1)}' height='19.5' rx='2' fill='${color}' opacity='${Fmt.fixed(opacity, 2)}'${stroke}/>${label}",
 					hit: {
 						id: node_key(r.node, f),
 						label: "${f.name} · ${f.mod_name} · ${
@@ -401,8 +419,14 @@ DrawFlame := [].{
 	}
 }
 
+ascii_lower : Str -> Str
+ascii_lower = |s| Str.from_utf8_lossy(s.to_utf8().map(|b| if b >= 65 and b <= 90 { b + 32 } else { b }))
+
 matches : Flame.Fn, Str -> Bool
-matches = |f, query| f.name.contains(query) or f.mod_name.contains(query)
+matches = |f, query| {
+	q = ascii_lower(query)
+	ascii_lower(f.name).contains(q) or ascii_lower(f.mod_name).contains(q)
+}
 
 node_key : U64, Flame.Fn -> Str
 node_key = |id, f| "${id.to_str()}@${Flame.fn_key(f)}"

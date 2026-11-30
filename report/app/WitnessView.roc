@@ -2,6 +2,7 @@ import pf.Engine exposing [Elem, Signal, File]
 import pf.Html
 import Api
 import Decode
+import Fmt
 import Live
 import ReportTable
 import SliceUi
@@ -19,8 +20,12 @@ WitnessView := [].{
 		|| Engine.remount_on(id, || {
 			url = id.map(|n| "/api/witness/${n}")
 			Api.slice(token, url, |data| {
-				row = data.map(|d| Decode.first(d, "witness"))
-				details = SliceUi.detail("Saved input", row, [ReportTable.column("witness_id", "Witness"), ReportTable.column("byte_len", "Bytes"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes (hex)")])
+				row = data.map(|d| {
+					r = Decode.first(d, "witness")
+					size_txt = match Decode.number(r, "byte_len") { Ok(n) => Fmt.unit(n, "bytes"), Err(_) => Decode.text(r, "byte_len") }
+					r.append(("size_fmt", size_txt))
+				})
+				details = SliceUi.detail("Saved input", row, [ReportTable.column("witness_id", "Witness"), ReportTable.column("size_fmt", "Size"), ReportTable.column("sha256", "SHA-256"), ReportTable.column("hex_preview", "First 256 bytes (hex)")])
 				excerpt = Html.pre_s(row.map(|r| Decode.text(r, "shown_text")), [Engine.class("suite-source suite-witness-text")])
 				save = WitnessView.download(token.lift(), id.lift())
 				if compact {

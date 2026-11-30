@@ -98,15 +98,18 @@ BenchSuiteView := [].{
 						Html.div("suite-panel bench-growth", [
 							Html.div("bench-section-head", [
 								Engine.element("h2", [], [Engine.text_s(metric.map(|m| "How cost grows with input size (${friendly(m)})"))]),
-								Html.div("bench-segment", [(NormalizedPerX, "Per unit"), (Log10, "Log–log"), (Linear, "Linear")].map(|(scale, label)| Html.button(
-									label,
-									[Engine.class_s(controls.signal().map(|s| if s.scale == scale { "active" } else { "" }))],
-									controls.update(|s| { ..s, scale }),
-								))),
+								Html.div("toolbar", [
+									plot_controls,
+									Html.div("bench-segment", [(NormalizedPerX, "Per unit"), (Log10, "Log–log"), (Linear, "Linear")].map(|(scale, label)| Html.button(
+										label,
+										[Engine.class_s(controls.signal().map(|s| if s.scale == scale { "active" } else { "" }))],
+										controls.update(|s| { ..s, scale }),
+									))),
+								]),
 							]),
-							Html.p_s(controls.signal().map(|s| if s.scale == NormalizedPerX { "A flat line means cost grows in proportion to input size. Select a point to inspect that case." } else { "Select a point to inspect that case." }), [Engine.class("bench-section-note")]),
+							Html.p_s(controls.signal().map(|s| if s.scale == NormalizedPerX { "A flat line means cost grows in proportion to input size. Select a point to inspect that case." } else if s.scale == Log10 { "Log-log axes turn power laws into straight lines; compare your curve against the O(n), O(n log n), and O(n²) reference slopes." } else { "Select a point to inspect that case." }), [Engine.class("bench-section-note")]),
 							Engine.when(controls.signal().map(|s| !s.slice.0.is_empty()), || Html.div("toolbar", [
-								Html.p_s(controls.signal().map(|s| "${s.slice.0} = ${s.slice.1}"), [Engine.class("muted")]),
+								Html.p_s(controls.signal().map(|s| "Sliced to ${s.slice.0} = ${s.slice.1}"), [Engine.class("muted")]),
 								Html.button("Clear parameter slice", [], controls.update(|s| { ..s, slice: ("", "") })),
 							]), || Engine.text("")),
 							BenchSuiteView.scaling(d, metric, controls.signal().map(|s| s.scale), allowed, chosen, active),
@@ -117,7 +120,6 @@ BenchSuiteView := [].{
 								|| BenchSuiteView.parameters(d, axes, metric, chosen, active, controls),
 								|| BenchSuiteView.case_list(d, all_cases, chosen, metric, active),
 							),
-							plot_controls,
 						]),
 					])
 				}),
@@ -189,21 +191,36 @@ BenchSuiteView := [].{
 
 	measurements : Signal(ctx, List(Decode.Row)) -> Elem(ctx)
 	measurements = |rows| ReportTable.named("Selected case measurements", [
-		BenchSuiteView.col("metric", "Metric"),
+		BenchSuiteView.col("metric_label", "Metric"),
 		BenchSuiteView.col("accuracy", "Measurement"),
-		BenchSuiteView.col("median", "Median"),
-		BenchSuiteView.col("q1", "25th percentile"),
-		BenchSuiteView.col("q3", "75th percentile"),
-		BenchSuiteView.col("mad", "Median absolute deviation"),
-		BenchSuiteView.col("ci_low", "95% CI low"),
-		BenchSuiteView.col("ci_high", "95% CI high"),
-	], rows.map(|rs| rs.map(|r| r.append(("accuracy", BenchSuiteView.accuracy(Decode.text(r, "metric")))))))
+		BenchSuiteView.col("median_fmt", "Median"),
+		BenchSuiteView.col("q1_fmt", "25th percentile"),
+		BenchSuiteView.col("q3_fmt", "75th percentile"),
+		BenchSuiteView.col("mad_fmt", "Median absolute deviation"),
+		BenchSuiteView.col("ci_low_fmt", "95% CI low"),
+		BenchSuiteView.col("ci_high_fmt", "95% CI high"),
+	], rows.map(|rs| rs.map(|r| {
+		m = Decode.text(r, "metric")
+		fmt = |k| BenchSuiteView.format_measure(Decode.number(r, k).map_err(|_| Missing), m)
+		r.concat([
+			("metric_label", friendly(m)),
+			("accuracy", BenchSuiteView.accuracy(m)),
+			("median_fmt", fmt("median")),
+			("q1_fmt", fmt("q1")),
+			("q3_fmt", fmt("q3")),
+			("mad_fmt", fmt("mad")),
+			("ci_low_fmt", fmt("ci_low")),
+			("ci_high_fmt", fmt("ci_high")),
+		])
+	})))
 
 	accuracy : Str -> Str
-	accuracy = |metric| if metric == "instructions" {
+	accuracy = |metric| if metric == "instructions" or metric == "cycles" {
 		"Hardware counter"
-	} else if metric == "ns" or metric == "cycles" or metric == "ipc" or metric == "effective_ghz" {
-		"Wall clock"
+	} else if metric == "ipc" or metric == "effective_ghz" {
+		"Hardware counter + wall clock"
+	} else if metric == "ns" {
+		"Wall clock (load-sensitive)"
 	} else {
 		"Exact"
 	}
@@ -298,6 +315,7 @@ BenchSuiteView := [].{
 		Html.div(
 			"",
 			[
+				Engine.when(flags.map(|xs| xs.is_empty()), || Html.p("No measurement warnings or timing drift detected for this case.", "muted"), || Engine.text("")),
 				Engine.each(flags, |r| r.n.to_str(), |flag| Html.p_s(flag.field(|r| r.text), [Engine.class("banner warn")])),
 				Html.p_s(
 					data.map(
@@ -422,7 +440,14 @@ BenchSuiteView := [].{
 			"suite-lenses",
 			[
 				Chart.view("bench-scaling", "Cost by size", plot, |id| [active.set(id)]),
-				Html.p("Dots show medians. Thick bars span the middle half of runs and thin bars span the 5th to 95th percentiles. Hollow rings are below the floor. Amber outlines signal drift or two cost groups.", "muted"),
+				Html.div("plot-legend", [
+					Html.span_s(Engine.const("● Fitted median"), [Engine.class("plot-key")]),
+					Html.span_s(Engine.const("┃ IQR & 5–95% spread"), [Engine.class("plot-key")]),
+					Html.span_s(Engine.const("○ Below floor"), [Engine.class("plot-key")]),
+					Html.span_s(Engine.const("◇ Outside fit"), [Engine.class("plot-key")]),
+					Html.span_s(Engine.const("× Failed"), [Engine.class("plot-key")]),
+					Html.span_s(Engine.const("◯ Drift or bimodal"), [Engine.class("plot-key")]),
+				]),
 				Html.p_s(
 					data.map2(
 						metric,
@@ -442,7 +467,20 @@ BenchSuiteView := [].{
 				Html.p_s(data.map2(metric, |d, m| {
 					fit = BenchPlots.growth_for(d, m)
 					class = Decode.text(fit, "class")
-					if class.is_empty() { "" } else { "Fitted growth · ${class} · ${BenchSuiteView.accuracy(m)}" }
+					decl = Decode.text(fit, "max_growth_declared")
+					passed = Decode.text(fit, "max_growth_passed")
+					verdict = if decl.is_empty() {
+						""
+					} else if passed == "0" or passed == "false" {
+						"exceeds declared ${decl} limit"
+					} else {
+						"within declared ${decl} limit"
+					}
+					if class.is_empty() {
+						""
+					} else {
+						Str.join_with(["Fitted growth · ${class}", verdict, BenchSuiteView.accuracy(m)].drop_if(Str.is_empty), " · ")
+					}
 				}), [Engine.class("bench-fit")]),
 				Engine.element("details", [Engine.class("bench-model")], [
 					Engine.element("summary", [], [Engine.text("Growth estimates")]),
@@ -544,12 +582,12 @@ BenchSuiteView := [].{
 					),
 					Html.select(
 						Engine.const("Show row in Scaling"),
-						Engine.const(""),
+						settings.lift().signal().map2(y, |s, axis| if s.slice.0 == axis { s.slice.1 } else { "" }),
 						data.lift().map2(y, |d, axis| [""].concat(unique(Decode.rows(d, "params").keep_if(|r| Decode.text(r, "param_name") == axis).map(|r| Decode.text(r, "param_value"))))),
 						{
 							key: |v| v,
 							label: |v| if v.is_empty() {
-								"Show row in Scaling…"
+								"Slice scaling by row…"
 							} else {
 								v
 							},
@@ -559,7 +597,7 @@ BenchSuiteView := [].{
 							y,
 							|s, axis, event| match event {
 								Chose(value) => if value.is_empty() {
-									s
+									{ ..s, slice: ("", "") }
 								} else {
 									{ ..s, lens: "Scaling", slice: (axis, value) }
 								}
@@ -567,7 +605,7 @@ BenchSuiteView := [].{
 							},
 						),
 					),
-					Html.p("Darker cells have greater cost per unit. Select a cell to inspect its case.", "muted"),
+					Html.p("Darker cells have greater cost per unit. Click a cell to inspect its case, or slice the scaling chart by a parameter row above.", "muted"),
 				],
 			)
 		},
@@ -595,7 +633,28 @@ BenchSuiteView := [].{
 						},
 					),
 					SliceUi.pick(rows, "frame_id", "name", "Inspect function and source", focus),
-					ReportTable.named("Function attribution", [BenchSuiteView.col("name", "Function"), BenchSuiteView.col("module", "Module"), BenchSuiteView.col("share_largest", "Largest-case share"), BenchSuiteView.col("exponent", "Exponent"), BenchSuiteView.col("class", "Class"), BenchSuiteView.col("via_callee", "Via callee")], rows),
+					ReportTable.named(
+						"Function attribution",
+						[
+							BenchSuiteView.col("name", "Function"),
+							BenchSuiteView.col("module", "Module"),
+							BenchSuiteView.col("share_fmt", "Largest-case share"),
+							BenchSuiteView.col("exp_fmt", "Growth exponent"),
+							BenchSuiteView.col("class", "Class"),
+							BenchSuiteView.col("via_callee", "Via callee"),
+						],
+						rows.map(|rs| rs.map(|r| {
+							share_fmt = match Decode.number(r, "share_largest") {
+								Ok(n) => Fmt.share(n)
+								Err(_) => "—"
+							}
+							exp_fmt = match Decode.number(r, "exponent") {
+								Ok(n) => "n^${Fmt.fixed(n, 2)}"
+								Err(_) => "—"
+							}
+							r.concat([("share_fmt", share_fmt), ("exp_fmt", exp_fmt)])
+						})),
+					),
 				],
 			),
 		)
@@ -616,14 +675,26 @@ BenchSuiteView := [].{
 					[
 						BenchSuiteView.col("name", "Function"),
 						BenchSuiteView.col("module", "Module"),
-						BenchSuiteView.col("allocs", "Allocations"),
-						BenchSuiteView.col("requested_bytes", "Requested bytes"),
-						BenchSuiteView.col("moved_bytes", "Copied by reallocation"),
-						BenchSuiteView.col("peak_live_bytes", "Peak live bytes"),
-						BenchSuiteView.col("short_lived_allocs", "Short-lived allocations"),
-						BenchSuiteView.col("is_cow_copy", "Copy on write"),
+						BenchSuiteView.col("allocs_fmt", "Allocations"),
+						BenchSuiteView.col("requested_fmt", "Requested"),
+						BenchSuiteView.col("moved_fmt", "Copied on grow"),
+						BenchSuiteView.col("peak_fmt", "Peak live"),
+						BenchSuiteView.col("short_fmt", "Short-lived"),
+						BenchSuiteView.col("cow_fmt", "Copy-on-write"),
 					],
-					sites,
+					sites.map(|rs| rs.map(|r| {
+						fmt_b = |k| match Decode.number(r, k) { Ok(n) => Fmt.unit(n, "bytes"), Err(_) => "—" }
+						fmt_u = |k| Fmt.grouped(Decode.uint(r, k))
+						cow = if Decode.text(r, "is_cow_copy") == "1" { "Yes" } else { "No" }
+						r.concat([
+							("allocs_fmt", fmt_u("allocs")),
+							("requested_fmt", fmt_b("requested_bytes")),
+							("moved_fmt", fmt_b("moved_bytes")),
+							("peak_fmt", fmt_b("peak_live_bytes")),
+							("short_fmt", fmt_u("short_lived_allocs")),
+							("cow_fmt", cow),
+						])
+					})),
 				),
 			],
 		)
@@ -633,18 +704,21 @@ BenchSuiteView := [].{
 	allocation_bars = |label, metrics| {
 		bars = metrics.map(|rows| {
 			get = |key| BenchSuiteView.median_of(rows, key) ?? 0
+			requested = get("requested_bytes").max(get("alloc_bytes"))
+			peak = get("peak_live_bytes")
+			req_color = if peak > 0 and requested >= peak * 4 { "requested-high" } else { "requested" }
 			values = [
-				{ title: "Total bytes requested", color: "requested", value: get("requested_bytes").max(get("alloc_bytes")) },
-				{ title: "Bytes copied while growing buffers", color: "copied", value: get("realloc_moved_bytes") },
-				{ title: "Peak live memory", color: "live", value: get("peak_live_bytes") },
+				{ title: "Total bytes requested", key: "requested", color: req_color, value: requested },
+				{ title: "Bytes copied while growing buffers", key: "copied", color: "copied", value: get("realloc_moved_bytes") },
+				{ title: "Peak live memory", key: "live", color: "live", value: peak },
 			]
 			high = values.fold(0.F64, |largest, row| largest.max(row.value))
-			if high == 0 { [] } else { values.map(|r| { title: r.title, color: r.color, value: r.value, fraction: Fmt.share(r.value / high) }) }
+			if high == 0 { [] } else { values.map(|r| { title: r.title, key: r.key, color: r.color, value: r.value, fraction: Fmt.share(r.value / high) }) }
 		})
 		Html.div("suite-memory-bars", [
 			Html.h3(label, ""),
 			Engine.when(bars.map(|rs| rs.is_empty()), || Html.p("No allocation traffic was recorded for this case.", "muted"), || Engine.text("")),
-			Engine.each(bars, |r| r.color, |bar| Html.div("suite-memory-bar", [
+			Engine.each(bars, |r| r.key, |bar| Html.div("suite-memory-bar", [
 				Html.div("suite-memory-label", [
 					Engine.text_s(bar.field(|r| r.title)),
 					Html.span_s(bar.field(|r| Fmt.unit(r.value, "bytes")), [Engine.class("mono")]),

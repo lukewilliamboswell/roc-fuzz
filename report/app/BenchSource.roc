@@ -180,7 +180,7 @@ BenchSource := [].{
 										""
 									},
 									bytes: if value.bytes > 0 {
-										value.bytes.to_str()
+										Fmt.unit(value.bytes.to_f64(), "bytes")
 									} else {
 										""
 									},
@@ -197,7 +197,7 @@ BenchSource := [].{
 								}
 							},
 						)
-						{ page, anchor, earlier: first > 0, later: first + count < s.text.len() }
+						{ page, anchor, total: s.text.len(), earlier: first > 0, later: first + count < s.text.len() }
 					},
 				)
 				Html.div(
@@ -227,6 +227,15 @@ BenchSource := [].{
 						Html.div(
 							"suite-source",
 							[
+								Html.div_attrs(
+									[Engine.class("suite-source-row suite-source-head"), Engine.attr("style", "grid-template-columns:4em 6em 9em minmax(20em,1fr)")],
+									[
+										Html.span_s(Engine.const("Line"), [Engine.class("suite-line-number")]),
+										Html.span_s(Engine.const("CPU %"), []),
+										Html.span_s(Engine.const("Allocated"), []),
+										Html.span_s(Engine.const("Source"), []),
+									],
+								),
 								Engine.each(
 									window.map(|w| w.page),
 									|r| r.line.to_str(),
@@ -249,8 +258,8 @@ BenchSource := [].{
 											],
 											[
 												Html.span_s(row.field(|r| r.line.to_str()), [Engine.class("suite-line-number")]),
-												Html.span_s(row.field(|r| r.cpu), [Engine.attr("title", "CPU share"), Engine.attr_s("style", row.field(|r| heat_style(r.cpu_heat)))]),
-												Html.span_s(row.field(|r| r.bytes), [Engine.attr("title", "Allocated bytes"), Engine.attr_s("style", row.field(|r| heat_style(r.alloc_heat)))]),
+												Html.span_s(row.field(|r| r.cpu), [Engine.attr("title", "CPU share"), Engine.attr_s("style", row.field(|r| cpu_heat_style(r.cpu_heat)))]),
+												Html.span_s(row.field(|r| r.bytes), [Engine.attr("title", "Allocated bytes"), Engine.attr_s("style", row.field(|r| alloc_heat_style(r.alloc_heat)))]),
 												Engine.element("code", [], [Engine.text_s(row.field(|r| r.code))]),
 											],
 										)
@@ -279,7 +288,7 @@ BenchSource := [].{
 											},
 										),
 									),
-									Html.action_button(Engine.const("Next lines"), window.map(|w| !w.later), [], pane.update_by(window, |s, w| { ..s, jump: w.anchor + 100 })),
+									Html.action_button(Engine.const("Next lines"), window.map(|w| !w.later), [], pane.update_by(window, |s, w| { ..s, jump: (w.anchor + 100).min(w.total.max(1)) })),
 								],
 							),
 							|| Engine.text(""),
@@ -294,8 +303,11 @@ BenchSource := [].{
 blank : BenchSource.Heat
 blank = { cpu: 0, bytes: 0 }
 
-heat_style : F64 -> Str
-heat_style = |value| "background:color-mix(in srgb, var(--warn-bg) ${Fmt.fixed(value.min(1) * 100, 1)}%, transparent)"
+cpu_heat_style : F64 -> Str
+cpu_heat_style = |value| "background:color-mix(in srgb, var(--warn-bg) ${Fmt.fixed(value.min(1) * 100, 1)}%, transparent)"
+
+alloc_heat_style : F64 -> Str
+alloc_heat_style = |value| "background:color-mix(in srgb, var(--c0) ${Fmt.fixed(value.min(1) * 28, 1)}%, transparent)"
 
 expect {
 	fixture = [

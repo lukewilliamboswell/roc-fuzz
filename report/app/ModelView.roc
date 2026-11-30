@@ -2,6 +2,7 @@ import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Chart
 import Decode
+import Draw
 import DrawModel
 import SliceUi
 import SuiteLenses
@@ -92,6 +93,12 @@ ModelView := [].{
 												"suite-panel",
 												[
 													Chart.view("model-graph", "Small-world transitions", graph_edges.map(ModelView.graph), |name| [event.set(name)]),
+													Html.div("suite-plot-legend", [
+														Html.p("Start state", "plot-key typical"),
+														Html.p("At-rest state", "plot-key accepted"),
+														Html.p("Stranded state", "plot-key budget"),
+														Html.p("Counterexample edge", "plot-key worst"),
+													]),
 													SliceUi.pick(graph_edges.map(|rs| [[("event_name", ""), ("label", "All transitions")]].concat(rs.map(|r| r.append(("label", Decode.text(r, "event_name")))))), "event_name", "label", "Transition", event),
 													ReportTable.named("Transition edges", [ModelView.col("from_label", "From"), ModelView.col("event_name", "Event"), ModelView.col("to_label", "To"), ModelView.col("transition_count", "Count")], filtered_edges),
 												],
@@ -99,7 +106,25 @@ ModelView := [].{
 											|| Engine.text(""),
 										),
 										Engine.when(document.map(|d| !Decode.rows(d, "companion").is_empty()), || ModelView.companion(document), || Engine.text("")),
-										ReportTable.named("Event activity", [ModelView.col("event_name", "Event"), ModelView.col("times_enabled", "Enabled"), ModelView.col("times_taken", "Taken"), ModelView.col("self_loops", "Self-loops"), ModelView.col("times_disabled", "Disabled"), ModelView.col("rules_violated_json", "Rules violated"), ModelView.col("rules_reached_json", "Rules reached")], document.map(|d| Decode.rows(d, "events"))),
+										ReportTable.named(
+											"Event activity",
+											[
+												ModelView.col("event_name", "Event"),
+												ModelView.col("times_enabled", "Enabled"),
+												ModelView.col("times_taken", "Taken"),
+												ModelView.col("self_loops", "Self-loops"),
+												ModelView.col("times_disabled", "Disabled"),
+												ModelView.col("violated_fmt", "Rules violated"),
+												ModelView.col("reached_fmt", "Rules reached"),
+											],
+											document.map(|d| Decode.rows(d, "events").map(|r| {
+												fmt_list = |k| {
+													items = Decode.list_text(Decode.text(r, k))
+													if items.is_empty() { "—" } else { Str.join_with(items, ", ") }
+												}
+												r.concat([("violated_fmt", fmt_list("rules_violated_json")), ("reached_fmt", fmt_list("rules_reached_json"))])
+											})),
+										),
 									],
 								)
 								_ => Html.div(
@@ -112,7 +137,27 @@ ModelView := [].{
 												Chart.view("model-frontier", "States found by depth", frontier.lift(), |_| []),
 											],
 										),
-										ReportTable.named("Rules checked", [ModelView.col("name", "Rule"), ModelView.col("rule_kind", "Kind"), ModelView.col("verdict", "Verdict"), ModelView.col("hit_count", "Hits")], rule_rows),
+										ReportTable.named(
+											"Rules checked",
+											[ModelView.col("name", "Rule"), ModelView.col("kind_fmt", "Kind"), ModelView.col("verdict_fmt", "Verdict"), ModelView.col("hit_count", "Hits")],
+											rule_rows.map(|rs| rs.map(|r| {
+												kind_fmt = match Decode.text(r, "rule_kind") {
+													"invariant" | "always" => "Always holds"
+													"never" => "Must never happen"
+													"goal" | "eventually" | "reach" => "Reachable scenario"
+													"liveness" => "Must eventually recover"
+													other => other.replace_each("_", " ")
+												}
+												verdict_fmt = match Decode.text(r, "verdict") {
+													"passed" | "verified" => "✓ Passed"
+													"violated" | "failed" | "finding" => "! Violated"
+													"unreached" => "! Never reached"
+													"bounded" | "passed_bounded" => "◐ Passed within depth limit"
+													other => other.replace_each("_", " ")
+												}
+												r.concat([("kind_fmt", kind_fmt), ("verdict_fmt", verdict_fmt)])
+											})),
+										),
 									],
 								)
 							},
@@ -164,16 +209,34 @@ ModelView := [].{
 					index = entry.field(|(i, _)| i)
 					current = position.lift_row().map2(index, |pos, i| pos.index == i)
 					transition = entry.field(|(_, r)| Decode.text(r, "event_name"))
+					is_fault = { pos: position.lift_row(), fin: finding.lift().lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
+						(i, r) = x.item
+						deadlock = i > 0 and Decode.list_text(Decode.text(r, "enabled_events_json")).is_empty() and !Decode.text(r, "enabled_events_json").is_empty()
+						(x.fin and i == x.pos.last) or deadlock
+					})
+					card_cls = current.map2(is_fault, |selected, fault| {
+						if selected and fault { "suite-trace-card active fault" }
+						else if selected { "suite-trace-card active" }
+						else if fault { "suite-trace-card fault" }
+						else { "suite-trace-card" }
+					})
 					Html.div("suite-trace-step", [
 						Engine.when(index.map(|i| i > 0), || Html.span_s(transition.map(|event| "→ ${event} →"), [Engine.class("suite-trace-arrow")]), || Engine.text("")),
 						Engine.element("button", [
 							Engine.attr("type", "button"),
-							Engine.class_s(current.map(|selected| if selected { "suite-trace-card active" } else { "suite-trace-card" })),
+							Engine.class_s(card_cls),
 							Engine.attr_s("aria-pressed", current.map(|selected| if selected { "true" } else { "false" })),
 							Engine.on_click(cursor.lift_row().update_by(index, |_, i| i)),
 						], [
 							Html.span_s(index.map(|i| if i == 0 { "Start" } else { "Step ${i.to_str()}" }), [Engine.class("suite-trace-step-name")]),
-							Html.span_s(entry.field(|(i, r)| if i == 0 { "initial state" } else { Decode.text(r, "event_name") }), [Engine.class("suite-trace-step-meta")]),
+							Html.span_s(entry.field(|(i, r)| {
+								if i == 0 {
+									"initial state"
+								} else {
+									n_ch = ModelView.changes(r).len()
+									if n_ch == 0 { "state unchanged" } else { "${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}" }
+								}
+							}), [Engine.class("suite-trace-step-meta")]),
 						]),
 					])
 				}),
@@ -183,9 +246,9 @@ ModelView := [].{
 				Html.section("Possible events", "", [
 					Html.h3("Events available in this state", ""),
 					Html.div("suite-trace-state", [
-						ModelView.event_list("Enabled", chosen, "enabled_events_json"),
-						ModelView.event_list("Disabled", chosen, "disabled_events_json"),
-						ModelView.event_list("Rules triggered", chosen, "rules_triggered_json"),
+						ModelView.event_list("Enabled", chosen, "enabled_events_json", "enabled"),
+						ModelView.event_list("Disabled", chosen, "disabled_events_json", "disabled"),
+						ModelView.event_list("Rules triggered", chosen, "rules_triggered_json", "triggered"),
 					]),
 				]),
 			]),
@@ -228,59 +291,113 @@ ModelView := [].{
 		]),
 	])
 
-	event_list : Str, Signal(ctx, Decode.Row), Str -> Elem(ctx)
-	event_list = |label, step, key| Html.div("suite-trace-events", [
-		Engine.element("h4", [], [Engine.text(label)]),
-		Html.p_s(step.map(|r| {
-			events = Decode.list_text(Decode.text(r, key))
-			if events.is_empty() { "None recorded" } else { Str.join_with(events, " · ") }
-		}), []),
-	])
+	event_list : Str, Signal(ctx, Decode.Row), Str, Str -> Elem(ctx)
+	event_list = |label, step, key, tone| {
+		items = step.map(|r| Decode.list_text(Decode.text(r, key)))
+		Html.div("suite-trace-events", [
+			Engine.element("h4", [], [Engine.text(label)]),
+			Engine.when(
+				items.map(|xs| xs.is_empty()),
+				|| Html.p("None recorded", "muted"),
+				|| Html.div("suite-chip-row", [
+					Engine.each(items, |ev| ev, |ev| Html.span_s(ev.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
+				]),
+			),
+		])
+	}
 
 	companion : Signal(ctx, Decode.Slice) -> Elem(ctx)
 	companion = |data| Html.section("Paired fuzz target", "suite-panel", [
 		SliceUi.detail("Paired fuzz target", data.map(|d| Decode.first(d, "companion")), [ModelView.col("name", "Target"), ModelView.col("outside_rejects", "Outside rejects"), ModelView.col("trace_len_p50", "Median trace length"), ModelView.col("trace_len_max", "Longest trace")]),
-		ReportTable.named("Goals reached while fuzzing", [ModelView.col("name", "Goal"), ModelView.col("reached", "Reached"), ModelView.col("hit_inputs", "Inputs")], data.map(|d| Decode.rows(d, "companion_goals"))),
+		ReportTable.named(
+			"Goals reached while fuzzing",
+			[ModelView.col("name", "Goal"), ModelView.col("reached_fmt", "Status"), ModelView.col("hit_inputs", "Inputs")],
+			data.map(|d| Decode.rows(d, "companion_goals").map(|r| r.append(("reached_fmt", if Decode.text(r, "reached") == "1" { "Reached" } else { "Never reached" })))),
+		),
 		ReportTable.named("Trace length distribution", [ModelView.col("minimum", "From"), ModelView.col("maximum", "Through"), ModelView.col("count", "Traces")], data.map(|d| Decode.rows(d, "companion_histogram"))),
 	])
 
 	graph : List(Decode.Row) -> Chart.Layout
 	graph = |edges| {
 		nodes = edges.fold([], |xs, edge| {
-			from = { id: Decode.text(edge, "from_state_id"), title: Decode.text(edge, "from_label"), depth: Decode.uint(edge, "from_depth") }
-			to = { id: Decode.text(edge, "to_state_id"), title: Decode.text(edge, "to_label"), depth: Decode.uint(edge, "to_depth") }
+			from = {
+				id: Decode.text(edge, "from_state_id"),
+				title: Decode.text(edge, "from_label"),
+				depth: Decode.uint(edge, "from_depth"),
+				is_init: Decode.text(edge, "from_is_init") == "1" or Decode.text(edge, "is_init") == "1" or Decode.uint(edge, "from_depth") == 0,
+				is_rest: Decode.text(edge, "from_is_at_rest") == "1",
+				is_stranded: Decode.text(edge, "from_is_stranded_scc") == "1",
+			}
+			to = {
+				id: Decode.text(edge, "to_state_id"),
+				title: Decode.text(edge, "to_label"),
+				depth: Decode.uint(edge, "to_depth"),
+				is_init: Decode.text(edge, "to_is_init") == "1" or Decode.uint(edge, "to_depth") == 0,
+				is_rest: Decode.text(edge, "to_is_at_rest") == "1" or Decode.text(edge, "is_at_rest") == "1",
+				is_stranded: Decode.text(edge, "to_is_stranded_scc") == "1" or Decode.text(edge, "is_stranded_scc") == "1",
+			}
 			w_from = if xs.any(|n| n.id == from.id) { xs } else { xs.append(from) }
 			if w_from.any(|n| n.id == to.id) { w_from } else { w_from.append(to) }
 		})
-		if nodes.is_empty() or nodes.len() > 40 { return { svg: "", hits: [] } }
+		if nodes.is_empty() { return { svg: "<p class=\"muted\">No abstract state transitions were recorded.</p>", hits: [] } }
+		if nodes.len() > 40 { return { svg: "<p class=\"muted\">The transition graph has ${nodes.len().to_str()} states and is hidden to keep the diagram readable. Filter the transition table below or query model_abstract_edges in SQL.</p>", hits: [] } }
 		max_depth = nodes.fold(1.U64, |m, n| m.max(n.depth)).min(40)
+		svg_h = 280.U64
 		pos = |id| {
-			n = nodes.find_first(|node| node.id == id) ?? { id, title: id, depth: 0 }
+			n = nodes.find_first(|node| node.id == id) ?? { id, title: id, depth: 0, is_init: False, is_rest: False, is_stranded: False }
 			layer = nodes.keep_if(|node| node.depth == n.depth)
 			index = layer.fold({ ordinal: 0.U64, seen: False }, |m, node| if m.seen { m } else if node.id == id { { ..m, seen: True } } else { { ..m, ordinal: m.ordinal + 1 } }).ordinal
-			{ x: 40 + n.depth.min(max_depth) * 520 // max_depth, y: 20 + (index + 1) * 220 // (layer.len() + 1) }
+			{ x: 56 + n.depth.min(max_depth) * 488 // max_depth, y: 26 + (index + 1) * 228 // (layer.len() + 1) }
 		}
 		arcs = edges.map(|edge| {
-			a = pos(Decode.text(edge, "from_state_id"))
-			b = pos(Decode.text(edge, "to_state_id"))
+			from_id = Decode.text(edge, "from_state_id")
+			to_id = Decode.text(edge, "to_state_id")
+			a = pos(from_id)
+			b = pos(to_id)
 			event_name = Decode.text(edge, "event_name")
-			style = if Decode.text(edge, "on_counterexample") == "1" { "stroke=\"var(--bad)\" stroke-width=\"2\"" } else { "stroke=\"var(--muted)\" stroke-dasharray=\"3 3\"" }
-			x = (a.x + b.x) // 2
-			y = (a.y + b.y) // 2
+			on_ce = Decode.text(edge, "on_counterexample") == "1"
+			stroke = if on_ce { "var(--bad)" } else { "var(--muted)" }
+			sw = if on_ce { "2" } else { "1.2" }
+			marker_end = if on_ce { "url(#model-arr-ce)" } else { "url(#model-arr)" }
+			(shape, mx, my) = if from_id == to_id {
+				lx = a.x.to_f64()
+				ly = a.y.to_f64()
+				("<path d=\"M ${Draw.px(lx - 10)} ${Draw.px(ly - 11)} C ${Draw.px(lx - 18)} ${Draw.px(ly - 34)} ${Draw.px(lx + 18)} ${Draw.px(ly - 34)} ${Draw.px(lx + 10)} ${Draw.px(ly - 11)}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${sw}\" marker-end=\"${marker_end}\"/>", a.x, a.y.max(24) - 24)
+			} else if a.x >= b.x {
+				cx = (a.x + b.x) // 2
+				cy = ((a.y + b.y) // 2 + 28).min(266)
+				("<path d=\"M ${a.x.to_str()} ${a.y.to_str()} Q ${cx.to_str()} ${cy.to_str()} ${b.x.to_str()} ${b.y.to_str()}\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"${sw}\" stroke-dasharray=\"4 2\" marker-end=\"${marker_end}\"/>", cx, (a.y + b.y + cy * 2) // 4)
+			} else {
+				("<line x1=\"${a.x.to_str()}\" y1=\"${a.y.to_str()}\" x2=\"${b.x.to_str()}\" y2=\"${b.y.to_str()}\" stroke=\"${stroke}\" stroke-width=\"${sw}\" marker-end=\"${marker_end}\"/>", (a.x + b.x) // 2, (a.y + b.y) // 2)
+			}
 			{
-				shape: "<line x1=\"${a.x.to_str()}\" y1=\"${a.y.to_str()}\" x2=\"${b.x.to_str()}\" y2=\"${b.y.to_str()}\" ${style}/><circle cx=\"${x.to_str()}\" cy=\"${y.to_str()}\" r=\"3\" fill=\"var(--muted)\"/>",
+				shape,
 				hit: {
-					x: x * 10000 // 600, y: y * 10000 // 260, half_x: 220, half_y: 270, id: event_name,
-					label: "${Decode.text(edge, "from_label")} → ${Decode.text(edge, "to_label")} · ${event_name}",
+					x: mx * 10000 // 600, y: my * 10000 // svg_h, half_x: 240, half_y: 260, id: event_name,
+					label: "${Decode.text(edge, "from_label")} → ${Decode.text(edge, "to_label")} via ${event_name} (${Decode.text(edge, "transition_count")}×)",
 				},
 			}
 		})
-		dots = nodes.map(|n| {
+		node_elems = nodes.map(|n| {
 			p = pos(n.id)
-			"<circle cx=\"${p.x.to_str()}\" cy=\"${p.y.to_str()}\" r=\"5\" fill=\"var(--c0)\"><title>${Fmt.xml(n.title)}</title></circle>"
+			lbl = Fmt.clip(n.title, 12)
+			w = (lbl.to_utf8().len() * 6 + 14).max(34).min(88)
+			rx = p.x.to_f64() - w.to_f64() / 2
+			ry = p.y.to_f64() - 11
+			(fill, stroke) = if n.is_stranded {
+				("var(--warn-bg)", "var(--warnc)")
+			} else if n.is_rest {
+				("var(--ok-bg)", "var(--ok)")
+			} else if n.is_init {
+				("var(--info-bg)", "var(--c0)")
+			} else {
+				("var(--panel)", "var(--line)")
+			}
+			"<g><rect x=\"${Draw.px(rx)}\" y=\"${Draw.px(ry)}\" width=\"${w.to_str()}\" height=\"22\" rx=\"6\" fill=\"${fill}\" stroke=\"${stroke}\" stroke-width=\"1.4\"/><text x=\"${p.x.to_str()}\" y=\"${(p.y + 4).to_str()}\" text-anchor=\"middle\" font-size=\"10\" fill=\"var(--ink)\">${Fmt.xml(lbl)}</text><title>${Fmt.xml(n.title)}</title></g>"
 		})
+		defs = "<defs><marker id=\"model-arr\" viewBox=\"0 0 10 10\" refX=\"18\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"var(--muted)\"/></marker><marker id=\"model-arr-ce\" viewBox=\"0 0 10 10\" refX=\"18\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"var(--bad)\"/></marker></defs>"
 		{
-			svg: "<svg class=\"suite-svg\" viewBox=\"0 0 600 260\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"State-transition graph\">${Str.join_with(arcs.map(|a| a.shape), "")}${Str.join_with(dots, "")}</svg>",
+			svg: "<svg class=\"suite-svg\" viewBox=\"0 0 600 ${svg_h.to_str()}\" role=\"img\" aria-label=\"State-transition graph\">${defs}${Str.join_with(arcs.map(|a| a.shape), "")}${Str.join_with(node_elems, "")}</svg>",
 			hits: arcs.map(|a| a.hit),
 		}
 	}

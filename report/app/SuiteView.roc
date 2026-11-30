@@ -71,17 +71,92 @@ SuiteView := [].{
 		)
 	}
 
-	micro : List(F64) -> Str
-	micro = |ys| {
+	micro_for : Decode.Slice, Decode.Row -> Str
+	micro_for = |data, target| {
+		id = Decode.text(target, "target_id")
+		kind = Decode.text(target, "kind")
+		status_ = Decode.text(target, "status")
+		stroke = if ["finding", "error"].contains(status_) {
+			"var(--bad)"
+		} else if ["inconclusive"].contains(status_) {
+			"var(--warnc)"
+		} else {
+			"var(--ok)"
+		}
+		if kind == "solve" {
+			rows = Decode.rows(data, "solve_points").keep_if(|r| Decode.text(r, "target_id") == id)
+			best = rows.fold({ hi_pct: 0.F64, hi_c: 0.F64 }, |acc, r| {
+				c = Decode.number(r, "conflicts") ?? 0
+				b = Decode.number(r, "conflict_budget") ?? 0
+				pct = if b > 0 { (c / b).min(1) } else { 0 }
+				if pct >= acc.hi_pct { { hi_pct: pct, hi_c: c } } else { acc }
+			})
+			if rows.is_empty() {
+				return ""
+			}
+			fill_w = (best.hi_pct * 110).max(3).min(110)
+			bar_col = if best.hi_pct >= 1 { "var(--bad)" } else if best.hi_pct >= 0.75 { "var(--warnc)" } else { stroke }
+			lbl = if best.hi_pct > 0 { "${Fmt.fixed(best.hi_pct * 100, 0)}% of limit" } else { "${Fmt.compact(best.hi_c)} conflicts" }
+			return "<svg class=\"suite-micro\" viewBox=\"0 0 120 28\" role=\"img\" aria-label=\"Solver effort ${Fmt.xml(lbl)}\"><rect x=\"2\" y=\"6\" width=\"110\" height=\"6\" rx=\"3\" fill=\"var(--sel)\"/><rect x=\"2\" y=\"6\" width=\"${Fmt.fixed(fill_w, 1)}\" height=\"6\" rx=\"3\" fill=\"${bar_col}\"/><text x=\"2\" y=\"24\" fill=\"var(--muted)\" font-size=\"9.5\">${Fmt.xml(lbl)}</text></svg>"
+		}
+		if kind == "model_explore" {
+			rows = Decode.rows(data, "model_points").keep_if(|r| Decode.text(r, "target_id") == id)
+			ys = rows.fold([], |acc, r| match Decode.number(r, "new_states") { Ok(n) => acc.append(n), Err(_) => acc })
+			if ys.is_empty() {
+				return ""
+			}
+			hi = ys.fold(1.F64, |m, y| m.max(y))
+			bw = (104 / ys.len().to_f64()).min(14).max(3)
+			gap = 108 / ys.len().to_f64()
+			bars = ys.map_with_index(|y, i| {
+				h = (22 * y / hi).max(2)
+				x = 2 + i.to_f64() * gap
+				"<rect x=\"${Fmt.fixed(x, 1)}\" y=\"${Fmt.fixed(25 - h, 1)}\" width=\"${Fmt.fixed(bw - 1, 1)}\" height=\"${Fmt.fixed(h, 1)}\" rx=\"1\" fill=\"var(--c0)\" opacity=\"0.85\"/>"
+			})
+			wall = if status_ == "passed_bounded" { "<line x1=\"113\" y1=\"2\" x2=\"113\" y2=\"26\" stroke=\"var(--warnc)\" stroke-width=\"1.5\" stroke-dasharray=\"3 2\"/>" } else { "" }
+			return "<svg class=\"suite-micro\" viewBox=\"0 0 120 28\" role=\"img\" aria-label=\"States found by depth\">${Str.join_with(bars, "")}${wall}</svg>"
+		}
+		if kind == "profile" {
+			rows = Decode.rows(data, "profile_points").keep_if(|r| Decode.text(r, "target_id") == id)
+			pts = rows.fold([], |acc, r| match (Decode.number(r, "byte_len"), Decode.number(r, "ns_median")) {
+				(Ok(bx), Ok(by)) => acc.append((bx, by))
+				_ => acc
+			})
+			if pts.is_empty() {
+				return ""
+			}
+			max_x = pts.fold(1.F64, |m, (bx, _)| m.max(bx))
+			max_y = pts.fold(1.F64, |m, (_, by)| m.max(by))
+			dots = pts.map(|(bx, by)| {
+				cx = 6 + 106 * bx / max_x
+				cy = 24 - 20 * by / max_y
+				"<circle cx=\"${Fmt.fixed(cx, 1)}\" cy=\"${Fmt.fixed(cy, 1)}\" r=\"2.2\" fill=\"var(--c0)\" opacity=\"0.8\"/>"
+			})
+			return "<svg class=\"suite-micro\" viewBox=\"0 0 120 28\" role=\"img\" aria-label=\"Profile input costs\"><line x1=\"4\" y1=\"25\" x2=\"116\" y2=\"25\" stroke=\"var(--line)\"/>${Str.join_with(dots, "")}</svg>"
+		}
+		ys = SuiteView.card_points(data, target)
+		if ys.len() == 1 {
+			v = ys.first() ?? 0
+			return "<svg class=\"suite-micro\" viewBox=\"0 0 120 28\" role=\"img\" aria-label=\"Measured value\"><rect x=\"2\" y=\"19\" width=\"110\" height=\"4\" rx=\"2\" fill=\"${stroke}\" opacity=\"0.45\"/><text x=\"2\" y=\"13\" fill=\"var(--ink)\" font-size=\"10\">${Fmt.xml(Fmt.compact(v))}</text></svg>"
+		}
+		SuiteView.micro_styled(ys, stroke)
+	}
+
+	micro_styled : List(F64), Str -> Str
+	micro_styled = |ys, stroke| {
 		max_ = ys.fold(0.F64, |hi, y| hi.max(y)).max(1)
 		denominator = ys.len().max(2) - 1
-		coords = ys.map_with_index(|y, i| "${(i * 112 // denominator).to_str()},${((28 - 24 * y / max_).round_to_u64_try() ?? 0).to_str()}")
+		coords = ys.map_with_index(|y, i| "${(2 + i * 112 // denominator).to_str()},${((25 - 21 * y / max_).round_to_u64_try() ?? 0).to_str()}")
 		if ys.len() < 2 {
 			""
 		} else {
-			"<svg class=\"suite-micro\" viewBox=\"0 0 112 32\" role=\"img\" aria-label=\"Recorded trend\"><polyline points=\"${Str.join_with(coords, " ")}\" stroke=\"var(--c0)\" fill=\"none\" stroke-width=\"2\"/></svg>"
+			area = "2,25 ${Str.join_with(coords, " ")} 114,25"
+			"<svg class=\"suite-micro\" viewBox=\"0 0 120 28\" role=\"img\" aria-label=\"Recorded trend\"><polygon points=\"${area}\" fill=\"${stroke}\" opacity=\"0.12\"/><polyline points=\"${Str.join_with(coords, " ")}\" stroke=\"${stroke}\" fill=\"none\" stroke-width=\"1.8\"/></svg>"
 		}
 	}
+
+	micro : List(F64) -> Str
+	micro = |ys| SuiteView.micro_styled(ys, "var(--c0)")
 
 	timeline_color : Str -> Str
 	timeline_color = |status_code| match status_code {
@@ -95,25 +170,25 @@ SuiteView := [].{
 
 	timeline : List(Decode.Row), Str -> Str
 	timeline = |entries, token| {
-		started = entries.keep_if(|row| !Decode.text(row, "started_ms").is_empty())
-		extent = started.fold(1.F64, |latest, row| {
-			start = Decode.number(row, "started_ms") ?? 0
-			duration = Decode.number(row, "duration_ms") ?? 0
-			latest.max(start + duration)
-		})
+		started = entries.keep_if(|row| !Decode.text(row, "started_ms").is_empty() or (Decode.number(row, "duration_ms") ?? 0) > 0)
 		if started.is_empty() { return "" }
-		segments = started.map(|row| {
-			start = Decode.number(row, "started_ms") ?? 0
-			duration = Decode.number(row, "duration_ms") ?? 0
-			x = Fmt.fixed(start / extent * 776, 2)
-			width = Fmt.fixed((duration / extent * 776).max(2), 2)
-			fill = if Decode.text(row, "trust_level") == "caveat" { "var(--warnc)" } else { SuiteView.timeline_color(Decode.text(row, "status")) }
-			label = Fmt.xml("${Decode.text(row, "name")} · ${SuiteView.status(Decode.text(row, "status"))} · ${Fmt.fixed(duration / 1000, 2)} s")
-			href = Fmt.xml(SuiteView.target_href(row, token))
-			"<a href=\"${href}\" aria-label=\"${label}\"><rect x=\"${x}\" y=\"0\" width=\"${width}\" height=\"6\" rx=\"2\" fill=\"${fill}\"><title>${label}</title></rect></a>"
+		laid = started.fold({ cursor: 0.F64, items: [] }, |acc, row| {
+			dur = (Decode.number(row, "duration_ms") ?? 0).max(1)
+			start = Decode.number(row, "started_ms") ?? acc.cursor
+			{ cursor: (start + dur).max(acc.cursor), items: acc.items.append({ row, start, dur }) }
+		})
+		extent = laid.cursor.max(1)
+		segments = laid.items.map(|item| {
+			x = Fmt.fixed(item.start / extent * 776, 2)
+			width = Fmt.fixed((item.dur / extent * 776).max(3), 2)
+			tlevel = Decode.text(item.row, "trust_level")
+			fill = if ["caveat", "degraded"].contains(tlevel) { "var(--warnc)" } else { SuiteView.timeline_color(Decode.text(item.row, "status")) }
+			label = Fmt.xml("${Decode.text(item.row, "name")} (${SuiteView.kind_name(Decode.text(item.row, "kind"))}) · ${SuiteView.status(Decode.text(item.row, "status"))} · ${Fmt.fixed(item.dur / 1000, 2)} s")
+			href = Fmt.xml(SuiteView.target_href(item.row, token))
+			"<a href=\"${href}\" aria-label=\"${label}\"><rect x=\"${x}\" y=\"0\" width=\"${width}\" height=\"6\" fill=\"${fill}\"><title>${label}</title></rect></a>"
 		})
 		label = "${Fmt.fixed(extent / 1000, 2)} s"
-		"<svg class=\"suite-svg\" viewBox=\"0 0 776 6\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Serial execution over ${label}\"><rect x=\"0\" y=\"0\" width=\"776\" height=\"6\" rx=\"2\" fill=\"var(--line)\"/>${Str.join_with(segments, "")}</svg>"
+		"<svg class=\"suite-svg\" viewBox=\"0 0 776 6\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Serial execution over ${label}\"><rect x=\"0\" y=\"0\" width=\"776\" height=\"6\" fill=\"var(--line)\"/>${Str.join_with(segments, "")}</svg>"
 	}
 
 	counts : List(Decode.Row) -> Str
@@ -223,7 +298,7 @@ SuiteView := [].{
 	check_row : Signal(ctx, Decode.Slice), Signal(ctx, Decode.Row), Signal(ctx, Str) -> Elem(ctx)
 	check_row = |data, item, token| {
 		href = item.map2(token, SuiteView.target_href)
-		spark = data.map2(item, |d, row| SuiteView.micro(SuiteView.card_points(d, row)))
+		spark = data.map2(item, SuiteView.micro_for)
 		Engine.element("a", [Engine.attr_s("href", href), Engine.class("suite-target"), Engine.test_id("suite-target")], [
 			Html.div("suite-target-identity", [
 				Html.span_s(item.map(|row| Decode.text(row, "name")), [Engine.class("suite-target-name")]),
@@ -238,20 +313,25 @@ SuiteView := [].{
 			Html.unsafe_html("span", [Engine.class("suite-micro-box")], spark),
 			Html.span_s(item.map(|row| {
 				ms = Decode.uint(row, "duration_ms")
-				if ["pending", "running"].contains(Decode.text(row, "status")) { "— ›" } else { "${Fmt.fixed(ms.to_f64() / 1000, 1)} s ›" }
+				if ["pending", "running"].contains(Decode.text(row, "status")) { "… ›" } else { "${Fmt.fixed(ms.to_f64() / 1000, 1)} s ›" }
 			}), [Engine.class("suite-duration")]),
 		])
 	}
 
 	matrix : Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
 	matrix = |inventory, token| {
-		modules = inventory.map(|rows| rows.fold([], |seen, row| {
-			name = Decode.text(row, "module_hint")
-			if name.is_empty() or seen.contains(name) { seen } else { seen.append(name) }
-		}))
+		modules = inventory.map(|rows| {
+			named = rows.fold([], |seen, row| {
+				name = Decode.text(row, "module_hint")
+				if name.is_empty() or seen.contains(name) { seen } else { seen.append(name) }
+			})
+			has_unassigned = rows.any(|r| Decode.text(r, "module_hint").is_empty())
+			if has_unassigned and !named.is_empty() { named.append("Unassigned") } else { named }
+		})
 		columns = SuiteView.filters.drop_first(1)
 		Html.div("suite-panel", [
 			Html.h2("What each module is checked with", ""),
+			Html.p("Blank cells show where a module has no check of that kind yet. Click any result to open it.", "muted"),
 			Engine.when(modules.map(|names| names.is_empty()), || Html.p("This run has no recorded module associations.", "muted"), || {
 				Html.div("suite-table-wrap", [
 					Engine.element("table", [Engine.class("suite-table")], [
@@ -259,18 +339,21 @@ SuiteView := [].{
 						Engine.element("tbody", [], [
 							Engine.each(modules, |name| name, |module_| {
 								name = module_.field(|value| value)
-								entries = inventory.lift_row().map2(name, |rows, current| rows.keep_if(|r| Decode.text(r, "module_hint") == current))
+								entries = inventory.lift_row().map2(name, |rows, current| rows.keep_if(|r| {
+									hint = Decode.text(r, "module_hint")
+									if current == "Unassigned" { hint.is_empty() } else { hint == current }
+								}))
 								Engine.element("tr", [], [
 									Engine.element("th", [Engine.attr("scope", "row")], [Engine.text_s(name)])
 								].concat(columns.map(|(kind, _)| {
 									matching = entries.map(|rows| rows.keep_if(|r| Decode.text(r, "kind").starts_with(kind)))
 									Engine.element("td", [], [
-										Engine.when(matching.map(|rows| rows.is_empty()), || Engine.text("·"), || Engine.text("")),
+										Engine.when(matching.map(|rows| rows.is_empty()), || Engine.element("span", [Engine.class("muted"), Engine.attr("aria-label", "No check")], [Engine.text("·")]), || Engine.text("")),
 										Engine.each(matching, |r| Decode.text(r, "target_id"), |target| {
 											item = target.field(|r| r)
-											Engine.element("a", [Engine.class("suite-matrix-check"), Engine.attr_s("href", item.map2(token.lift_row().lift_row(), SuiteView.target_href))], [
+											Engine.element("a", [Engine.class("suite-matrix-check"), Engine.attr_s("href", item.map2(token.lift_row().lift_row(), SuiteView.target_href)), Engine.attr_s("title", item.map(|r| SuiteView.status(Decode.text(r, "status"))))], [
+												Engine.element("span", [Engine.class_s(item.map(|r| "suite-dot ${SuiteView.tone(r)}")), Engine.attr("aria-hidden", "true")], []),
 												Engine.text_s(item.map(|r| Decode.text(r, "name"))),
-												SuiteView.badge(item),
 											])
 										}),
 									])
@@ -281,6 +364,59 @@ SuiteView := [].{
 				])
 			}),
 		])
+	}
+
+	link_label : Str -> Str
+	link_label = |kind| match kind {
+		"fuzz_to_profile" => "Fuzz input profiled"
+		"fuzz_to_bench" => "Fuzz input benchmarked"
+		"solve_to_fuzz" => "Proof example fuzzed"
+		"model_to_fuzz" => "Model witness fuzzed"
+		_ => kind.replace_each("_", " ")
+	}
+
+	resolve_link : List(Decode.Row), Str, Str -> { name : Str, href : Str }
+	resolve_link = |rows, tid, key| match rows.find_first(|t| Decode.text(t, "target_id") == tid) {
+		Ok(t) => { name: Decode.text(t, "name"), href: SuiteView.target_href(t, key) }
+		Err(_) => { name: tid, href: "" }
+	}
+
+	link_cell : Signal(ctx, { name : Str, href : Str }) -> Elem(ctx)
+	link_cell = |info| Engine.when(
+		info.map(|x| !x.href.is_empty()),
+		|| Engine.element("a", [Engine.class("suite-matrix-check"), Engine.attr_s("href", info.map(|x| x.href))], [Engine.text_s(info.map(|x| x.name))]),
+		|| Engine.text_s(info.map(|x| x.name)),
+	)
+
+	related_evidence : Signal(ctx, Decode.Slice), Signal(ctx, List(Decode.Row)), Signal(ctx, Str) -> Elem(ctx)
+	related_evidence = |data, inventory, token| {
+		links = data.map(|d| Decode.rows(d, "evidence_links"))
+		Engine.when(links.map(|ls| !ls.is_empty()), || Html.div("suite-panel suite-group", [
+			Html.h2("Related evidence between checks", ""),
+			Html.div("suite-table-wrap", [
+				Engine.element("table", [Engine.class("suite-table")], [
+					Engine.element("thead", [], [Engine.element("tr", [], [
+						Engine.element("th", [], [Engine.text("From")]),
+						Engine.element("th", [], [Engine.text("To")]),
+						Engine.element("th", [], [Engine.text("Relationship")]),
+						Engine.element("th", [], [Engine.text("Note")]),
+					])]),
+					Engine.element("tbody", [], [
+						Engine.each(links, |r| "${Decode.text(r, "from_target_id")}->${Decode.text(r, "to_target_id")}:${Decode.text(r, "link_kind")}", |entry| {
+							row = entry.field(|r| r)
+							from_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "from_target_id"), x.key))
+							to_info = { row, rows: inventory.lift_row(), key: token.lift_row() }.Engine.Signal.map(|x| SuiteView.resolve_link(x.rows, Decode.text(x.row, "to_target_id"), x.key))
+							Engine.element("tr", [], [
+								Engine.element("td", [], [SuiteView.link_cell(from_info)]),
+								Engine.element("td", [], [SuiteView.link_cell(to_info)]),
+								Engine.element("td", [], [Engine.text_s(row.map(|r| SuiteView.link_label(Decode.text(r, "link_kind"))))]),
+								Engine.element("td", [], [Engine.text_s(row.map(|r| Decode.text(r, "note")))]),
+							])
+						}),
+					]),
+				]),
+			]),
+		]), || Engine.text(""))
 	}
 
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str) -> Elem(ctx)
@@ -323,11 +459,9 @@ SuiteView := [].{
 							]),
 						]), || Engine.text(""))
 					})),
+					SuiteView.related_evidence(data.lift(), inventory, token.lift()),
 				])
 			}),
-			Engine.when(data.lift().map(|d| !Decode.rows(d, "evidence_links").is_empty()), || ReportTable.named("Related evidence", [
-				ReportTable.column("from_target_id", "From"), ReportTable.column("to_target_id", "To"), ReportTable.column("link_kind", "Evidence"), ReportTable.column("note", "Notes"),
-			], data.lift().map(|d| Decode.rows(d, "evidence_links"))), || Engine.text("")),
 
 		])
 	})

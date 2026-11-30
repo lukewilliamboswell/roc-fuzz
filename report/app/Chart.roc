@@ -50,7 +50,7 @@ Chart := [].{
 		}
 
 	color : U64 -> Str
-	color = |series| ["var(--c0)", "var(--c2)", "var(--c1)", "var(--warnc)", "var(--bad)"].get(series % 5) ?? "var(--c0)"
+	color = |series| ["var(--c0)", "var(--c2)", "var(--c1)", "var(--warnc)", "var(--bad)", "var(--ok)", "var(--muted)"].get(series % 7) ?? "var(--c0)"
 
 	marker : F64, F64, U64 -> Str
 	marker = |x, y, series| {
@@ -58,70 +58,111 @@ Chart := [].{
 		sx = Draw.px(x)
 		sy = Draw.px(y)
 		match series % 5 {
-			1 => "<rect x=\"${Draw.px(x - 4)}\" y=\"${Draw.px(y - 4)}\" width=\"8\" height=\"8\" fill=\"${fill}\"/>"
-			2 => "<path d=\"M ${sx} ${Draw.px(y - 6)} l 6 6 -6 6 -6 -6 Z\" fill=\"${fill}\"/>"
-			3 => "<path d=\"M ${sx} ${Draw.px(y - 6)} l 6 10 h -12 Z\" fill=\"${fill}\"/>"
-			4 => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"4\" fill=\"none\" stroke=\"${fill}\"/>"
-			_ => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"4\" fill=\"${fill}\"/>"
+			1 => "<rect x=\"${Draw.px(x - 4)}\" y=\"${Draw.px(y - 4)}\" width=\"8\" height=\"8\" rx=\"1.5\" fill=\"${fill}\"/>"
+			2 => "<path d=\"M ${sx} ${Draw.px(y - 5.5)} l 5.5 5.5 -5.5 5.5 -5.5 -5.5 Z\" fill=\"${fill}\"/>"
+			3 => "<path d=\"M ${sx} ${Draw.px(y - 5.5)} l 5.5 9.5 h -11 Z\" fill=\"${fill}\"/>"
+			4 => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"4.5\" fill=\"var(--panel)\" stroke=\"${fill}\" stroke-width=\"1.8\"/>"
+			_ => "<circle cx=\"${sx}\" cy=\"${sy}\" r=\"4.2\" fill=\"${fill}\"/>"
+		}
+	}
+
+	tick_text : F64, Chart.Scale -> Str
+	tick_text = |v, scale_| {
+		raw = if scale_ == Log10 { F64.pow(10, v) } else { v }
+		mag = raw.abs()
+		if mag >= 1000 {
+			Fmt.compact(raw)
+		} else if mag >= 10 or mag == 0 {
+			Fmt.fixed(raw, 0)
+		} else if mag >= 1 {
+			Fmt.fixed(raw, 1)
+		} else {
+			Fmt.fixed(raw, 2)
 		}
 	}
 
 	layout : Str, Str, Str, Chart.Scale, Chart.Style, List(Chart.Point) -> Chart.Layout
-	layout = |uid, x_label, y_label, scale_, style, points| {
+	layout = |uid, x_label, y_label, scale_, style, points| Chart.layout_ext(uid, x_label, y_label, scale_, style, points, "", Err(NoCeiling))
+
+	layout_ext : Str, Str, Str, Chart.Scale, Chart.Style, List(Chart.Point), Str, Try({ y : F64, label : Str }, [NoCeiling]) -> Chart.Layout
+	layout_ext = |uid, x_label, y_label, scale_, style, points, selected_id, ceiling| {
 		ps = points.fold([], |out, p| out.concat(Chart.scale(p, scale_)))
 		if ps.is_empty() {
 			return { svg: "<p class=\"muted\">No measurements for this view.</p>", hits: [] }
 		}
 		xs = ps.map(|p| p.x)
-		ys = ps.map(|p| p.y)
+		ceil_y = match ceiling {
+			Ok(c) => if scale_ == Log10 { if c.y > 0 { [Stats.ln(c.y) / Stats.ln(10)] } else { [] } } else { [c.y] }
+			Err(NoCeiling) => []
+		}
+		ys = ps.map(|p| p.y).concat(ceil_y)
 		x0 = Stats.min(xs)
 		x1 = Stats.max(xs)
 		y0 = if style == Bars { 0 } else { Stats.min(ys) }
 		y1 = Stats.max(ys)
-		dx = if x1 > x0 { (x1 - x0) * 0.05 } else { 1 }
-		dy = if y1 > y0 { (y1 - y0) * 0.08 } else { 1 }
+		dx = if x1 > x0 { (x1 - x0) * 0.06 } else { 1 }
+		dy = if y1 > y0 { (y1 - y0) * 0.1 } else { 1 }
 		lx = x0 - dx
 		hx = x1 + dx
 		ly = if style == Bars { 0 } else { y0 - dy }
 		hy = y1 + dy
-		x_of = |x| 72 + 494 * (x - lx) / (hx - lx)
-		y_of = |y| 180 - 164 * (y - ly) / (hy - ly)
-		label_of = |v| Fmt.fixed(if scale_ == Log10 { F64.pow(10, v) } else { v }, if scale_ == Log10 or ((v < 3) and (v > -3)) { 2 } else { 0 })
+		x_of = |x| 74 + 496 * (x - lx) / (hx - lx)
+		y_of = |y| 182 - 164 * (y - ly) / (hy - ly)
 		xt = Chart.ticks(lx, hx).map(|v| {
 			x = Draw.px(x_of(v))
-			"<path class=\"grid\" d=\"M ${x} 16 V 180\"/><text x=\"${x}\" y=\"197\" text-anchor=\"middle\">${label_of(v)}</text>"
+			"<path class=\"grid\" d=\"M ${x} 18 V 182\"/><text x=\"${x}\" y=\"198\" text-anchor=\"middle\">${Chart.tick_text(v, scale_)}</text>"
 		})
 		yt = Chart.ticks(ly, hy).map(|v| {
 			y = Draw.px(y_of(v))
-			"<path class=\"grid\" d=\"M 72 ${y} H 566\"/><text x=\"65\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${label_of(v)}</text>"
+			"<path class=\"grid\" d=\"M 74 ${y} H 570\"/><text x=\"67\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${Chart.tick_text(v, scale_)}</text>"
 		})
 		width = (120 / xs.len().to_f64()).min(18).max(3)
 		marks = ps.map(|p| {
 			x = x_of(p.x)
 			y = y_of(p.y)
-			if style == Bars {
-				"<rect x=\"${Draw.px(x - width / 2)}\" y=\"${Draw.px(y)}\" width=\"${Draw.px(width)}\" height=\"${Draw.px(180 - y)}\" fill=\"${Chart.color(p.series)}\"/>"
+			ring = if !selected_id.is_empty() and p.id == selected_id {
+				"<circle cx=\"${Draw.px(x)}\" cy=\"${Draw.px(y)}\" r=\"8.5\" fill=\"none\" stroke=\"var(--ink)\" stroke-width=\"1.6\" stroke-dasharray=\"3 2\"/>"
+			} else {
+				""
+			}
+			base = if style == Bars {
+				"<rect x=\"${Draw.px(x - width / 2)}\" y=\"${Draw.px(y)}\" width=\"${Draw.px(width)}\" height=\"${Draw.px(182 - y)}\" rx=\"2\" fill=\"${Chart.color(p.series)}\"/>"
 			} else {
 				Chart.marker(x, y, p.series)
 			}
+			"${ring}${base}"
 		})
 		lines = if style == Lines {
-			[0, 1, 2, 3, 4].map(|series| {
+			[0, 1, 2, 3, 4, 5].map(|series| {
 				coords = Str.join_with(ps.keep_if(|p| p.series == series).map(|p| "${Draw.px(x_of(p.x))},${Draw.px(y_of(p.y))}"), " ")
-				dash = if series == 0 { "" } else { " stroke-dasharray=\"6 3\"" }
-				"<polyline points=\"${coords}\" fill=\"none\" stroke=\"${Chart.color(series)}\" stroke-width=\"1.6\"${dash}/>"
+				if coords.is_empty() {
+					""
+				} else {
+					dash = if series == 0 or series == 4 { "" } else { " stroke-dasharray=\"6 3\"" }
+					"<polyline points=\"${coords}\" fill=\"none\" stroke=\"${Chart.color(series)}\" stroke-width=\"1.7\"${dash}/>"
+				}
 			})
 		} else {
 			[]
 		}
+		ceil_svg = match ceiling {
+			Ok(c) => match ceil_y.first() {
+				Ok(cy_val) => {
+					cy = y_of(cy_val)
+					"<line x1=\"74\" y1=\"${Draw.px(cy)}\" x2=\"570\" y2=\"${Draw.px(cy)}\" stroke=\"var(--bad)\" stroke-width=\"1.3\" stroke-dasharray=\"5 3\"/><text x=\"568\" y=\"${Draw.px((cy - 5).max(14))}\" text-anchor=\"end\" fill=\"var(--bad)\">${Fmt.xml(c.label)}</text>"
+				}
+				Err(_) => ""
+			}
+			Err(NoCeiling) => ""
+		}
 		clip = "plot-${Fmt.xml(uid)}"
-		mode = if scale_ == Log10 { " (log)" } else { "" }
-		svg = "<svg class=\"suite-svg scatter-svg\" role=\"img\" aria-label=\"${Fmt.xml(y_label)}\" viewBox=\"0 0 600 230\" preserveAspectRatio=\"none\"><defs><clipPath id=\"${clip}\"><rect x=\"72\" y=\"16\" width=\"494\" height=\"164\"/></clipPath></defs>${Str.join_with(xt, "")}${Str.join_with(yt, "")}<g clip-path=\"url(#${clip})\">${Str.join_with(lines, "")}${Str.join_with(marks, "")}</g><text x=\"319\" y=\"218\" text-anchor=\"middle\">${Fmt.xml(x_label)}${mode}</text></svg>"
+		mode = if scale_ == Log10 { " (log scale)" } else { "" }
+		svg = "<svg class=\"suite-svg scatter-svg\" role=\"img\" aria-label=\"${Fmt.xml(y_label)}\" viewBox=\"0 0 600 230\"><defs><clipPath id=\"${clip}\"><rect x=\"74\" y=\"18\" width=\"496\" height=\"164\"/></clipPath></defs>${Str.join_with(xt, "")}${Str.join_with(yt, "")}<line x1=\"74\" y1=\"182\" x2=\"570\" y2=\"182\" stroke=\"var(--line)\"/><g clip-path=\"url(#${clip})\">${Str.join_with(lines, "")}${ceil_svg}${Str.join_with(marks, "")}</g><text x=\"322\" y=\"218\" text-anchor=\"middle\" fill=\"var(--muted)\">${Fmt.xml(x_label)}${mode}</text><text x=\"16\" y=\"100\" text-anchor=\"middle\" fill=\"var(--muted)\" transform=\"rotate(-90 16 100)\">${Fmt.xml(y_label)}</text></svg>"
 		hits = ps.map(|p| {
 			x = (x_of(p.x) * 10000 / 600).round_to_u64_try() ?? 0
 			y = (y_of(p.y) * 10000 / 230).round_to_u64_try() ?? 0
-			half_y = if style == Bars { (180 * 10000 // 230 - y) // 2 } else { 350 }
-			{ x, y: if style == Bars { y + half_y } else { y }, half_x: 250, half_y, id: p.id, label: p.label }
+			half_y = if style == Bars { (182 * 10000 // 230 - y) // 2 } else { 420 }
+			{ x, y: if style == Bars { y + half_y } else { y }, half_x: 320, half_y, id: p.id, label: p.label }
 		})
 		{ svg, hits }
 	}
@@ -143,18 +184,32 @@ Chart := [].{
 	view : Str, Str, Signal(ctx, Chart.Layout), (Str -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 	view = |uid, label, geometry, pick| Engine.derive(geometry, |laid_out|
-		Engine.state("", |hover| Html.div("suite-chart", [
+		Engine.state(Err(Outside), |hover| Html.div("suite-chart", [
 			Html.h3(label, ""),
 			Html.div_attrs(
 				[
+					Engine.class("suite-chart-stage"),
 					Html.zone(uid),
-					Html.on_pointer_move_paced(hover.set_value_by(laid_out.lift(), |_, l, pointer| (Chart.at(l, pointer).map_ok(|h| h.label)) ?? "")),
+					Html.on_pointer_move_paced(hover.set_value_by(laid_out.lift(), |_, l, pointer| Chart.at(l, pointer))),
 					Html.on_pointer_down(Engine.handle_by(laid_out.lift(), |l, pointer| match Chart.at(l, pointer) { Ok(h) => if h.id.is_empty() { [] } else { pick(h.id) }, Err(_) => [] })),
-					Engine.on("pointerleave", hover.update(|_| "")),
+					Engine.on("pointerleave", hover.update(|_| Err(Outside))),
 				],
-				[Html.unsafe_html("div", [], laid_out.lift().map(|l| l.svg))],
+				[
+					Html.unsafe_html("div", [], laid_out.lift().map(|l| l.svg)),
+					Html.div_attrs(
+						[
+							Engine.class("suite-hover-pin"),
+							Engine.attr("aria-hidden", "true"),
+							Engine.attr_s("style", hover.signal().map(|h| match h {
+								Ok(hit) => "display:block;left:${Fmt.fixed(hit.x.to_f64() / 100, 2)}%;top:${Fmt.fixed(hit.y.to_f64() / 100, 2)}%"
+								Err(Outside) => "display:none"
+							})),
+						],
+						[],
+					),
+				],
 			),
-			Html.p_s(hover.signal(), [Engine.class("suite-tooltip muted"), Engine.attr("aria-hidden", "true")]),
+			Html.p_s(hover.signal().map(|h| match h { Ok(hit) => hit.label, Err(Outside) => "" }), [Engine.class("suite-tooltip muted"), Engine.attr("aria-hidden", "true")]),
 		])),
 	)
 

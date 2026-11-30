@@ -132,32 +132,41 @@ BenchPlots := [].{
 		}
 		(lx, hx) = BenchPlots.extent(positions)
 		(ly, hy) = BenchPlots.extent(measures.map(|(_, y)| y))
-		x_of = |x| 66 + 500 * (x - lx) / (hx - lx)
+		x_of = |x| 74 + 492 * (x - lx) / (hx - lx)
 		y_of = |y| 213 - 194 * (y - ly) / (hy - ly)
-		tick = |value| Fmt.compact(if mode == Log10 { F64.pow(10, value) } else { value })
+		y_tick_text = |value| {
+			raw = if mode == Log10 { F64.pow(10, value) } else { value }
+			if mode == NormalizedPerX {
+				Fmt.compact(raw)
+			} else {
+				Fmt.metric_value(raw, metric)
+			}
+		}
+		x_tick_text = |value| Fmt.compact(if mode == Log10 or mode == NormalizedPerX { F64.pow(10, value) } else { value })
 		x_marks = if mode == NormalizedPerX {
-			Set.from_list(positions).to_list().sort_with(number_order).take_first(8)
+			sorted_xs = Set.from_list(positions).to_list().sort_with(number_order)
+			stride_sample(sorted_xs, 8)
 		} else {
 			Chart.ticks(lx, hx)
 		}
 		x_ticks = x_marks.map(|v| {
 			x = Draw.px(x_of(v))
-			label = if mode == NormalizedPerX { Fmt.compact(F64.pow(10, v)) } else { tick(v) }
-			"<path class=\"grid\" d=\"M ${x} 19 V 213\"/><text x=\"${x}\" y=\"231\" text-anchor=\"middle\">${label}</text>"
+			"<path class=\"grid\" d=\"M ${x} 19 V 213\"/><text x=\"${x}\" y=\"231\" text-anchor=\"middle\">${x_tick_text(v)}</text>"
 		})
 		y_ticks = Chart.ticks(ly, hy).map(
 			|v| {
 				y = Draw.px(y_of(v))
-				"<path class=\"grid\" d=\"M 66 ${y} H 566\"/><text x=\"59\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${tick(v)}</text>"
+				"<path class=\"grid\" d=\"M 74 ${y} H 566\"/><text x=\"67\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${Fmt.xml(y_tick_text(v))}</text>"
 			},
 		)
 		first = cases.find_first(|r| r.x > 0 and Decode.text(r.row, "in_fit") == "1" and Decode.text(r.row, "at_floor") != "1" and Decode.uint(r.row, "probe_seq") == 0 and (Decode.number(r.metric, "median") ?? 0) > 0)
 		anchor = first.map_ok(|r| (r.x, Decode.number(r.metric, "median") ?? 0))
 		boundary = |x, y| tupled(mode, x, y).map(|(px, py)| (x_of(px), y_of(py)))
+		declared_max = Decode.text(fit, "max_growth_declared")
 		allowed_region = match anchor {
 			Ok((ax, ay)) => cases.fold(
 				[],
-				|ps, r| match BenchPlots.ceiling(Decode.text(fit, "max_growth_declared"), ax, ay, r.x) {
+				|ps, r| match BenchPlots.ceiling(declared_max, ax, ay, r.x) {
 					Ok(maximum) => ps.concat(boundary(r.x, maximum))
 					Err(_) => ps
 				},
@@ -178,8 +187,14 @@ BenchPlots := [].{
 		confidence = powers("power_low").concat(powers("power_high").rev())
 		corridor = if allowed_region.len() > 1 {
 			(start, _) = allowed_region.first() ?? (0, 0)
-			(end, _) = allowed_region.last() ?? (0, 0)
-			"<polygon points=\"${coords(allowed_region.concat([(end, 213), (start, 213)]))}\" fill=\"var(--c2)\" opacity=\"0.11\"/><polyline points=\"${coords(allowed_region)}\" fill=\"none\" stroke=\"var(--c2)\" stroke-dasharray=\"5 3\"/>"
+			(end_x, end_y) = allowed_region.last() ?? (0, 0)
+			clamped_y = end_y.max(30).min(206)
+			label_svg = if declared_max.is_empty() {
+				""
+			} else {
+				"<text x=\"${Draw.px((end_x - 4).min(562))}\" y=\"${Draw.px(clamped_y - 5)}\" text-anchor=\"end\" fill=\"var(--c2)\" font-size=\"10\">Max: ${Fmt.xml(declared_max)}</text>"
+			}
+			"<polygon points=\"${coords(allowed_region.concat([(end_x, 213), (start, 213)]))}\" fill=\"var(--c2)\" opacity=\"0.11\"/><polyline points=\"${coords(allowed_region)}\" fill=\"none\" stroke=\"var(--c2)\" stroke-dasharray=\"5 3\"/>${label_svg}"
 		} else {
 			""
 		}
@@ -191,14 +206,18 @@ BenchPlots := [].{
 		floor_marks = cases.keep_if(|r| Decode.text(r.row, "at_floor") == "1").fold([], |ps, r| ps.concat(boundary(r.x, Decode.number(r.metric, "median") ?? 0)))
 		floor = if floor_marks.is_empty() {
 			""
+		} else if mode == NormalizedPerX {
+			right = Stats.max(floor_marks.map(|(x, _)| x)).max(74).min(566)
+			w = (right - 74 + 6).min(492)
+			"<rect x=\"74\" y=\"19\" width=\"${Draw.px(w)}\" height=\"194\" fill=\"url(#bench-scaling-floor)\"/>"
 		} else {
 			top = Stats.min(floor_marks.map(|(_, y)| y)).max(19).min(213)
-			"<rect x=\"66\" y=\"${Draw.px(top)}\" width=\"500\" height=\"${Draw.px(213 - top)}\" fill=\"url(#bench-scaling-floor)\"/>"
+			"<rect x=\"74\" y=\"${Draw.px(top)}\" width=\"492\" height=\"${Draw.px(213 - top)}\" fill=\"url(#bench-scaling-floor)\"/>"
 		}
 		guides = if mode == Log10 {
 			match anchor {
-				Ok((a, b)) => ["Linear", "NLogN", "Quadratic"].map(
-					|p| {
+				Ok((a, b)) => [("Linear", "O(n)"), ("NLogN", "O(n log n)"), ("Quadratic", "O(n²)")].map(
+					|(p, tag)| {
 						ps = cases.fold(
 							[],
 							|rs, r| if r.x >= a {
@@ -207,7 +226,15 @@ BenchPlots := [].{
 								rs
 							},
 						)
-						"<polyline points=\"${coords(ps)}\" fill=\"none\" stroke=\"var(--muted)\" opacity=\"0.45\" stroke-dasharray=\"3 4\"/>"
+						tag_svg = match ps.last() {
+							Ok((gx, gy)) => if gy >= 22 and gy <= 210 {
+								"<text x=\"${Draw.px((gx - 4).min(562))}\" y=\"${Draw.px(gy - 4)}\" text-anchor=\"end\" fill=\"var(--muted)\" font-size=\"9.5\">${tag}</text>"
+							} else {
+								""
+							}
+							Err(_) => ""
+						}
+						"<polyline points=\"${coords(ps)}\" fill=\"none\" stroke=\"var(--muted)\" opacity=\"0.45\" stroke-dasharray=\"3 4\"/>${tag_svg}"
 					},
 				)
 				Err(_) => []
@@ -216,8 +243,8 @@ BenchPlots := [].{
 			[]
 		}
 		cliff_at = Decode.number(fit, "step_to").map_ok(|size| tupled(mode, size, 1).first().map_ok(|(x, _)| x_of(x)) ?? 0) ?? 0
-		cliff = if cliff_at > 66 and cliff_at < 566 {
-			"<path d=\"M ${Draw.px(cliff_at)} 19 V 213\" stroke=\"var(--warnc)\" stroke-dasharray=\"4 3\"/>"
+		cliff = if cliff_at > 74 and cliff_at < 566 {
+			"<path d=\"M ${Draw.px(cliff_at)} 19 V 213\" stroke=\"var(--warnc)\" stroke-dasharray=\"4 3\"/><text x=\"${Draw.px((cliff_at + 4).min(520))}\" y=\"30\" fill=\"var(--warnc)\" font-size=\"10\">Step up</text>"
 		} else {
 			""
 		}
@@ -233,8 +260,11 @@ BenchPlots := [].{
 		}
 		marks = cases.fold([], |rs, r| rs.concat(BenchPlots.case_mark(r, metric, boundary, selected)))
 		axis = Decode.text((cases.first().map_ok(|r| r.row)) ?? [], "axis_name")
-		pre = "<defs><clipPath id=\"bench-scaling-clip\"><rect x=\"66\" y=\"19\" width=\"500\" height=\"194\"/></clipPath><pattern id=\"bench-scaling-floor\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\"><path d=\"M 0 5 L 5 0\" stroke=\"var(--muted)\" opacity=\"0.3\"/></pattern></defs>"
-		drawn = "${pre}${Str.join_with(x_ticks.concat(y_ticks), "")}<g clip-path=\"url(#bench-scaling-clip)\">${floor}${band}${corridor}${Str.join_with(guides, "")}${cliff}${line}${Str.join_with(marks.map(|m| m.svg), "")}</g><text x=\"316\" y=\"254\" text-anchor=\"middle\">${
+		y_title = "${metric.replace_each("_", " ")}${if mode == NormalizedPerX { " / unit" } else { "" }}"
+		pre = "<defs><clipPath id=\"bench-scaling-clip\"><rect x=\"74\" y=\"19\" width=\"492\" height=\"194\"/></clipPath><pattern id=\"bench-scaling-floor\" width=\"5\" height=\"5\" patternUnits=\"userSpaceOnUse\"><path d=\"M 0 5 L 5 0\" stroke=\"var(--muted)\" opacity=\"0.3\"/></pattern></defs>"
+		frame = "<path d=\"M 74 19 V 213 H 566\" fill=\"none\" stroke=\"var(--line)\"/>"
+		y_axis_lbl = "<text x=\"14\" y=\"116\" text-anchor=\"middle\" transform=\"rotate(-90 14 116)\" font-size=\"10.5\">${Fmt.xml(y_title)}</text>"
+		drawn = "${pre}${Str.join_with(x_ticks.concat(y_ticks), "")}${frame}<g clip-path=\"url(#bench-scaling-clip)\">${floor}${band}${corridor}${Str.join_with(guides, "")}${cliff}${line}${Str.join_with(marks.map(|m| m.svg), "")}</g>${y_axis_lbl}<text x=\"320\" y=\"254\" text-anchor=\"middle\">${
 			Fmt.xml(
 				if axis.is_empty() {
 					"Size"
@@ -296,19 +326,18 @@ BenchPlots := [].{
 				label = if !failed.is_empty() {
 					"${name} · ${failed}"
 				} else {
-					ci = if Decode.text(c.metric, "ci_low").is_empty() {
-						""
-					} else {
-						" · 95% CI ${Decode.text(c.metric, "ci_low")}–${Decode.text(c.metric, "ci_high")}"
+					ci = match (Decode.number(c.metric, "ci_low"), Decode.number(c.metric, "ci_high")) {
+						(Ok(lo), Ok(hi)) => " · 95% CI ${Fmt.metric_value(lo, metric)} to ${Fmt.metric_value(hi, metric)}"
+						_ => ""
 					}
 					per = if c.x > 0 {
-						" · ${Fmt.fixed(cost / c.x, 2)} per unit"
+						" · ${Fmt.metric_value(cost / c.x, metric)} per unit"
 					} else {
 						""
 					}
 					faults = Decode.text(c.row, "minor_page_faults")
-					"${name} · ${metric} ${Fmt.fixed(cost, 2)}${per}${ci} · ${Decode.text(c.row, "runs")} runs${
-						if faults.is_empty() {
+					"${name} · ${metric.replace_each("_", " ")} ${Fmt.metric_value(cost, metric)}${per}${ci} · ${Decode.text(c.row, "runs")} runs${
+						if faults.is_empty() or faults == "0" {
 							""
 						} else {
 							" · ${faults} minor faults"
@@ -320,7 +349,7 @@ BenchPlots := [].{
 						|(sx, sy)| {
 							jitter = ((i % 9).to_f64() - 4) * 1.7
 							y_ = sy.max(20).min(212)
-							{ svg: "<circle cx=\"${Draw.px(sx + jitter)}\" cy=\"${Draw.px(y_)}\" r=\"2.3\" fill=\"var(--panel)\" stroke=\"var(--c1)\"/>", hit: hit(case_id, "Seed ${v.seed} · ${metric} ${Fmt.fixed(v.median, 2)}", sx + jitter, y_, 600, 266, 70, 100) }
+							{ svg: "<circle cx=\"${Draw.px(sx + jitter)}\" cy=\"${Draw.px(y_)}\" r=\"2.3\" fill=\"var(--panel)\" stroke=\"var(--c1)\"/>", hit: hit(case_id, "Seed ${v.seed} · ${metric.replace_each("_", " ")} ${Fmt.metric_value(v.median, metric)}", sx + jitter, y_, 600, 266, 70, 100) }
 						},
 					),
 				).fold([], |all, markers| all.concat(markers))
@@ -388,7 +417,7 @@ BenchPlots := [].{
 		y_vals = ys.take_first(20)
 		dx = (500 / x_vals.len().to_f64()).min(100)
 		dy = 28.F64
-		height = 72 + 28 * y_vals.len()
+		height = 96 + 28 * y_vals.len()
 		x_labels = x_vals.map_with_index(|value, i| "<text x=\"${Draw.px(82 + (i.to_f64() + 0.5) * dx)}\" y=\"38\" text-anchor=\"middle\">${Fmt.xml(value)}</text>")
 		rows = y_vals.map_with_index(
 			|yv, yi| {
@@ -407,8 +436,11 @@ BenchPlots := [].{
 						}
 						failed = !Decode.text(row.c.row, "failed_reason").is_empty()
 						halo = Decode.text(row.c.metric, "bimodal") == "1"
+						is_selected = !row.id.is_empty() and row.id == selected
+						border = if is_selected { " stroke=\"var(--ink)\" stroke-width=\"2\"" } else { "" }
+						text_fill = if opacity >= 0.48 { "#ffffff" } else { "var(--ink)" }
 						pip = if failed or halo {
-							"<circle cx=\"${Draw.px(x + dx - 5)}\" cy=\"${Draw.px(y + 4)}\" r=\"2.4\" fill=\"var(--${
+							"<circle cx=\"${Draw.px(x + dx - 6)}\" cy=\"${Draw.px(y + 5)}\" r=\"2.6\" fill=\"var(--${
 								if failed {
 									"bad"
 								} else {
@@ -421,15 +453,15 @@ BenchPlots := [].{
 						value = if failed {
 							"×"
 						} else if row.rate > 0 {
-							Fmt.fixed(row.rate, 2)
+							Fmt.compact(row.rate)
 						} else {
 							"—"
 						}
 						{
-							svg: "<rect x=\"${Draw.px(x)}\" y=\"${Draw.px(y)}\" width=\"${Draw.px(dx - 2)}\" height=\"26\" fill=\"var(--c0)\" opacity=\"${Fmt.fixed(opacity, 2)}\"/><text x=\"${Draw.px(x + dx / 2)}\" y=\"${Draw.px(y + 16)}\" text-anchor=\"middle\">${value}</text>${pip}",
+							svg: "<rect x=\"${Draw.px(x)}\" y=\"${Draw.px(y)}\" width=\"${Draw.px(dx - 2)}\" height=\"26\" rx=\"3\" fill=\"var(--c0)\" opacity=\"${Fmt.fixed(opacity, 2)}\"${border}/><text x=\"${Draw.px(x + dx / 2)}\" y=\"${Draw.px(y + 16)}\" text-anchor=\"middle\" fill=\"${text_fill}\">${value}</text>${pip}",
 							hit: hit(
 								row.id,
-								"${x_name} ${xv} · ${y_name} ${yv} · ${metric}/size ${value}${
+								"${x_name} ${xv} · ${y_name} ${yv} · ${metric.replace_each("_", " ")}/unit ${value}${
 									if options.len() > 1 {
 										" · ${options.len().to_str()} cases share this cell"
 									} else {
@@ -446,11 +478,14 @@ BenchPlots := [].{
 						}
 					},
 				)
-				row_label = { svg: "<text x=\"74\" y=\"${Draw.px(y + 16)}\" text-anchor=\"end\">${Fmt.xml(yv)}</text>", hit: hit("@${yv}", "${y_name} = ${yv} · filter scaling", 39, y + 13, 600, height, 600, 130000 // height) }
+				row_label = { svg: "<text x=\"74\" y=\"${Draw.px(y + 16)}\" text-anchor=\"end\">${Fmt.xml(yv)}</text>", hit: hit("@${yv}", "${y_name} = ${yv}", 39, y + 13, 600, height, 600, 130000 // height) }
 				[row_label].concat(marks)
 			},
 		).fold([], |all, row| all.concat(row))
-		{ svg: svg(600, height, "Measured parameter combinations", "<text x=\"82\" y=\"19\">${Fmt.xml(x_name)}</text><text x=\"5\" y=\"38\">${Fmt.xml(y_name)}</text>${Str.join_with(x_labels, "")}${Str.join_with(rows.map(|r| r.svg), "")}"), hits: rows.map(|r| r.hit) }
+		ly_leg = (56 + 28 * y_vals.len()).to_f64()
+		swatches = [0.18, 0.36, 0.55, 0.74, 0.93].map_with_index(|op, i| "<rect x=\"${Draw.px(116 + i.to_f64() * 14)}\" y=\"${Draw.px(ly_leg)}\" width=\"12\" height=\"10\" rx=\"2\" fill=\"var(--c0)\" opacity=\"${Fmt.fixed(op, 2)}\"/>")
+		legend = "<text x=\"82\" y=\"${Draw.px(ly_leg + 9)}\" font-size=\"10\" fill=\"var(--muted)\">Lower</text>${Str.join_with(swatches, "")}<text x=\"190\" y=\"${Draw.px(ly_leg + 9)}\" font-size=\"10\" fill=\"var(--muted)\">Higher cost/unit</text>"
+		{ svg: svg(600, height, "Measured parameter combinations", "<text x=\"${Draw.px(82 + x_vals.len().to_f64() * dx / 2)}\" y=\"18\" text-anchor=\"middle\" font-weight=\"600\">${Fmt.xml(x_name)}</text><text x=\"74\" y=\"24\" text-anchor=\"end\" font-weight=\"600\">${Fmt.xml(y_name)}</text>${Str.join_with(x_labels, "")}${Str.join_with(rows.map(|r| r.svg), "")}${legend}"), hits: rows.map(|r| r.hit) }
 	}
 
 	function_rows : Decode.Slice, Str -> List(Decode.Row)
@@ -488,17 +523,15 @@ BenchPlots := [].{
 		if fns.is_empty() or cases.is_empty() or by_trace.len() == 0 {
 			return empty("No function shares by case were recorded for this series.")
 		}
-		low = case_size(cases.first() ?? [])
-		high = case_size(cases.last() ?? [])
 		x_at = |i| {
-			if high > low {
-				size = case_size(cases.get(i) ?? [])
-				85 + (size - low) * 473 / (high - low)
+			if cases.len() > 1 {
+				85 + i.to_f64() * 473 / (cases.len() - 1).to_f64()
 			} else {
-				72 + (i.to_f64() + 0.5) * 500 / cases.len().to_f64()
+				320.F64
 			}
 		}
 		y_at = |v| 192 - 169 * v
+		svg_h = 264.U64
 		layers = fns.fold(
 			{ cumulative: List.repeat(0.F64, cases.len()), marks: [], rank: 0.U64 },
 			|acc, r| {
@@ -510,15 +543,17 @@ BenchPlots := [].{
 				lower = acc.cumulative.map_with_index(|v, i| (x_at(i), y_at(v))).rev()
 				color = Chart.color(acc.rank)
 				opacity = if focus.is_empty() or focus == id or focus == name or focus == DrawFlame.frame_key(r) {
-					"0.73"
+					"0.78"
 				} else {
-					"0.33"
+					"0.28"
 				}
 				marks = shares.map_with_index(
 					|share, i| {
 						x = x_at(i)
 						y = y_at((next.get(i) ?? 0) - share / 2)
-						case_id = Decode.text(cases.get(i) ?? [], "case_id")
+						case_row = cases.get(i) ?? []
+						case_id = Decode.text(case_row, "case_id")
+						case_lbl = Decode.text(case_row, "label")
 						marker = if cases.len() == 1 and share > 0 {
 							"<rect x=\"${Draw.px(x - 85)}\" y=\"${Draw.px(y_at(next.get(i) ?? 0))}\" width=\"170\" height=\"${Draw.px(share * 169)}\" fill=\"${color}\" opacity=\"${opacity}\"/>"
 						} else {
@@ -532,36 +567,65 @@ BenchPlots := [].{
 								} else {
 									""
 								},
-								"${name} · ${Fmt.share(share)}",
+								"${case_lbl} · ${name} · ${Fmt.share(share)}",
 								x,
 								y,
 								600,
-								235,
+								svg_h,
 								3300 // cases.len(),
 								((share * 3400).round_to_u64_try() ?? 0).max(100),
 							),
 						}
 					},
 				).keep_if(|m| !m.hit.id.is_empty())
-				shapes = "<polygon points=\"${coords(upper.concat(lower))}\" fill=\"${color}\" opacity=\"${opacity}\"/>"
-				{ cumulative: next, marks: acc.marks.concat([{ svg: shapes, hit: hit("", "", 0, 0, 600, 235, 0, 0) }]).concat(marks), rank: acc.rank + 1 }
+				shapes = if cases.len() > 1 {
+					"<polygon points=\"${coords(upper.concat(lower))}\" fill=\"${color}\" opacity=\"${opacity}\"/>"
+				} else {
+					""
+				}
+				{ cumulative: next, marks: acc.marks.concat([{ svg: shapes, hit: hit("", "", 0, 0, 600, svg_h, 0, 0) }]).concat(marks), rank: acc.rank + 1 }
 			},
 		)
-		chosen = cases.find_first_index(|r| Decode.text(r, "case_id") == active).map_ok(|i| "<path d=\"M ${Draw.px(x_at(i))} 23 V 192\" stroke=\"var(--ink)\" stroke-dasharray=\"4 3\"/>") ?? ""
+		has_other = layers.cumulative.any(|v| 1 - v > 0.005)
+		other_poly = if has_other and cases.len() > 1 {
+			top_edge = cases.map_with_index(|_, i| (x_at(i), y_at(1)))
+			bot_edge = layers.cumulative.map_with_index(|v, i| (x_at(i), y_at(v))).rev()
+			"<polygon points=\"${coords(top_edge.concat(bot_edge))}\" fill=\"var(--sel)\" opacity=\"0.65\"/>"
+		} else if has_other and cases.len() == 1 {
+			rem = (1 - (layers.cumulative.first() ?? 0)).max(0)
+			"<rect x=\"${Draw.px(x_at(0) - 85)}\" y=\"${Draw.px(y_at(1))}\" width=\"170\" height=\"${Draw.px(rem * 169)}\" fill=\"var(--sel)\" opacity=\"0.65\"/>"
+		} else {
+			""
+		}
+		chosen = cases.find_first_index(|r| Decode.text(r, "case_id") == active).map_ok(|i| "<path d=\"M ${Draw.px(x_at(i))} 23 V 192\" stroke=\"var(--ink)\" stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>") ?? ""
 		grid_lines = [0, 25, 50, 75, 100].map(
 			|percent| {
 				y = Draw.px(y_at(percent / 100))
 				"<path class=\"grid\" d=\"M 72 ${y} H 572\"/><text x=\"66\" y=\"${y}\" text-anchor=\"end\" dominant-baseline=\"middle\">${Fmt.fixed(percent, 0)}%</text>"
 			},
 		)
+		label_stride = if cases.len() <= 7 { 1 } else { (cases.len() + 5) // 6 }
 		case_labels = cases.map_with_index(
-			|c, i| if cases.len() <= 8 or i == 0 or i + 1 == cases.len() {
-				"<text x=\"${Draw.px(x_at(i))}\" y=\"212\" text-anchor=\"middle\">${Fmt.xml(Fmt.clip(Decode.text(c, "label"), 13))}</text>"
+			|c, i| if i % label_stride == 0 or i + 1 == cases.len() {
+				"<text x=\"${Draw.px(x_at(i))}\" y=\"210\" text-anchor=\"middle\">${Fmt.xml(Fmt.clip(Decode.text(c, "label"), 11))}</text>"
 			} else {
 				""
 			},
 		)
-		{ svg: svg(600, 235, "Function contribution", "${Str.join_with(grid_lines, "")}${Str.join_with(layers.marks.map(|m| m.svg), "")}${chosen}${Str.join_with(case_labels, "")}"), hits: layers.marks.map(|m| m.hit).keep_if(|h| !h.id.is_empty()) }
+		legend_items = fns.take_first(5).map_with_index(|r, idx| {
+			lx_ = 72 + (idx % 3).to_f64() * 170
+			ly_ = 228 + (idx // 3).to_f64() * 16
+			"<rect x=\"${Draw.px(lx_)}\" y=\"${Draw.px(ly_ - 8)}\" width=\"9\" height=\"9\" rx=\"2\" fill=\"${Chart.color(idx)}\" opacity=\"0.85\"/><text x=\"${Draw.px(lx_ + 13)}\" y=\"${Draw.px(ly_)}\" font-size=\"10\">${Fmt.xml(Fmt.clip(Decode.text(r, "name"), 20))}</text>"
+		})
+		other_leg = if has_other {
+			idx = fns.take_first(5).len()
+			lx_ = 72 + (idx % 3).to_f64() * 170
+			ly_ = 228 + (idx // 3).to_f64() * 16
+			"<rect x=\"${Draw.px(lx_)}\" y=\"${Draw.px(ly_ - 8)}\" width=\"9\" height=\"9\" rx=\"2\" fill=\"var(--sel)\" stroke=\"var(--line)\"/><text x=\"${Draw.px(lx_ + 13)}\" y=\"${Draw.px(ly_)}\" font-size=\"10\">Other functions</text>"
+		} else {
+			""
+		}
+		{ svg: svg(600, svg_h, "Function contribution", "${Str.join_with(grid_lines, "")}${other_poly}${Str.join_with(layers.marks.map(|m| m.svg), "")}${chosen}${Str.join_with(case_labels, "")}${Str.join_with(legend_items, "")}${other_leg}"), hits: layers.marks.map(|m| m.hit).keep_if(|h| !h.id.is_empty()) }
 	}
 
 }
@@ -609,8 +673,24 @@ coords = |ps| Str.join_with(ps.map(|(x, y)| "${Draw.px(x)},${Draw.px(y)}"), " ")
 empty : Str -> Chart.Layout
 empty = |message| { svg: "<p class=\"muted\">${Fmt.xml(message)}</p>", hits: [] }
 
+stride_sample : List(F64), U64 -> List(F64)
+stride_sample = |xs, limit| {
+	n = xs.len()
+	if n <= limit or limit < 2 {
+		xs
+	} else {
+		(0.U64).until(limit).fold([], |out, i| {
+			idx = i * (n - 1) // (limit - 1)
+			match xs.get(idx) {
+				Ok(v) => out.append(v)
+				Err(_) => out
+			}
+		})
+	}
+}
+
 svg : U64, U64, Str, Str -> Str
-svg = |width, height, label, body| "<svg class=\"suite-svg\" role=\"img\" aria-label=\"${Fmt.xml(label)}\" viewBox=\"0 0 ${width.to_str()} ${height.to_str()}\" preserveAspectRatio=\"none\">${body}</svg>"
+svg = |width, height, label, body| "<svg class=\"suite-svg\" role=\"img\" aria-label=\"${Fmt.xml(label)}\" viewBox=\"0 0 ${width.to_str()} ${height.to_str()}\">${body}</svg>"
 
 hit : Str, Str, F64, F64, U64, U64, U64, U64 -> Chart.Hit
 hit = |id, label, x, y, width, height, half_x, half_y| {

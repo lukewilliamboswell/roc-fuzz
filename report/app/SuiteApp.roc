@@ -86,7 +86,7 @@ SuiteApp := [].{
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
 			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
 				if kind == "sql" {
-					SqlView.view(token)
+					Html.div("suite-document", [SqlView.view(token)])
 				} else if kind == "unknown" {
 					Html.p("This report link does not identify a suite page.", "status error")
 				} else {
@@ -96,7 +96,7 @@ SuiteApp := [].{
 							"suite" => SuiteView.view(document, token)
 							"bench" => Html.div("suite-lenses", [
 								BenchSuiteView.view(document, path, token, cells.active, cells.secondary, cells.focus),
-								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), |_| [cells.refresh.update(|n| n + 1)]),
+								ProbeView.bench(token, target_header.map(|r| Decode.uint(r, "target_id")), target_header.map(|r| Decode.text(r, "kind") == "bench_scenario"), |_| [cells.refresh.update(|n| n + 1)]),
 							])
 							"fuzz" => FuzzView.view(document, token, cells.active)
 							"model" => ModelView.view(document, cells.active, cells.secondary)
@@ -213,12 +213,12 @@ SuiteApp := [].{
 											Engine.text_s(
 												meta.map(
 													|r| {
-														host = Decode.text(r, "os")
+														host = SuiteApp.os_name(Decode.text(r, "os"))
 														cpu = Decode.text(r, "cpu_model")
 														if cpu.is_empty() {
-															"Recorded on ${host}"
+															"Recorded on ${host} ▾"
 														} else {
-															"Recorded on ${host} (${cpu})"
+															"Recorded on ${host} (${cpu}) ▾"
 														}
 													},
 												),
@@ -230,35 +230,131 @@ SuiteApp := [].{
 										[
 											Html.h3("Run environment and measurement notes", ""),
 											Html.p_s(meta.map(SuiteView.measurement), [Engine.test_id("suite-measurement")]),
-											Html.p_s(meta.map(|r| Str.join_with(["os", "os_version", "arch", "abi", "roc_version"].map(|key| Decode.text(r, key)).drop_if(Str.is_empty), " · ")), [Engine.class("muted")]),
-											Html.p_s(meta.map(|r| Str.join_with(["git_branch", "git_rev", "started_at_utc"].map(|key| Decode.text(r, key)).drop_if(Str.is_empty), " · ")), [Engine.class("muted")]),
-											Engine.when(meta.map(|r| Decode.text(r, "instrumented") == "1"), || Html.p("Instrumentation affects CPU measurements.", "banner warn"), || Engine.text("")),
-											Engine.each(data.map(|doc| Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty())), |note| Decode.text(note, "note_id"), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [])),
+											Engine.element(
+												"dl",
+												[Engine.class("suite-details")],
+												[
+													Engine.each(
+														meta.map(SuiteApp.env_rows),
+														|(label, _)| label,
+														|item| Html.div("", [
+															Engine.element("dt", [], [Engine.text_s(item.field(|(label, _)| label))]),
+															Engine.element("dd", [], [Engine.text_s(item.field(|(_, value)| value))]),
+														]),
+													),
+												],
+											),
+											Engine.when(meta.map(|r| Decode.text(r, "instrumented") == "1"), || Html.p("Fuzz instrumentation was enabled; CPU and timing measurements are higher than normal.", "banner warn"), || Engine.text("")),
+											Engine.each(data.map(|doc| Decode.rows(doc, "notes").keep_if(|note| Decode.text(note, "target_id").is_empty())), |note| Decode.text(note, "note_id"), |note| Html.p_s(note.field(|n| Decode.text(n, "message")), [Engine.class("suite-note")])),
 										],
 									),
 								],
 							),
 							|| Engine.text(""),
 						),
-						Html.button(
-							"Theme",
-							[Engine.class("suite-theme"), Engine.attr_s("title", cells.theme.signal().map(|theme| "Theme: ${theme}"))],
-							Engine.handle(
-								|_| [
-									cells.theme.update(
-										|theme| match theme {
-											"light" => "dark"
-											"dark" => "system"
-											_ => "light"
-										},
+						Engine.element(
+							"button",
+							[
+								Engine.class("suite-theme"),
+								Engine.attr_s("title", cells.theme.signal().map(|theme| "Color theme: ${theme} (click to cycle)")),
+								Engine.on_click(
+									Engine.handle(
+										|_| [
+											cells.theme.update(
+												|theme| match theme {
+													"light" => "dark"
+													"dark" => "system"
+													_ => "light"
+												},
+											),
+										],
 									),
-								],
-							),
+								),
+							],
+							[
+								Engine.text_s(
+									cells.theme.signal().map(|theme| match theme {
+										"light" => "Theme: Light"
+										"dark" => "Theme: Dark"
+										_ => "Theme: Auto"
+									}),
+								),
+							],
 						),
 					],
 				),
 			],
 		)
+	}
+
+	os_name : Str -> Str
+	os_name = |raw| match raw {
+		"macos" => "macOS"
+		"linux" => "Linux"
+		"windows" => "Windows"
+		_ => raw
+	}
+
+	env_rows : Decode.Row -> List((Str, Str))
+	env_rows = |r| [
+		("Machine", SuiteApp.machine_desc(r)),
+		("Operating system", SuiteApp.os_desc(r)),
+		("Code & build", SuiteApp.build_desc(r)),
+		("Clock & empty floor", SuiteApp.clock_desc(r)),
+		("Allocator", SuiteApp.alloc_desc(r)),
+	].keep_if(|(_, value)| !value.is_empty())
+
+	machine_desc : Decode.Row -> Str
+	machine_desc = |r| {
+		cpu = Decode.text(r, "cpu_model")
+		p = Decode.uint(r, "p_cores")
+		e = Decode.uint(r, "e_cores")
+		logical = Decode.uint(r, "logical_cores")
+		cores = if p > 0 or e > 0 { "${p.to_str()}P+${e.to_str()}E cores" } else if logical > 0 { "${logical.to_str()} cores" } else { "" }
+		ram = Decode.number(r, "ram_bytes") ?? 0
+		ram_txt = if ram > 0 { "${Fmt.fixed(ram / 1073741824, 0)} GiB RAM" } else { "" }
+		Str.join_with([cpu, cores, ram_txt].drop_if(Str.is_empty), " · ")
+	}
+
+	os_desc : Decode.Row -> Str
+	os_desc = |r| {
+		os = SuiteApp.os_name(Decode.text(r, "os"))
+		ver = Decode.text(r, "os_version")
+		abi = Decode.text(r, "abi")
+		arch = Decode.text(r, "arch")
+		pg = Decode.uint(r, "page_size")
+		pg_txt = if pg > 0 { "${pg.to_str()} B pages" } else { "" }
+		Str.join_with([Str.join_with([os, ver].drop_if(Str.is_empty), " "), if abi.is_empty() { arch } else { abi }, pg_txt].drop_if(Str.is_empty), " · ")
+	}
+
+	build_desc : Decode.Row -> Str
+	build_desc = |r| {
+		branch = Decode.text(r, "git_branch")
+		rev = Fmt.clip(Decode.text(r, "git_rev"), 7)
+		dirty = if Decode.text(r, "git_dirty") == "1" { " (modified)" } else { "" }
+		rev_part = if rev.is_empty() { "" } else { " @ ${rev}" }
+		git = if branch.is_empty() and rev.is_empty() { "" } else { "${branch}${rev_part}${dirty}" }
+		roc_ver = Decode.text(r, "roc_version")
+		roc_part = if roc_ver.is_empty() { "" } else { "roc ${roc_ver}" }
+		debug_txt = if Decode.text(r, "debug_info") == "1" { "debug symbols on" } else if Decode.text(r, "debug_info") == "0" { "no debug symbols" } else { "" }
+		Str.join_with([git, roc_part, debug_txt].drop_if(Str.is_empty), " · ")
+	}
+
+	clock_desc : Decode.Row -> Str
+	clock_desc = |r| {
+		clk = Decode.text(r, "clock_source")
+		tick = Decode.number(r, "clock_tick_ns") ?? 0
+		tick_txt = if tick > 0 { "${Fmt.fixed(tick, 1)} ns tick" } else { "" }
+		fl = Decode.number(r, "floor_insns") ?? 0
+		fl_txt = if fl > 0 { "floor ${Fmt.compact(fl)} insns" } else { "" }
+		Str.join_with([clk, tick_txt, fl_txt].drop_if(Str.is_empty), " · ")
+	}
+
+	alloc_desc : Decode.Row -> Str
+	alloc_desc = |r| {
+		lb = if Decode.text(r, "large_blocks_enabled") == "1" { "large-block reuse on" } else { "" }
+		rc = if Decode.text(r, "realloc_always_copies") == "1" { "realloc copies to new block" } else { "" }
+		Str.join_with([lb, rc].drop_if(Str.is_empty), " · ")
 	}
 
 	target_label : Decode.Row -> Str

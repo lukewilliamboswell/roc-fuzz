@@ -13,13 +13,13 @@ ProbeView := [].{
 	blank : ProbeView.State
 	blank = { data: [], refresh: 0, sizes: "", serial: 0, post: Idle, submitting: False, message: "" }
 
-	bench : Signal(ctx, Str), Signal(ctx, U64), ({} -> List(Engine.Write(st))) -> Elem(ctx)
+	bench : Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, Bool), ({} -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	bench = |token, id, refreshed| ProbeView.view(Bench, token, id, Engine.const([]), Engine.const(0), refreshed)
+	bench = |token, id, is_scenario, refreshed| ProbeView.view(Bench, token, id, is_scenario, Engine.const([]), Engine.const(0), refreshed)
 
 	profile : Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, List(U64)), Signal(ctx, U64) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	profile = |token, id, witnesses, selected| ProbeView.view(Profile, token, id, witnesses, selected, |_| [])
+	profile = |token, id, witnesses, selected| ProbeView.view(Profile, token, id, Engine.const(False), witnesses, selected, |_| [])
 
 	enabled : Decode.Slice -> Bool
 	enabled = |data| Decode.uint(Decode.first(data, "live"), "enabled") == 1
@@ -41,16 +41,16 @@ ProbeView := [].{
 		))
 	}
 
-	view : ProbeView.Mode, Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, List(U64)), Signal(ctx, U64), ({} -> List(Engine.Write(st))) -> Elem(ctx)
+	view : ProbeView.Mode, Signal(ctx, Str), Signal(ctx, U64), Signal(ctx, Bool), Signal(ctx, List(U64)), Signal(ctx, U64), ({} -> List(Engine.Write(st))) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	view = |mode, token, target, witnesses, selected, refreshed| Engine.state(ProbeView.blank, |state| {
+	view = |mode, token, target, is_scenario, witnesses, selected, refreshed| Engine.state(ProbeView.blank, |state| {
 		control = state.signal()
 		api_token = token.lift()
 		id = target.lift()
 		query = { token: api_token, target: id, revision: control.map(|s| s.refresh) }.Engine.Signal
 		post = { token: api_token, post: control.map(|s| s.post), serial: control.map(|s| s.serial) }.Engine.Signal
 		records = control.map(|s| Decode.rows(s.data, "probes"))
-		current = { id, witnesses: witnesses.lift() }.Engine.Signal
+		current = { id, witnesses: witnesses.lift(), is_scenario: is_scenario.lift() }.Engine.Signal
 		Html.div("", [
 			Engine.keep_current(
 				query,
@@ -110,14 +110,21 @@ ProbeView := [].{
 	send : ProbeView.State, Str, Str -> ProbeView.State
 	send = |state, url, body| { ..state, post: Send(url, body), serial: state.serial + 1, submitting: True, message: "Sending measurement request…" }
 
-	form : ProbeView.Mode, Signal(ctx, { id : U64, witnesses : List(U64) }), Engine.State(ctx, ProbeView.State) -> Elem(ctx)
+	form : ProbeView.Mode, Signal(ctx, { id : U64, witnesses : List(U64), is_scenario : Bool }), Engine.State(ctx, ProbeView.State) -> Elem(ctx)
 	form = |mode, current, state| {
 		signal = state.signal()
 		disabled = signal.map2(current, |s, r| s.submitting or ProbeView.busy(s.data) or (mode == Profile and r.witnesses.is_empty()))
+		btn_label = current.map(|r| if mode == Bench {
+			if r.is_scenario { "Re-measure scenario" } else { "Measure workload" }
+		} else if r.witnesses.is_empty() {
+			"Re-profile selected inputs"
+		} else {
+			"Re-profile ${r.witnesses.len().to_str()} selected ${if r.witnesses.len() == 1 { "input" } else { "inputs" }}"
+		})
 		Html.div("toolbar", [
-			Engine.when(Engine.const(mode == Bench), || Html.text_input(Engine.const("Benchmark sizes"), Text, signal.map(|s| s.sizes), [Engine.attr("placeholder", "Use declared sizes")], state.set_value(|s, sizes| { ..s, sizes })), || Engine.text("")),
+			Engine.when(current.map(|r| mode == Bench and !r.is_scenario), || Html.text_input(Engine.const("Benchmark sizes"), Text, signal.map(|s| s.sizes), [Engine.attr("placeholder", "Use declared sizes")], state.set_value(|s, sizes| { ..s, sizes })), || Engine.text("")),
 			Html.action_button(
-				Engine.const(if mode == Bench { "Measure workload" } else { "Re-profile selected inputs" }),
+				btn_label,
 				disabled,
 				[Engine.test_id("probe-submit")],
 				state.update_by(current, |s, r| {
@@ -125,7 +132,7 @@ ProbeView := [].{
 					if mode == Profile {
 						ids = Str.join_with(r.witnesses.map(|n| n.to_str()), ",")
 						ProbeView.send(s, "/api/profile", "{\"target_id\":${t},\"witness_ids\":[${ids}]}")
-					} else if s.sizes.trim().is_empty() {
+					} else if r.is_scenario or s.sizes.trim().is_empty() {
 						ProbeView.send(s, "/api/bench/runs", "{\"target_id\":${t}}")
 					} else {
 						match Live.parse_sizes(s.sizes) {

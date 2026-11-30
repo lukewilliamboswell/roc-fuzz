@@ -105,39 +105,61 @@ ProfileView := [].{
 										"bench-split-main",
 										[
 											Engine.state(
-												"Per byte",
+												{ scale: "Per byte", metric: "ns_median" },
 												|metric_lens| {
-													geometry = items.lift().map2(metric_lens.signal(), ProfileView.scatter)
+													avail = items.lift().map(ProfileView.available_metrics)
+													active_metric = avail.map2(metric_lens.signal(), |ms, s| if ms.contains(s.metric) { s.metric } else { ms.first() ?? "ns_median" })
+													selected_id = selection.lift().map(|r| Decode.text(r, "input_id"))
+													geometry = { items: items.lift(), scale: metric_lens.signal().map(|s| s.scale), metric: active_metric, sel: selected_id }.Engine.Signal.map(|v| ProfileView.scatter(v.items, v.scale, v.metric, v.sel))
 													Html.section(
 														"Input cost",
 														"suite-panel suite-profile-plot",
 														[
 															Html.h2_s(items.lift().map(|rs| "Cost of each saved input (${rs.len().to_str()} ${if rs.len() == 1 { "input" } else { "inputs" }})"), []),
-															Html.p("Select a point to inspect it. Drag across the plot to select several inputs.", "bench-section-note"),
+															Html.p("Select a point to inspect it. Drag across the plot to brush and re-profile a subset of inputs.", "bench-section-note"),
 															Html.div(
 																"toolbar",
-																["Per byte", "Log–log", "Linear"].map(
-																	|name| Html.button(
-																		name,
-																		[
-																			Engine.class_s(
-																				metric_lens.signal().map(
-																					|mode| if mode == name {
-																						"chip active"
-																					} else {
-																						"chip"
-																					},
-																				),
+																[
+																	Html.div(
+																		"bench-segment",
+																		["Per byte", "Log–log", "Linear"].map(
+																			|name| Html.button(
+																				name,
+																				[
+																					Engine.class_s(
+																						metric_lens.signal().map(
+																							|st| if st.scale == name {
+																								"active"
+																							} else {
+																								""
+																							},
+																						),
+																					),
+																				],
+																				metric_lens.update(|st| { ..st, scale: name }),
 																			),
-																		],
-																		metric_lens.update(|_| name),
+																		),
 																	),
-																),
+																	Engine.when(
+																		avail.map(|ms| ms.len() > 1),
+																		|| Html.select(
+																			Engine.const("Profile metric"),
+																			active_metric,
+																			avail,
+																			{ key: |k| k, label: ProfileView.metric_label },
+																			[],
+																			metric_lens.set_value(|st, ev| match ev { Chose(k) => { ..st, metric: k }, NotOffered => st }),
+																		),
+																		|| Engine.text(""),
+																	),
+																],
 															),
 															ProfileView.input_chart(geometry, brush.lift(), input),
 															Html.div("suite-plot-legend", [
-																Html.p("Accepted corpus", "plot-key accepted"), Html.p("Example", "plot-key typical"),
-																Html.p("Worst-case witness", "plot-key worst"), Html.p("Rejected corpus", "plot-key budget"),
+																Html.p("Accepted corpus", "plot-key shape-square accepted"),
+																Html.p("Example", "plot-key shape-circle typical"),
+																Html.p("Worst-case witness", "plot-key shape-cross worst"),
+																Html.p("Rejected corpus", "plot-key shape-triangle budget"),
 															]),
 														],
 													)
@@ -161,7 +183,29 @@ ProfileView := [].{
 
 									Engine.element("details", [Engine.class("suite-lens-details")], [
 										Engine.element("summary", [], [Engine.text("Saved inputs table")]),
-										ReportTable.named("Saved inputs", [ProfileView.col("name", "Input"), ProfileView.col("source_kind", "Source"), ProfileView.col("byte_len", "Bytes"), ProfileView.col("ns_median", "Median time (ns)"), ProfileView.col("alloc_bytes", "Allocated bytes")], visible),
+										ReportTable.named(
+											"Saved inputs",
+											[
+												ProfileView.col("name", "Input"),
+												ProfileView.col("origin_fmt", "Origin"),
+												ProfileView.col("bytes_fmt", "Size"),
+												ProfileView.col("ns_fmt", "Median time"),
+												ProfileView.col("insns_fmt", "Instructions"),
+												ProfileView.col("alloc_fmt", "Allocated"),
+											],
+											visible.map(|rs| rs.map(|r| {
+												fmt_b = |k| match Decode.number(r, k) { Ok(n) => Fmt.unit(n, "bytes"), Err(_) => "—" }
+												ns = match Decode.number(r, "ns_median") { Ok(n) => Fmt.unit(n, "ns"), Err(_) => "—" }
+												insns = match Decode.number(r, "insns_median") { Ok(n) => Fmt.compact(n), Err(_) => "—" }
+												r.concat([
+													("origin_fmt", ProfileView.source_label(Decode.text(r, "source_kind"))),
+													("bytes_fmt", fmt_b("byte_len")),
+													("ns_fmt", ns),
+													("insns_fmt", insns),
+													("alloc_fmt", fmt_b("alloc_bytes")),
+												])
+											})),
+										),
 									]),
 								],
 							)
@@ -380,13 +424,50 @@ ProfileView := [].{
 		})
 	}
 
-	scatter : List(Decode.Row), Str -> Chart.Layout
-	scatter = |items, mode| {
+	available_metrics : List(Decode.Row) -> List(Str)
+	available_metrics = |items| ["ns_median", "insns_median", "alloc_bytes", "peak_live_bytes"].keep_if(|k| items.any(|r| Decode.number(r, k) != Err(Missing)))
+
+	metric_label : Str -> Str
+	metric_label = |key| match key {
+		"ns_median" => "Wall time (ns)"
+		"insns_median" => "Instructions"
+		"alloc_bytes" => "Allocated bytes"
+		"peak_live_bytes" => "Peak live bytes"
+		_ => key.replace_each("_", " ")
+	}
+
+	source_label : Str -> Str
+	source_label = |kind| match kind {
+		"example" => "Example"
+		"worst_witness" => "Worst-case witness"
+		"corpus_rejected" => "Rejected corpus"
+		"corpus_accepted" | "corpus" => "Accepted corpus"
+		_ => kind.replace_each("_", " ")
+	}
+
+	scatter : List(Decode.Row), Str, Str, Str -> Chart.Layout
+	scatter = |items, mode, metric, selected_id| {
+		scale = match mode { "Per byte" => NormalizedPerX, "Log–log" => Log10, _ => Linear }
 		points = items.fold([], |xs, r| {
 			series = match Decode.text(r, "source_kind") { "example" => 0, "worst_witness" => 4, "corpus_rejected" => 3, _ => 1 }
-			xs.concat(Chart.point(r, "byte_len", "ns_median", "input_id", "name", series))
+			match (Decode.number(r, "byte_len"), Decode.number(r, metric)) {
+				(Ok(bx), Ok(by)) => {
+					name = Decode.text(r, "name")
+					origin = ProfileView.source_label(Decode.text(r, "source_kind"))
+					val_str = if metric == "ns_median" { Fmt.unit(by, "ns") } else if metric.ends_with("bytes") { Fmt.unit(by, "bytes") } else { Fmt.compact(by) }
+					per_byte = if bx > 0 { " · ${Fmt.compact(by / bx)} / byte" } else { "" }
+					xs.append({
+						x: bx,
+						y: by,
+						id: Decode.text(r, "input_id"),
+						label: "${name} (${origin}) · ${Fmt.unit(bx, "bytes")} · ${val_str}${per_byte}",
+						series,
+					})
+				}
+				_ => xs
+			}
 		})
-		scale = match mode { "Per byte" => NormalizedPerX, "Log–log" => Log10, _ => Linear }
-		Chart.layout("profile-inputs", "Input bytes", if scale == NormalizedPerX { "ns / byte" } else { "Median ns" }, scale, Dots, points)
+		y_lbl = if scale == NormalizedPerX { "${ProfileView.metric_label(metric)} / byte" } else { ProfileView.metric_label(metric) }
+		Chart.layout_ext("profile-inputs", "Input size (bytes)", y_lbl, scale, Dots, points, selected_id, Err(NoCeiling))
 	}
 }
