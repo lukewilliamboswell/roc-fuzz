@@ -497,3 +497,38 @@ test "Observatory prepares one bounded select and leaves subsequent reads availa
     defer heavy.finalize();
     try std.testing.expectError(error.QueryTimeout, heavy.step());
 }
+
+test "a writer exiting mid-transaction leaves committed telemetry readable" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testPath(dir);
+    defer std.testing.allocator.free(path);
+    const pid = std.c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        const writer = Database.create(path) catch std.c._exit(1);
+        writer.exec("INSERT INTO targets(seq_order,name,kind,status) VALUES(1,'finished','fuzz','verified')") catch std.c._exit(2);
+        writer.exec("BEGIN IMMEDIATE") catch std.c._exit(3);
+        writer.exec("INSERT INTO targets(seq_order,name,kind,status) VALUES(2,'partial','model_explore','running')") catch std.c._exit(4);
+        // Bypass SQLite close and checkpoint, as when the writer is killed.
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited == pid) break;
+        if (std.c.errno(waited) != .INTR) return error.WaitFailed;
+    }
+    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u8, 0), std.c.W.EXITSTATUS(@bitCast(status)));
+    try dir.dir.access(std.testing.io, "suite.sqlite-wal", .{});
+
+    const db = try Database.openReadOnly(path);
+    defer db.close();
+    const targets = try db.prepare("SELECT name, status FROM v_suite_overview");
+    defer targets.finalize();
+    try std.testing.expectEqual(.row, try targets.step());
+    try std.testing.expectEqualStrings("finished", targets.column(0).text);
+    try std.testing.expectEqualStrings("verified", targets.column(1).text);
+    try std.testing.expectEqual(.done, try targets.step());
+}
