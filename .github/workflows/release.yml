@@ -252,9 +252,9 @@ jobs:
           TARGETS: ${{ steps.bundles.outputs.test_matrix }}
           INCLUDE_NUMBERED: ${{ github.event_name != 'workflow_dispatch' || needs.validate.outputs.is_prerelease != 'true' }}
         run: |
-          matrix=$(jq -ce --arg numbered "$ROC_RELEASE_VERSION" --argjson include "$INCLUDE_NUMBERED" '
+          matrix=$(jq -ce --arg numbered "$ROC_RELEASE_VERSION" --argjson include_numbered "$INCLUDE_NUMBERED" '
             if type != "array" or length == 0 then error("No release test targets") else
-              [.[] | (. + {compiler: "nightly"}), (if $include then . + {compiler: $numbered} else empty end)]
+              [.[] | (. + {compiler: "nightly"}), (if $include_numbered then . + {compiler: $numbered} else empty end)]
             end' <<< "$TARGETS")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
