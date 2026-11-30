@@ -2497,13 +2497,49 @@ fn emitSuiteShrink(allocator: Allocator, executable: []const u8, report_dir: []c
                 minimized_hash = preview.emit(allocator, output) catch null;
                 const log = try std.fs.path.join(allocator, &.{ shrink_report, "run.log" });
                 if (readFile(allocator, log, max_json_len)) |contents| {
-                    const completed = std.mem.count(u8, contents, "CRASH_MIN: step completed");
-                    if (completed > 0) steps = completed;
+                    steps = acceptedShrinkSteps(contents, exploration_report.original_input_length.?, bytes.?.len);
                 } else |_| {}
             }
         }
     }
     suite_wire.emit(.fuzz_shrink, .{ .original_sha256 = original_hash, .minimized_sha256 = minimized_hash, .steps = steps, .duration_ms = duration });
+}
+
+/// The minimizer announces each input before trying the next shrink.
+fn acceptedShrinkSteps(log: []const u8, original: u64, reduced: usize) ?usize {
+    var previous = original;
+    var seen = false;
+    var steps: usize = 0;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "CRASH_MIN: minimizing crash input:") or !std.mem.endsWith(u8, line, " bytes)")) continue;
+        const start = std.mem.lastIndexOfScalar(u8, line, '(') orelse continue;
+        const size = std.fmt.parseUnsigned(u64, line[start + 1 .. line.len - " bytes)".len], 10) catch continue;
+        if (size > previous or size < reduced) continue;
+        seen = true;
+        if (size < previous) {
+            steps += 1;
+            previous = size;
+        }
+    }
+    if (!seen) return null;
+    // A timed-out search can leave a verified reduction before its next
+    // round announces the newly written witness.
+    return steps + @intFromBool(reduced < previous);
+}
+
+test "shrink rounds count only retained size reductions" {
+    const log =
+        \\CRASH_MIN: minimizing crash input: 'original' (15 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (9 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (7 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (6 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (5 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (3 bytes)
+    ;
+    try std.testing.expectEqual(@as(?usize, 5), acceptedShrinkSteps(log, 15, 3));
+    try std.testing.expectEqual(@as(?usize, 1), acceptedShrinkSteps(log[0..std.mem.indexOfScalar(u8, log, '\n').?], 15, 9));
+    try std.testing.expectEqual(@as(?usize, null), acceptedShrinkSteps("", 15, 3));
 }
 
 fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter) !u8 {
