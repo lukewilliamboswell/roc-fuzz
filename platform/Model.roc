@@ -603,45 +603,7 @@ Model := [].{
 	## ```
 	step_from : Machine(state, event), state -> StepVerdict(event)
 		where [state.is_eq : state, state -> Bool]
-	step_from = |machine, state| {
-		rules = sorted(machine.rules)
-		match first_broken(rules.always, state) {
-			Broken(rule) => {
-				return Outside({ rule: rule })
-			}
-			Fine => {}
-		}
-		options = (machine.enabled)(state)
-		var $moved = Bool.False
-		var $reached = reached(rules.goals, state, [])
-		for event in options {
-			next = (machine.step)(state, event)
-			step = { before: state, event, after: next }
-			either_broken = match first_broken(rules.always, next) {
-				Fine => first_broken(rules.step_always, step)
-				Broken(rule) => Broken(rule)
-			}
-			match either_broken {
-				Broken(rule) => {
-					return Broken({ rule, event })
-				}
-				Fine => {}
-			}
-			$reached = reached(rules.step_goals, step, reached(rules.goals, next, $reached))
-			if !$moved and next != state {
-				$moved = Bool.True
-			}
-		}
-		if !$moved {
-			match first_broken(rules.rest, state) {
-				Broken(rule) => {
-					return Stuck({ rule: rule })
-				}
-				Fine => {}
-			}
-		}
-		Preserved({ events: options.len(), reached: $reached })
-	}
+	step_from = |machine, state| step_report(machine, state).verdict
 
 	## Walks from `init` as a fuzz target. The fuzzer's bytes are the input,
 	## each one choosing among the enabled events ([`walk`](#Model.walk)), so
@@ -674,6 +636,7 @@ Model := [].{
 		generator: Fuzz.raw_bytes,
 		test!: |bytes| {
 			run = walk(machine, bytes)
+			fuzz_coverage!(Walk, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)
 				_ => crash "${Str.inspect(run.verdict)} after ${Str.inspect(run.trace)}"
@@ -732,6 +695,7 @@ Model := [].{
 			# The runner adds up the goals of a campaign, so an input says only
 			# what it reached, and asks nothing of `enabled`.
 			run = drive(machine, decode(bytes), |_, event, _| Take({ event, listed: Bool.True }))
+			fuzz_coverage!(Apply, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)
 				_ => crash "${Str.inspect(run.verdict)} after ${Str.inspect(run.trace)}"
@@ -770,10 +734,22 @@ Model := [].{
 		name,
 		examples,
 		generator,
-		test!: |state| match step_from(machine, state) {
-			Outside(_) => Fuzz.reject
-			Preserved(found) => kept!(found.reached)
-			other => crash "${Str.inspect(other)} from ${Str.inspect(state)}"
+		test!: |state| {
+			report = step_report(machine, state)
+			match report.verdict {
+				Outside(_) => {
+					fuzz_coverage!(Outside, 0)
+					Fuzz.reject
+				}
+				Preserved(found) => {
+					fuzz_coverage!(Step, report.steps)
+					kept!(found.reached)
+				}
+				other => {
+					fuzz_coverage!(Step, report.steps)
+					crash "${Str.inspect(other)} from ${Str.inspect(state)}"
+				}
+			}
 		},
 		show: |state| Str.inspect({ state, step: step_from(machine, state) }),
 	}).with_goals(goals(machine))
@@ -1530,6 +1506,71 @@ reachable_ids = |start, edges| {
 	$visited
 }
 
+step_report : Model.Machine(state, event), state -> { verdict : Model.StepVerdict(event), steps : U64 }
+	where [state.is_eq : state, state -> Bool]
+step_report = |machine, state| {
+	rules = sorted(machine.rules)
+	match first_broken(rules.always, state) {
+		Broken(rule) => {
+			return {
+				verdict: Outside({ rule: rule }),
+				steps: 0,
+			}
+		}
+		Fine => {}
+	}
+	options = (machine.enabled)(state)
+	var $moved = Bool.False
+	var $reached = reached(rules.goals, state, [])
+	var $steps = 0
+	for event in options {
+		$steps = $steps + 1
+		next = (machine.step)(state, event)
+		step = { before: state, event, after: next }
+		either_broken = match first_broken(rules.always, next) {
+			Fine => first_broken(rules.step_always, step)
+			Broken(rule) => Broken(rule)
+		}
+		match either_broken {
+			Broken(rule) => {
+				return { verdict: Broken({ rule, event }), steps: $steps }
+			}
+			Fine => {}
+		}
+		$reached = reached(rules.step_goals, step, reached(rules.goals, next, $reached))
+		if !$moved and next != state {
+			$moved = Bool.True
+		}
+	}
+	if !$moved {
+		match first_broken(rules.rest, state) {
+			Broken(rule) => {
+				return {
+					verdict: Stuck({ rule: rule }),
+					steps: $steps,
+				}
+			}
+			Fine => {}
+		}
+	}
+	{ verdict: Preserved({ events: $steps, reached: $reached }), steps: $steps }
+}
+
+## Pack the mode and path length into the hosted event tag. An empty payload
+## avoids allocations in the per-input fuzz loop.
+fuzz_coverage! : [Walk, Apply, Step, Outside], U64 => {}
+fuzz_coverage! = |mode, steps| {
+	kind : U32
+	kind = match mode {
+		Walk => 24
+		Apply => 25
+		Step => 26
+		Outside => 27
+	}
+	length = U64.min(steps, 16_777_215).to_u32_wrap()
+	Telemetry.emit!(length.shl_wrap(8).bitwise_or(kind), [])
+}
+
 ## Keep an input that broke no rule, and tell the runner which goals it met.
 kept! : List(Str) => Fuzz.Outcome
 kept! = |met| {
@@ -1903,6 +1944,9 @@ expect walk_bytes(counter(9, 10), [Down]) == Err(Disabled({ at: 0 }))
 expect Model.step_from(counter(9, 5), 3) == Preserved({ events: 2, reached: ["reaches three"] })
 expect Model.step_from(counter(9, 5), 4) == Broken({ rule: "stays below the limit", event: Up })
 expect Model.step_from(counter(9, 5), 7) == Outside({ rule: "stays below the limit" })
+expect step_report(counter(9, 5), 3).steps == 2
+expect step_report(counter(9, 5), 4).steps == 1
+expect step_report(counter(9, 5), 7).steps == 0
 
 ## A lift that jams when it reaches the top floor: every button still responds
 ## and nothing moves.
