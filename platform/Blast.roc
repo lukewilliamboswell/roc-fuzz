@@ -27,12 +27,17 @@ Blast := [].{
 
 	blast : Circuit.Net, Scope, Term -> Try((Circuit.Net, Out, I32), Term.Fault)
 	blast = |net, scope, term| {
+		before_count = net.count
+		before_attributed = match net.profile {
+			Tracked(profile) => profile.attributed
+			Untracked => 0
+		}
 		(next, value, defined) = build_term(net, scope, term)?
-		match (net.profile, next.profile) {
-			(Tracked(before), Tracked(after)) => {
+		match next.profile {
+			Tracked(after) => {
 				# Children assigned their own clauses while building this term.
 				# A cached gate contributes zero when a later operator reuses it.
-				clauses = next.count - net.count - (after.attributed - before.attributed)
+				clauses = next.count - before_count - (after.attributed - before_attributed)
 				op = Term.operation(term)
 				if op.args.is_empty() {
 					Ok((next, value, defined))
@@ -55,7 +60,7 @@ Blast := [].{
 					Ok(({ ..next, profile }, value, defined))
 				}
 			}
-			_ => Ok((next, value, defined))
+			Untracked => Ok((next, value, defined))
 		}
 	}
 

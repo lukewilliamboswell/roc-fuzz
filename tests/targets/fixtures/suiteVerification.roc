@@ -1,5 +1,7 @@
 app [target] { star: platform "../../../platform/main.roc" }
 
+import star.Bench
+import star.Fuzz
 import star.Model
 import star.Solve
 import star.Star
@@ -33,6 +35,7 @@ model = Model.explore_target({
 	show_event: |event| Str.inspect(event),
 	state_fields: |n| [{ key: "count", value: n.to_str() }],
 	events: [Up, Down, Wait],
+	paired_target_name: "counter-walk",
 })
 
 proof = Solve.prove_target({
@@ -62,4 +65,17 @@ queries = Solve.group(
 	],
 )
 
-target = Star.suite([model, proof, queries])
+walk = Model.walk_target({
+	name: "counter-walk",
+	machine: counter,
+	examples: [Fuzz.example({ name: "up-three", revision: "1", make: || [0.U8, 0, 0] })],
+})
+
+workload = Bench.workload({
+	name: "scan-list",
+	cases: [16.U64, 64, 256],
+	setup: |size| List.repeat(1.U64, size),
+	run: |values| values.fold(0.U64, |sum, value| sum + value),
+})
+
+target = Star.suite([workload, model, walk, proof, queries])

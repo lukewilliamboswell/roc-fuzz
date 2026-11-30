@@ -380,7 +380,8 @@ Model := [].{
 	## Configure a deterministic breadth-first search for `Star.suite`.
 	## `state_fields` supplies named values for the comparison between two
 	## states in a report. `events` can list event kinds that may stay disabled
-	## for the entire search.
+	## for the entire search. Set `paired_target_name` to link the report to
+	## a companion fuzz target in the same suite.
 	ExploreTarget(state, event, key) := {
 		name : Str,
 		machine : Machine(state, event),
@@ -389,6 +390,7 @@ Model := [].{
 		show_event : event -> Str,
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
 		events : List(event) ?? [],
+		paired_target_name : Str ?? "",
 	}
 
 	## Search a model as a suite member, with coverage and the shortest witness
@@ -1252,6 +1254,7 @@ report_search! = |config, report, activity, extent| {
 			("total_steps", report.steps.to_str()),
 			("verify_mode", Telemetry.string(Str.inspect(config.options.verify))),
 			("blame_mode", Telemetry.string(Str.inspect(config.options.blame))),
+			("paired_target_name", Telemetry.string(config.paired_target_name)),
 		],
 	)
 	report_rules!(config, report, failure, verdict, activity.goal_hits)

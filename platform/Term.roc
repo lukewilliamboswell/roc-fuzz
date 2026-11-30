@@ -1187,3 +1187,18 @@ expect Term.holds(All([Truth(Bool.False), Compare(Eq, Arith(Minus, Const(0, 8), 
 expect Term.holds(All([Compare(Eq, Arith(Minus, Const(0, 8), Const(1, 8)), Const(0, 8)), Truth(Bool.False)]), []) == Err(Overflow)
 expect Term.holds(Any([Truth(Bool.True), Compare(Eq, Arith(Minus, Const(0, 8), Const(1, 8)), Const(0, 8))]), []) == Ok(Bool.True)
 expect Term.eval(Choose(Truth(Bool.True), Const(1, 8), Arith(Div, Const(1, 8), Const(0, 8))), []) == Ok(Word(1, 8))
+
+expect {
+	division = Arith(Div, Const(1, 8), Const(0, 8))
+	guarded = Implies(Truth(Bool.False), Compare(Eq, division, Const(0, 8)))
+	rows = Term.evaluation(guarded, [], [])
+	rows.map(|row| row.op_name) == ["implies", "truth"] and rows.all(|row| !row.fault_origin)
+}
+
+expect {
+	division = Arith(Div, Const(1, 8), Const(0, 8))
+	claim = Given([division], Compare(Eq, Ref(0), Const(0, 8)))
+	rows = Term.evaluation(claim, [], [])
+	origins = rows.keep_if(|row| row.fault_origin)
+	origins.map(|row| row.op_name) == ["divide"] and (rows.first().map_ok(|row| row.result) == Ok(Err(DivByZero)))
+}

@@ -440,3 +440,19 @@ Engine := [].{
 		}
 	}
 }
+
+expect {
+	decl = { sort: Number(8), lo: 0, hi: 255 }
+	product = Arith(TimesWrap, Var(0, 8), Var(1, 8))
+	claim = Compare(Eq, product, Const(7, 8))
+	match (Engine.compile([decl, decl], claim), Engine.compile_report([decl, decl], claim)) {
+		(Ok(plain), Ok(tracked)) => match tracked.net.profile {
+			Tracked(profile) => {
+				cost = profile.ops.get(("multiply_wrap", 8)) ?? { count: 0, clauses: 0 }
+				Engine.clauses(plain, Holding) == Engine.clauses(tracked, Holding) and cost.count == 1 and cost.clauses > 0 and profile.attributed < Engine.size(tracked).clauses
+			}
+			Untracked => Bool.False
+		}
+		_ => Bool.False
+	}
+}
