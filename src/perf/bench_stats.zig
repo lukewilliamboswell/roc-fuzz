@@ -124,7 +124,7 @@ pub fn suiteSummary(allocator: std.mem.Allocator, chronological: []const f64) !?
     if (sorted.len == 1) return summary;
 
     summary.bimodal = if (sorted.len >= 8) hasTwoModes(sorted) else null;
-    const ci = try bootstrapMedian(allocator, sorted);
+    const ci = bootstrapMedian(sorted);
     summary.ci_low = ci[0];
     summary.ci_high = ci[1];
 
@@ -155,34 +155,59 @@ pub fn suiteSummary(allocator: std.mem.Allocator, chronological: []const f64) !?
     return summary;
 }
 
-/// A percentile bootstrap of the median, with a deterministic random stream.
-/// Counting draws by rank computes the ordinary resample median without
-/// sorting each replicate or truncating long input series.
-fn bootstrapMedian(allocator: std.mem.Allocator, sorted: []const f64) ![2]f64 {
+/// The empirical percentile bootstrap with a deterministic random stream.
+/// A uniform mapped to floor(u*n) samples the input with replacement. For the
+/// median, only the middle uniform order statistics are needed. The kth of n
+/// uniforms is Beta(k,n+1-k). For even n, the next is the minimum of the n-k
+/// remaining uniforms conditional on the kth, all on [u,1].
+fn bootstrapMedian(sorted: []const f64) [2]f64 {
     if (sorted[0] == sorted[sorted.len - 1]) return @splat(sorted[0]);
-    const counts = try allocator.alloc(usize, sorted.len);
-    defer allocator.free(counts);
-    const lower = (sorted.len - 1) / 2;
-    const upper = sorted.len / 2;
+    const lower = (sorted.len + 1) / 2;
+    const remaining = asFloat(sorted.len - lower);
+    const even = sorted.len % 2 == 0;
     var prng = std.Random.DefaultPrng.init(0x4477_8ced_4fb0_27a3);
     const random = prng.random();
     var medians: [512]f64 = undefined;
     for (&medians) |*median| {
-        @memset(counts, 0);
-        for (sorted) |_| counts[random.uintLessThan(usize, sorted.len)] += 1;
-        var tally: usize = 0;
-        var left: ?f64 = null;
-        for (counts, sorted) |count, value| {
-            tally += count;
-            if (tally > lower and left == null) left = value;
-            if (tally > upper) {
-                median.* = left.? + (value - left.?) * 0.5;
-                break;
-            }
+        const left = gamma(random, asFloat(lower));
+        const right = gamma(random, remaining + 1);
+        const u = left / (left + right);
+        const lo = empiricalSample(sorted, u);
+        if (even) {
+            const fraction = -std.math.expm1(@log(1 - random.float(f64)) / remaining);
+            const hi = empiricalSample(sorted, u + (1 - u) * fraction);
+            median.* = lo * 0.5 + hi * 0.5;
+        } else {
+            median.* = lo;
         }
     }
     std.mem.sort(f64, &medians, {}, std.sort.asc(f64));
     return .{ quantileSorted(f64, &medians, 0.025), quantileSorted(f64, &medians, 0.975) };
+}
+
+fn empiricalSample(sorted: []const f64, uniform: f64) f64 {
+    const index: usize = @intFromFloat(uniform * asFloat(sorted.len));
+    return sorted[@min(index, sorted.len - 1)];
+}
+
+/// Marsaglia and Tsang's unit-scale Gamma sampler for shape >= 1.
+/// An independent pair gives a Beta variate by normalizing their sum.
+fn gamma(random: std.Random, shape: f64) f64 {
+    const d = shape - 1.0 / 3.0;
+    const c = 1.0 / @sqrt(9 * d);
+    while (true) {
+        const normal = random.floatNorm(f64);
+        const x = c * normal;
+        const v = 1 + x;
+        if (v <= 0) continue;
+        const u = 1 - random.float(f64);
+        const square = normal * normal;
+        // v^3 - 1 in terms of x avoids cancellation near the peak.
+        const centered = x * (3 + x * (3 + x));
+        if (u < 1 - 0.0331 * square * square or
+            @log(u) < 0.5 * square + d * (3 * std.math.log1p(x) - centered))
+            return d * v * v * v;
+    }
 }
 
 /// Flag separated rails only when both sides contain substantial mass and
@@ -1143,4 +1168,19 @@ test "suite metrics compute quantiles, chronological drift and separated rails" 
     try std.testing.expect(!flat.bimodal.?);
     const uniform = (try suiteSummary(allocator, &.{ 1, 2, 3, 4, 5, 6, 7, 8 })).?;
     try std.testing.expect(!uniform.bimodal.?);
+}
+
+test "bootstrap intervals preserve odd and even median distributions" {
+    try std.testing.expectEqual([2]f64{ 4, 9 }, bootstrapMedian(&.{ 4, 9 }));
+    try std.testing.expectEqual([2]f64{ 4, 14 }, bootstrapMedian(&.{ 4, 9, 14 }));
+    try std.testing.expectEqual([2]f64{ 7, 7 }, bootstrapMedian(&.{ 7, 7, 7, 7 }));
+
+    var values: [1001]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = asFloat(i);
+    for ([_][]const f64{ &values, values[0..1000] }) |ordered| {
+        const ci = bootstrapMedian(ordered);
+        try std.testing.expect(ci[0] > 450 and ci[0] < 490);
+        try std.testing.expect(ci[1] > 510 and ci[1] < 550);
+        try std.testing.expectEqual(ci, bootstrapMedian(ordered));
+    }
 }
