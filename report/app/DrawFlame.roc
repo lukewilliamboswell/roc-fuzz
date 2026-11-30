@@ -168,7 +168,15 @@ DrawFlame := [].{
 						}
 					},
 				)
-				geometry = { trees, query, zoom, selection: selection.signal() }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, DrawFlame.focus_key(d.selection), diff))
+				focused = data.lift().map2(
+					selection.signal(),
+					|doc, id| {
+						key = DrawFlame.focus_key(id)
+						frames = Decode.rows(doc, "frames")
+						frames.find_first(|r| Decode.text(r, "frame_id") == key).map_ok(DrawFlame.frame_key) ?? key
+					},
+				)
+				geometry = { trees, query, zoom, focused }.Engine.Signal.map(|d| DrawFlame.layout(d.trees, d.zoom, d.query, d.focused, diff))
 				breadcrumb = trees.map2(
 					zoom,
 					|d, node| Flame.path(d.right, node).map(

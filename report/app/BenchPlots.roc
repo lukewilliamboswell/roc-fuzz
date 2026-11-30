@@ -1,6 +1,7 @@
 import Chart
 import Decode
 import Draw
+import DrawFlame
 import Fmt
 import Stats
 
@@ -203,12 +204,12 @@ BenchPlots := [].{
 		}
 		guides = if mode == Log10 {
 			match anchor {
-				Ok((a, b)) => [1.F64, 1.15, 2].map(
+				Ok((a, b)) => ["Linear", "NLogN", "Quadratic"].map(
 					|p| {
 						ps = cases.fold(
 							[],
 							|rs, r| if r.x >= a {
-								rs.concat(boundary(r.x, b * F64.pow(r.x / a, p)))
+								rs.concat(tupled_ceiling(p, a, b, r.x, boundary))
 							} else {
 								rs
 							},
@@ -449,16 +450,51 @@ BenchPlots := [].{
 		{ svg: svg(600, height, "Measured parameter combinations", "<text x=\"82\" y=\"19\">${Fmt.xml(x_name)}</text><text x=\"5\" y=\"38\">${Fmt.xml(y_name)}</text>${Str.join_with(x_labels, "")}${Str.join_with(rows.map(|r| r.svg), "")}"), hits: rows.map(|r| r.hit) }
 	}
 
-	contribution : Decode.Slice, Str, Str, Str -> Chart.Layout
-	contribution = |data, series, active, focus| {
-		fns = Decode.rows(data, "functions").keep_if(|r| Decode.text(r, "series") == series).take_first(7)
-		cases = Decode.rows(data, "cases").keep_if(|r| Decode.uint(r, "probe_seq") == 0).sort_with(|a, b| number_order(Decode.number(a, "x_value") ?? 0, Decode.number(b, "x_value") ?? 0))
+	function_rows : Decode.Slice, Str -> List(Decode.Row)
+	function_rows = |data, series| {
+		known = Decode.rows(data, "functions").keep_if(|r| Decode.text(r, "series") == series)
+		estimates = Dict.from_list(known.map(|r| (Decode.text(r, "frame_id"), r)))
+		frames = Decode.rows(data, "frames")
+		cases = Decode.rows(data, "cases").keep_if(|r| Decode.uint(r, "probe_seq") == 0)
+		biggest = cases.fold(
+			[],
+			|best, r| if best.is_empty() or case_size(r) > case_size(best) {
+				r
+			} else {
+				best
+			},
+		)
+		big_id = Decode.text(biggest, "case_id")
+		measured = Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series)
+		shares = Dict.from_list(measured.keep_if(|r| Decode.text(r, "case_id") == big_id).map(|r| (Decode.text(r, "frame_id"), Decode.text(r, "share"))))
+		measured_ids = Set.from_list(measured.map(|r| Decode.text(r, "frame_id")))
+		other = frames.keep_if(
+			|r| {
+				id = Decode.text(r, "frame_id")
+				measured_ids.contains(id) and !estimates.contains(id)
+			},
+		).map(|r| r.append(("share_largest", shares.get(Decode.text(r, "frame_id")) ?? "0")).append(("series", series)))
+		known.concat(other).sort_with(|a, b| number_order(Decode.number(b, "share_largest") ?? 0, Decode.number(a, "share_largest") ?? 0))
+	}
+
+	contribution : Decode.Slice, Str, Str, Str, List(Str) -> Chart.Layout
+	contribution = |data, series, active, focus, allowed| {
+		fns = BenchPlots.function_rows(data, series).take_first(7)
+		cases = Decode.rows(data, "cases").keep_if(|r| Decode.uint(r, "probe_seq") == 0 and (allowed.is_empty() or allowed.contains(Decode.text(r, "case_id")))).sort_with(|a, b| number_order(case_size(a), case_size(b)))
 		by_trace = Dict.from_list(Decode.rows(data, "function_cases").keep_if(|r| Decode.text(r, "series") == series).map(|r| ((Decode.text(r, "case_id"), Decode.text(r, "frame_id")), Decode.number(r, "share") ?? 0)))
 		if fns.is_empty() or cases.is_empty() or by_trace.len() == 0 {
 			return empty("No function shares by case were recorded for this series.")
 		}
-		width = 500.F64
-		x_at = |i| 72 + (i.to_f64() + 0.5) * width / cases.len().to_f64()
+		low = case_size(cases.first() ?? [])
+		high = case_size(cases.last() ?? [])
+		x_at = |i| {
+			if high > low {
+				size = case_size(cases.get(i) ?? [])
+				85 + (size - low) * 473 / (high - low)
+			} else {
+				72 + (i.to_f64() + 0.5) * 500 / cases.len().to_f64()
+			}
+		}
 		y_at = |v| 192 - 169 * v
 		layers = fns.fold(
 			{ cumulative: List.repeat(0.F64, cases.len()), marks: [], rank: 0.U64 },
@@ -470,7 +506,7 @@ BenchPlots := [].{
 				upper = next.map_with_index(|v, i| (x_at(i), y_at(v)))
 				lower = acc.cumulative.map_with_index(|v, i| (x_at(i), y_at(v))).rev()
 				color = Chart.color(acc.rank)
-				opacity = if focus.is_empty() or focus == id or focus == name {
+				opacity = if focus.is_empty() or focus == id or focus == name or focus == DrawFlame.frame_key(r) {
 					"0.73"
 				} else {
 					"0.33"
@@ -485,7 +521,23 @@ BenchPlots := [].{
 						} else {
 							""
 						}
-						{ svg: marker, hit: hit("${id}|${case_id}", "${name} · ${Fmt.share(share)}", x, y, 600, 235, 3300 // cases.len(), ((share * 3400).round_to_u64_try() ?? 0).max(100)) }
+						{
+							svg: marker,
+							hit: hit(
+								if share > 0 {
+									"${id}|${case_id}"
+								} else {
+									""
+								},
+								"${name} · ${Fmt.share(share)}",
+								x,
+								y,
+								600,
+								235,
+								3300 // cases.len(),
+								((share * 3400).round_to_u64_try() ?? 0).max(100),
+							),
+						}
 					},
 				).keep_if(|m| !m.hit.id.is_empty())
 				shapes = "<polygon points=\"${coords(upper.concat(lower))}\" fill=\"${color}\" opacity=\"${opacity}\"/>"
@@ -531,6 +583,15 @@ BenchPlots := [].{
 		{ svg: svg(600, 112, "Allocation traffic and working set", Str.join_with(bars, "")), hits: [] }
 	}
 }
+
+tupled_ceiling : Str, F64, F64, F64, (F64, F64 -> List((F64, F64))) -> List((F64, F64))
+tupled_ceiling = |kind, ax, ay, x, boundary| match BenchPlots.ceiling(kind, ax, ay, x) {
+	Ok(cost) => boundary(x, cost)
+	Err(_) => []
+}
+
+case_size : Decode.Row -> F64
+case_size = |r| Decode.number(r, "x_value") ?? (Decode.number(r, "size_value") ?? 0)
 
 number_order : F64, F64 -> [Before, Same, After]
 number_order = |a, b| if a < b {

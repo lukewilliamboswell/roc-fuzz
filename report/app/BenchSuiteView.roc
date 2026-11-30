@@ -2,13 +2,14 @@ import pf.Engine exposing [Elem, Signal]
 import pf.Html
 import Api
 import BenchPlots
+import BenchRuns
+import BenchSource
 import Chart
 import Decode
 import DrawFlame
 import Fmt
 import ReportTable
 import SliceUi
-import Stats
 
 BenchSuiteView := [].{
 	col = ReportTable.column
@@ -182,7 +183,7 @@ BenchSuiteView := [].{
 									["Scaling", "Parameters", "Summary", "Functions", "Allocations", "Runs", "Flame"],
 									|mode| match mode {
 										"Parameters" => Html.div("suite-lenses", [plot_controls, BenchSuiteView.parameters(d, axes, metric, chosen, active, controls)])
-										"Functions" => Html.div("suite-lenses", [series_control, BenchSuiteView.functions(d, series, chosen, active, focus, case_)])
+										"Functions" => Html.div("suite-lenses", [series_control, BenchSuiteView.functions(d, series, chosen, active, focus, case_, allowed)])
 										"Allocations" => BenchSuiteView.allocations(d, case_, metric_rows, focus)
 										"Runs" => BenchSuiteView.runs(path, key, case_, metric_rows)
 										"Flame" => Html.div("suite-lenses", [series_control, BenchSuiteView.flame_graph(path, key, all_cases, case_, scenario, series, compare, focus)])
@@ -228,7 +229,7 @@ BenchSuiteView := [].{
 										)
 									},
 								),
-								BenchSuiteView.source_focus(d, key, focus.signal()),
+								BenchSource.view(d, key, focus.signal(), chosen),
 							],
 						)
 					},
@@ -576,11 +577,11 @@ BenchSuiteView := [].{
 		},
 	)
 
-	functions : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Signal(ctx, Decode.Row) -> Elem(ctx)
+	functions : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str), Signal(ctx, Decode.Row), Signal(ctx, List(Str)) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	functions = |data, series_key, chosen, case_cell, focus, case_| {
-		rows = data.map2(series_key, |d, key| Decode.rows(d, "functions").keep_if(|r| Decode.text(r, "series") == key))
-		geometry = { data, series_key, chosen, focus: focus.signal() }.Engine.Signal.map(|v| BenchPlots.contribution(v.data, v.series_key, v.chosen, v.focus))
+	functions = |data, series_key, chosen, case_cell, focus, case_, allowed| {
+		rows = data.map2(series_key, BenchPlots.function_rows)
+		geometry = { data, series_key, chosen, focus: focus.signal().map(DrawFlame.focus_key), allowed }.Engine.Signal.map(|v| BenchPlots.contribution(v.data, v.series_key, v.chosen, v.focus, v.allowed))
 		Engine.when(
 			case_.map2(series_key, |row, series| series == "cpu" and Decode.uint(row, "unwind_samples") + Decode.uint(row, "unwind_dropped") > 0 and BenchSuiteView.unwind(row).rate < 0.8),
 			||
@@ -674,110 +675,9 @@ BenchSuiteView := [].{
 		request = base.map2(case_, |url, row| BenchSuiteView.case_url(url, row, "runs"))
 		Engine.when(
 			request.map(|u| !u.is_empty()),
-			|| Engine.remount_on(
-				request,
-				|| Api.slice(
-					token,
-					request,
-					|data| {
-						rs = data.map(|d| Decode.rows(d, "runs"))
-						Html.div(
-							"suite-lenses",
-							[
-								Html.p("These strips share a run index. Compare retired instructions against time and frequency to distinguish code changes from scheduling effects.", "muted"),
-								Engine.when(
-									rs.map(|xs| !xs.is_empty()),
-									|| Html.div(
-										"",
-										[
-											BenchSuiteView.run_strip(rs, "ns", "Wall time (ns)"),
-											BenchSuiteView.run_strip(rs, "instructions", "Retired instructions"),
-											BenchSuiteView.run_strip(rs, "ipc", "Instructions per cycle"),
-											BenchSuiteView.run_strip(rs, "effective_ghz", "Effective frequency (GHz)"),
-										],
-									),
-									|| Html.p("No synchronized run samples were recorded for this case.", "muted"),
-								),
-								Engine.when(
-									rs.map(|xs| xs.len() > 1),
-									|| Html.div(
-										"",
-										[
-											Chart.view("bench-run-histogram", "Wall-time distribution", rs.map(BenchSuiteView.histogram), |_| []),
-											Html.p_s(
-												{ rows: rs, metrics: metrics.lift() }.Engine.Signal.map(
-													|v| {
-														timing = v.metrics.find_first(|row| Decode.text(row, "metric") == "ns") ?? []
-														bounds = Str.join_with(["q1", "median", "q3"].map(|column| Decode.text(timing, column)), " / ")
-														ci = Decode.text(timing, "ci_low")
-														"Histogram of ${v.rows.len().to_str()} displayed samples. Q1 / median / Q3 from all runs: ${bounds} ns${
-															if ci.is_empty() {
-																""
-															} else {
-																" · 95% CI ${ci}–${Decode.text(timing, "ci_high")} ns"
-															}
-														}."
-													},
-												),
-												[Engine.class("muted")],
-											),
-										],
-									),
-									|| Engine.text(""),
-								),
-								ReportTable.named("Synchronized samples", [BenchSuiteView.col("run_idx", "Run"), BenchSuiteView.col("ns", "ns"), BenchSuiteView.col("instructions", "Instructions"), BenchSuiteView.col("cycles", "Cycles"), BenchSuiteView.col("ipc", "IPC"), BenchSuiteView.col("effective_ghz", "GHz")], rs),
-							],
-						)
-					},
-				),
-			),
+			|| Engine.remount_on(request, || Api.slice(token, request, |data| BenchRuns.view(data, metrics.lift()))),
 			|| Html.p("No case selected.", "muted"),
 		)
-	}
-
-	run_strip : Signal(ctx, List(Decode.Row)), Str, Str -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	run_strip = |rows, column, label| Engine.when(
-		rows.map(|rs| rs.any(|r| !Decode.text(r, column).is_empty())),
-		|| {
-			id = "bench-run-${column}"
-			Chart.view(id, label, rows.map(|rs| Chart.layout(id, "Run index", label, Linear, Lines, SliceUi.series(rs, "run_idx", "", "run_idx", [(column, label)]))), |_| [])
-		},
-		|| Engine.text(""),
-	)
-
-	histogram : List(Decode.Row) -> Chart.Layout
-	histogram = |rs| {
-		values = rs.fold(
-			[],
-			|xs, r| match Decode.number(r, "ns") {
-				Ok(n) => xs.append(n)
-				Err(_) => xs
-			},
-		)
-		count = 12.U64
-		lo = Stats.min(values)
-		hi = Stats.max(values)
-		bins = values.fold(
-			Dict.empty(),
-			|map, v| {
-				i = Chart.bin(lo, hi, v, count)
-				n = map.get(i) ?? 0.U64
-				map.insert(i, n + 1)
-			},
-		)
-		ps = (0.U64).until(count).map(
-			|i| {
-				n = bins.get(i) ?? 0
-				x = if hi > lo {
-					lo + i.to_f64() * (hi - lo) / count.to_f64()
-				} else {
-					lo + i.to_f64() - (count // 2).to_f64()
-				}
-				{ x, y: n.to_f64(), id: "", label: "${Fmt.fixed(x, 1)} ns bin · ${n.to_str()} samples", series: 0 }
-			},
-		).collect()
-		Chart.layout("bench-run-histogram", "Wall time bin (ns)", "Samples", Linear, Bars, ps)
 	}
 
 	flame_graph : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, List(Decode.Row)), Signal(ctx, Decode.Row), Signal(ctx, Bool), Signal(ctx, Str), Engine.Cell(st, Str), Engine.Cell(st, Str) -> Elem(ctx)
@@ -857,108 +757,6 @@ BenchSuiteView := [].{
 		)
 	}
 
-	source_focus : Signal(ctx, Decode.Slice), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	source_focus = |data, token, focus| {
-		selection = data.map2(
-			focus,
-			|d, raw| {
-				id = DrawFlame.focus_key(raw)
-				functions_ = Decode.rows(d, "functions").concat(Decode.rows(d, "frames"))
-				chosen = functions_.find_first(|r| !id.is_empty() and (Decode.text(r, "frame_id") == id or DrawFlame.frame_key(r) == id or Decode.text(r, "name") == id)) ?? []
-				module_ = Decode.text(chosen, "module")
-				snapshot = Decode.rows(d, "sources").find_first(|r| !module_.is_empty() and Decode.text(r, "module") == module_) ?? []
-				{
-					source: Decode.text(snapshot, "source_id"),
-					line: if Decode.uint(chosen, "decl_line") > 0 {
-						Decode.uint(chosen, "decl_line")
-					} else {
-						Decode.uint(chosen, "line")
-					},
-					name: Decode.text(chosen, "name"),
-					module_,
-				}
-			},
-		)
-		Engine.when(
-			selection.map(|v| !v.name.is_empty()),
-			|| {
-				id = selection.map(|v| v.source)
-				Html.section(
-					"Selected function",
-					"suite-panel",
-					[
-						Engine.element("h3", [], [Engine.text_s(selection.map(|v| v.name))]),
-						Html.p_s(
-							selection.map(
-								|v| "${v.module_}${
-									if v.line > 0 {
-										" · line ${v.line.to_str()}"
-									} else {
-										""
-									}
-								}",
-							),
-							[Engine.class("mono muted")],
-						),
-						Engine.when(
-							id.map(|v| !v.is_empty()),
-							|| Engine.remount_on(
-								id,
-								|| Api.slice(
-									token,
-									id.map(|v| "/api/source/${v}"),
-									|body|
-										Engine.state(
-											False,
-											|expanded| {
-												content = body.lift().map(|b| Decode.text(Decode.first(b, "source"), "content").split_on("\n"))
-												text = { content, here: selection.lift().lift().map(|v| v.line), all: expanded.signal() }.Engine.Signal.map(
-													|v| {
-														start = if v.all or v.here < 6 {
-															0
-														} else {
-															v.here - 6
-														}
-														stop = if v.all {
-															v.content.len()
-														} else {
-															13
-														}
-														Str.join_with(v.content.sublist({ start, len: stop }).map_with_index(|line, i| "${(start + i + 1).to_str()}  ${line}"), "\n")
-													},
-												)
-												Html.div(
-													"",
-													[
-														Engine.when(body.lift().map(|b| Decode.text(Decode.first(b, "source"), "mtime_mismatch") == "1"), || Html.p("The source differed from the file used to build the executable.", "banner warn"), || Engine.text("")),
-														Engine.element("pre", [Engine.class("suite-source")], [Engine.text_s(text)]),
-														Html.action_button(
-															expanded.signal().map(
-																|all| if all {
-																	"Show excerpt"
-																} else {
-																	"Show full file"
-																},
-															),
-															Engine.const(False),
-															[],
-															expanded.update(|all| !all),
-														),
-													],
-												)
-											},
-										),
-								),
-							),
-							|| Html.p("No source snapshot is available for this function.", "muted"),
-						),
-					],
-				)
-			},
-			|| Engine.text(""),
-		)
-	}
 }
 
 friendly : Str -> Str
