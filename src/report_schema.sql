@@ -337,7 +337,9 @@ CREATE TABLE fuzz_regions (
     baseline_reallocs INTEGER,
     baseline_requested_bytes INTEGER,
     baseline_peak_live_bytes INTEGER,
-    baseline_status TEXT
+    baseline_status TEXT,
+    observed_inputs INTEGER,
+    sampled_inputs INTEGER
 );
 
 CREATE TABLE fuzz_goals (

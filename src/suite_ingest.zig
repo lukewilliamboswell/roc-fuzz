@@ -96,6 +96,7 @@ pub const State = struct {
                 const witness = try witnessId(d, get(parsed, "input_sha256"));
                 try insert(a, d, "fuzz_worst_frontier", "target_id,witness_id", .{ target, witness }, "metric per_byte per_byte_floor budget_limit size_class_bytes typical_median worst_value", parsed);
             },
+            .fuzz_region_summary => try fuzzRegionSummary(a, d, target, parsed),
             .fuzz_report => try fuzzReport(a, d, target, parsed),
             .bench_case => try benchCase(a, d, target, self.probe_seq, parsed),
             .bench_report => try benchReport(a, d, target, self.probe_seq, parsed),
@@ -426,6 +427,18 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     }
 }
 
+fn fuzzRegionSummary(a: Allocator, d: db.Database, target: i64, report: Json) !void {
+    const scope = str(get(report, "scope_kind")) orelse return error.MissingRegionScope;
+    if (!std.mem.eql(u8, scope, "exploration_p50") and !std.mem.eql(u8, scope, "exploration_p95") and !std.mem.eql(u8, scope, "exploration_max")) return error.InvalidRegionScope;
+    try fuzzRegions(a, d, target, null, scope, "", get(report, "regions"), "unbaselined", .null);
+    if (!std.mem.eql(u8, scope, "exploration_p50")) return;
+    const dropped = int(get(report, "dropped_observations")) orelse 0;
+    if (dropped > 0 or boolean(get(report, "interrupted_capture"))) try d.run(
+        "INSERT INTO notes(target_id,severity,code,message) VALUES (?,'caveat','fuzz_region_partial',?)",
+        .{ target, try std.fmt.allocPrint(a, "Exploration region capture is partial ({d} observations exceeded the region inventory).", .{dropped}) },
+    );
+}
+
 fn fuzzExample(d: db.Database, target: i64, example: Json) !i64 {
     const name = str(get(example, "name")) orelse return error.MissingExampleName;
     const witness = try witnessId(d, get(example, "input_sha256")) orelse return error.MissingExampleWitness;
@@ -496,9 +509,9 @@ fn fuzzRegions(a: Allocator, d: db.Database, target: i64, example: ?i64, scope: 
             \\INSERT INTO fuzz_regions(
             \\ target_id,scope_kind,example_id,parent_region_id,name,occurrence,complete,
             \\ allocs,reallocs,deallocs,requested_bytes,entry_live_allocs,entry_live_bytes,exit_live_allocs,exit_live_bytes,peak_live_bytes,
-            \\ baseline_allocs,baseline_reallocs,baseline_requested_bytes,baseline_peak_live_bytes,baseline_status)
-            \\VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING region_id
-        , .{ target, scope, example, parent, str(get(region, "name")), int(get(region, "occurrence")), boolean(get(region, "complete")), allocs, reallocs, int(get(stats, "deallocs")), requested, int(get(stats, "entry_live_allocs")), int(get(stats, "entry_live_bytes")), int(get(stats, "exit_live_allocs")), int(get(stats, "exit_live_bytes")), peak, limits[0], limits[1], limits[2], limits[3], status });
+            \\ baseline_allocs,baseline_reallocs,baseline_requested_bytes,baseline_peak_live_bytes,baseline_status,observed_inputs,sampled_inputs)
+            \\VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING region_id
+        , .{ target, scope, example, parent, str(get(region, "name")), int(get(region, "occurrence")), boolean(get(region, "complete")), allocs, reallocs, int(get(stats, "deallocs")), requested, int(get(stats, "entry_live_allocs")), int(get(stats, "entry_live_bytes")), int(get(stats, "exit_live_allocs")), int(get(stats, "exit_live_bytes")), peak, limits[0], limits[1], limits[2], limits[3], status, int(get(region, "observed_inputs")), int(get(region, "sampled_inputs")) });
         try ids.put(a, local, id);
     }
 }

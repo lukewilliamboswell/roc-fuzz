@@ -44,6 +44,7 @@ pub fn main(init: std.process.Init) !void {
         try expectText(instrumented, "SELECT kind || ':' || name FROM targets", "fuzz:counter-walk");
         try expectInt(instrumented, "SELECT count(*)>0 FROM fuzz_progress_ticks WHERE attempted>0 AND accepted>0", 1);
         try expectInt(instrumented, "SELECT count(*) FROM fuzz_progress_ticks WHERE decode_rejected+property_rejected>attempted", 0);
+        try expectInt(instrumented, "SELECT count(DISTINCT scope_kind) FROM fuzz_regions WHERE scope_kind LIKE 'exploration_%' AND observed_inputs>0 AND sampled_inputs>0", 3);
     }
     for (args[1..]) |path| {
         for ([_][]const u8{ "-wal", "-shm" }) |suffix| {

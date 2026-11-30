@@ -106,21 +106,37 @@ const profile_probe = [_]Query{
 };
 const probe_rows = Query{ .key = "probes", .statement = "SELECT * FROM probes WHERE target_id=?1 ORDER BY probe_id DESC", .requires_table = "probes" };
 
-const runs = [_]Query{.{
-    .key = "runs",
-    .statement =
-    \\WITH RECURSIVE last(n) AS (
-    \\ SELECT max(run_idx) FROM bench_run_samples WHERE case_id=?2
-    \\), chosen(run_idx, final_idx, stride) AS (
-    \\ SELECT 0,n,max(1,(n+1998)/1999) FROM last WHERE n IS NOT NULL
-    \\ UNION ALL SELECT min(run_idx+stride,final_idx),final_idx,stride FROM chosen WHERE run_idx<final_idx
-    \\)
-    \\SELECT r.run_idx,r.ns,r.instructions,r.cycles,1.0*r.instructions/nullif(r.cycles,0) AS ipc,
-    \\ 1.0*r.cycles/nullif(r.ns,0) AS effective_ghz
-    \\FROM chosen JOIN bench_run_samples r ON r.run_idx=chosen.run_idx
-    \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND r.case_id=?2 ORDER BY r.run_idx
-    ,
-}};
+const runs = [_]Query{
+    .{
+        .key = "runs",
+        .statement =
+        \\WITH RECURSIVE last(n) AS (
+        \\ SELECT max(run_idx) FROM bench_run_samples WHERE case_id=?2
+        \\), chosen(run_idx, final_idx, stride) AS (
+        \\ SELECT 0,n,max(1,(n+1998)/1999) FROM last WHERE n IS NOT NULL
+        \\ UNION ALL SELECT min(run_idx+stride,final_idx),final_idx,stride FROM chosen WHERE run_idx<final_idx
+        \\)
+        \\SELECT r.run_idx,r.ns,r.instructions,r.cycles,1.0*r.instructions/nullif(r.cycles,0) AS ipc,
+        \\ 1.0*r.cycles/nullif(r.ns,0) AS effective_ghz
+        \\FROM chosen CROSS JOIN bench_run_samples r ON r.case_id=?2 AND r.run_idx=chosen.run_idx
+        \\ WHERE EXISTS (SELECT 1 FROM bench_cases c WHERE c.case_id=?2 AND c.target_id=?1) ORDER BY r.run_idx
+        ,
+    },
+    .{
+        .key = "histogram",
+        .statement =
+        \\WITH limits(lo,hi) AS (
+        \\ SELECT min(s.ns),max(s.ns) FROM bench_run_samples s
+        \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND s.case_id=?2
+        \\), buckets(bin,n) AS (
+        \\ SELECT coalesce(min(11,CAST(12.0*(s.ns-lo)/nullif(hi-lo,0) AS INTEGER)),0),count(*)
+        \\ FROM bench_run_samples s CROSS JOIN limits WHERE s.case_id=?2 AND lo IS NOT NULL GROUP BY 1
+        \\)
+        \\SELECT bin,lo+bin*(hi-lo)/12.0 AS lo,lo+(bin+1)*(hi-lo)/12.0 AS hi,n AS count
+        \\FROM buckets CROSS JOIN limits ORDER BY bin
+        ,
+    },
+};
 
 const flame_cte =
     \\WITH w AS (
@@ -607,11 +623,25 @@ test "suite endpoints read independent slices and preserve raw witnesses" {
     const diff = State.handle(&state, reply, "bench/4/flame", flame_req);
     try std.testing.expectEqual(@as(u16, 200), diff.status);
     try std.testing.expect(std.mem.indexOf(u8, diff.body, "\"delta_pp\":0") != null);
+    // Exercise the indexed display path separately from exact histogram
+    // counts with more rows than a browser needs to draw.
+    try writer.exec(
+        \\WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3999)
+        \\INSERT INTO bench_run_samples(case_id,run_idx,ns,instructions,cycles)
+        \\SELECT 1,i,10+(i%12),40,20 FROM n
+    );
     var runs_req = get;
     runs_req.query = "case=1";
     const samples = State.handle(&state, reply, "bench/4/runs", runs_req);
     try std.testing.expectEqual(@as(u16, 200), samples.status);
     try std.testing.expect(std.mem.indexOf(u8, samples.body, "\"ipc\":2") != null);
+    const run_read = try std.json.parseFromSlice(std.json.Value, reply, samples.body, .{});
+    const display = run_read.value.object.get("runs").?.array.items;
+    try std.testing.expect(display.len <= 2000);
+    try std.testing.expectEqual(@as(i64, 3999), display[display.len - 1].object.get("run_idx").?.integer);
+    var count: i64 = 0;
+    for (run_read.value.object.get("histogram").?.array.items) |bin| count += bin.object.get("count").?.integer;
+    try std.testing.expectEqual(@as(i64, 4000), count);
     try std.testing.expectEqual(@as(u16, 200), State.handle(&state, reply, "source/1", get).status);
     try std.testing.expectEqualSlices(u8, &.{ 'r', 0, 255 }, State.handle(&state, reply, raw_path, get).body);
     try std.testing.expectEqual(@as(u16, 404), State.handle(&state, reply, "bench/1", get).status);

@@ -13,6 +13,7 @@ const quality = @import("quality_runner.zig");
 const Allocator = std.mem.Allocator;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 extern "c" fn sysconf(name: c_int) c_long;
+extern "c" fn fileno(file: *std.c.FILE) c_int;
 
 pub const Kind = enum {
     solve,
@@ -369,7 +370,18 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             };
         },
     }
-    var child = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .stdout = .pipe, .pgid = if (options.probe == null) 0 else null });
+    const log_path = try std.fmt.allocPrintSentinel(a, "{s}/worker-{d}.log", .{ scratch, member.id }, 0);
+    const log_file = std.c.fopen(log_path, "w+b") orelse return error.CannotCreateSuiteWorkerLog;
+    defer _ = std.c.fclose(log_file);
+    const log_fd = fileno(log_file);
+    const log_output: std.Io.File = .{ .handle = log_fd, .flags = .{ .nonblocking = false } };
+    var child = try std.process.spawn(io, .{
+        .argv = args.items,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .{ .file = log_output },
+        .pgid = if (options.probe == null) 0 else null,
+    });
     const group = if (options.probe == null) -child.id.? else child.id.?;
     defer {
         _ = std.c.kill(group, .KILL);
@@ -443,8 +455,9 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     }
     if (stopped) |message| return .{ .status = .@"error", .summary = message };
     const bits: u32 = @bitCast(status_bits);
+    const diagnostic = if (std.c.W.IFEXITED(bits) and std.c.W.EXITSTATUS(bits) == 0) null else workerDiagnostic(a, io, log_path, log_fd);
     if (std.c.W.IFSIGNALED(bits)) {
-        return .{ .status = .@"error", .summary = try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}) };
+        return .{ .status = .@"error", .summary = diagnostic orelse try std.fmt.allocPrint(a, "Worker terminated by {s}", .{@tagName(std.c.W.TERMSIG(bits))}) };
     }
     if (pending.items.len != 0) return .{ .status = .@"error", .summary = "Worker ended during a telemetry frame" };
     if (!std.c.W.IFEXITED(bits)) return .{ .status = .@"error", .summary = "Worker did not report an exit status" };
@@ -457,13 +470,33 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
             4 => .passed_bounded,
             5 => .improved,
             else => .@"error",
-        } };
+        }, .summary = diagnostic };
     }
     return .{ .status = switch (code) {
         0 => .verified,
         1 => .finding,
         else => .@"error",
-    } };
+    }, .summary = diagnostic };
+}
+
+fn workerDiagnostic(a: Allocator, io: std.Io, path: []const u8, fd: c_int) ?[]const u8 {
+    const length = (std.Io.Dir.cwd().statFile(io, path, .{}) catch return null).size;
+    var buffer: [16 * 1024]u8 = undefined;
+    const offset = length -| buffer.len;
+    const n = std.c.pread(fd, &buffer, @min(length, buffer.len), @intCast(offset));
+    if (n <= 0) return null;
+    var lines = std.mem.splitScalar(u8, buffer[0..@intCast(n)], '\n');
+    var fallback: ?[]const u8 = null;
+    var finding: ?[]const u8 = null;
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line.len > 1024 or !std.unicode.utf8ValidateSlice(line)) continue;
+        fallback = line;
+        for ([_][]const u8{ "[roc crashed]", "[roc expect failed]", "[roc-star leak]", "roc-star profile:", "roc-star bench:" }) |prefix| {
+            if (std.mem.startsWith(u8, line, prefix)) finding = line;
+        }
+    }
+    return a.dupe(u8, finding orelse fallback orelse return null) catch null;
 }
 
 pub fn probeCli(argc: usize, argv: [*][*:0]u8) noreturn {
