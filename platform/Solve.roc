@@ -1035,6 +1035,7 @@ SuiteQuery : [Prove, Find(List(U64)), Enumerate(U64)]
 
 run_claim! : U64, Str, Solve.Vars(v), (v -> Solve.Claim), U64, List(Str), SuiteQuery => U8
 run_claim! = |index, name, vars, claim, budget, variable_names, query| {
+	Telemetry.row!(11, [("claim_index", index.to_str())])
 	kind = match query {
 		Prove => "prove"
 		Find(values) => if values.is_empty() {
@@ -1050,7 +1051,10 @@ run_claim! = |index, name, vars, claim, budget, variable_names, query| {
 		("query_kind", Telemetry.string(kind)),
 		("conflict_budget", Telemetry.unsigned(budget)),
 	]
-	match compile(vars, claim, |_| []) {
+	Solve.Vars.(declare) = vars
+	declared = declare(symbolic)
+	Solve.Claim.(raw) = claim(declared.value)
+	match Engine.compile_report(declared.source.decls, raw) {
 		Err(problem) => claim_problem!(base, problem)
 		Ok(compiled) => {
 			size = Engine.size(compiled)
@@ -1065,7 +1069,11 @@ run_claim! = |index, name, vars, claim, budget, variable_names, query| {
 				_ => []
 			}
 			match claim_answer(compiled, query, budget) {
-				Err(problem) => claim_problem!(fields, problem)
+				Err(problem) => {
+					status = claim_problem!(fields, problem)
+					report_blast!(index, compiled)
+					status
+				}
 				Ok(result) => {
 					Telemetry.row!(
 						7,
@@ -1077,6 +1085,7 @@ run_claim! = |index, name, vars, claim, budget, variable_names, query| {
 							("restarts", result.effort.restarts.to_str()),
 						]),
 					)
+					report_blast!(index, compiled)
 					var $solution_index = 0
 					for values in result.solutions {
 						report_solution!(index, $solution_index, compiled, values, variable_names, proposed)
@@ -1140,6 +1149,41 @@ claim_answer = |compiled, query, budget| match query {
 	}
 }
 
+report_blast! : U64, Engine.Compiled => {}
+report_blast! = |claim_index, compiled| {
+	match compiled.net.profile {
+		Tracked(profile) => {
+			for (name, width) in profile.ops.keys() {
+				cost = profile.ops.get((name, width)) ?? { count: 0, clauses: 0 }
+				Telemetry.row!(
+					9,
+					[
+						("claim_index", claim_index.to_str()),
+						("op_name", Telemetry.string(name)),
+						("width_bits", width.to_str()),
+						("op_count", cost.count.to_str()),
+						("clauses_added", cost.clauses.to_str()),
+					],
+				)
+			}
+			# The remaining clauses are domain constraints, the constant wire,
+			# and the clauses that ask the chosen question.
+			total = Engine.size(compiled).clauses
+			Telemetry.row!(
+				9,
+				[
+					("claim_index", claim_index.to_str()),
+					("op_name", Telemetry.string("query_and_domain")),
+					("width_bits", "0"),
+					("op_count", "1"),
+					("clauses_added", (total - profile.attributed).to_str()),
+				],
+			)
+		}
+		Untracked => {}
+	}
+}
+
 report_solution! : U64, U64, Engine.Compiled, List(U64), List(Str), List(U64) => {}
 report_solution! = |claim_index, solution_index, compiled, values, names, proposed| {
 	var $var_order = 0
@@ -1192,6 +1236,34 @@ report_solution! = |claim_index, solution_index, compiled, values, names, propos
 			],
 		)
 		$var_order = $var_order + 1
+	}
+	for node in Term.evaluation(compiled.term, values, names) {
+		parent = match node.parent {
+			Ok(id) => id.to_str()
+			Err(Root) => "null"
+		}
+		(value, signed, holds, defined) = match node.result {
+			Ok(Word(word, width)) => (Telemetry.unsigned(word), signed_number(word, width).to_str(), "null", "true")
+			Ok(Bit(bit)) => ("null", "null", Telemetry.boolean(bit), "true")
+			Err(_) => ("null", "null", "null", "false")
+		}
+		Telemetry.row!(
+			10,
+			[
+				("claim_index", claim_index.to_str()),
+				("solution_index", solution_index.to_str()),
+				("node_id", node.id.to_str()),
+				("parent_node_id", parent),
+				("label", Telemetry.string(node.label)),
+				("op_name", Telemetry.string(node.op_name)),
+				("width_bits", node.width.to_str()),
+				("value_u64", value),
+				("signed_i64", signed),
+				("defined", defined),
+				("claim_holds", holds),
+				("is_fault_origin", Telemetry.boolean(node.fault_origin)),
+			],
+		)
 	}
 }
 

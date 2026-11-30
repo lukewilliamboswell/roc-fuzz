@@ -57,9 +57,16 @@ Engine := [].{
 	## `compile`, with further claims built over the same free variables for
 	## questions to assume.
 	compile_with : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
-	compile_with = |decls, raw, raw_extras| {
+	compile_with = |decls, raw, raw_extras| build(decls, raw, raw_extras, Circuit.new({}))
+
+	## Compile once with operator-level clause accounting enabled.
+	compile_report : List(Decl), Term -> Try(Compiled, Term.Fault)
+	compile_report = |decls, raw| build(decls, raw, [], { ..Circuit.new({}), profile: Tracked({ attributed: 0, ops: Dict.empty() }) })
+
+	build : List(Decl), Term, List(Term), Circuit.Net -> Try(Compiled, Term.Fault)
+	build = |decls, raw, raw_extras, initial| {
 		term = Term.elaborate(raw)?
-		var $net = Circuit.new({})
+		var $net = initial
 		var $inputs = List.with_capacity(decls.len())
 		var $free = []
 		var $domain = Circuit.yes

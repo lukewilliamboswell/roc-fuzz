@@ -14,7 +14,11 @@ Circuit := [].{
 		next : I32,
 		ands : Dict(U64, I32),
 		xors : Dict(U64, I32),
+		profile : [Untracked, Tracked(Profile)],
 	}
+
+	OpCost : { count : U64, clauses : U64 }
+	Profile : { attributed : U64, ops : Dict((Str, U8), OpCost) }
 
 	Word : List(I32)
 
@@ -25,7 +29,7 @@ Circuit := [].{
 	no = -1
 
 	new : {} -> Net
-	new = |{}| { clauses: [1, 0], count: 1, next: 2, ands: Dict.empty(), xors: Dict.empty() }
+	new = |{}| { clauses: [1, 0], count: 1, next: 2, ands: Dict.empty(), xors: Dict.empty(), profile: Untracked }
 
 	## How many variables the net uses, the constant included.
 	variables : Net -> U64
@@ -33,8 +37,8 @@ Circuit := [].{
 
 	fresh : Net -> (Net, I32)
 	fresh = |net| {
-		{ clauses, count, next, ands, xors } = net
-		({ clauses, count, next: next + 1, ands, xors }, next)
+		{ clauses, count, next, ands, xors, profile } = net
+		({ clauses, count, next: next + 1, ands, xors, profile }, next)
 	}
 
 	## `width` fresh wires, most significant first in variable order (the
@@ -42,21 +46,21 @@ Circuit := [].{
 	## returned as a word.
 	input : Net, U64 -> (Net, Word)
 	input = |net, width| {
-		{ clauses, count, next, ands, xors } = net
+		{ clauses, count, next, ands, xors, profile } = net
 		var $bits = List.with_capacity(width)
 		var $i = 0
 		while $i < width {
 			$bits = $bits.append(next + (width - 1 - $i).to_i32_wrap())
 			$i = $i + 1
 		}
-		({ clauses, count, next: next + width.to_i32_wrap(), ands, xors }, $bits)
+		({ clauses, count, next: next + width.to_i32_wrap(), ands, xors, profile }, $bits)
 	}
 
 	## Add a clause as it stands.
 	require : Net, List(I32) -> Net
 	require = |net, lits| {
-		{ clauses, count, next, ands, xors } = net
-		{ clauses: clauses.concat(lits).append(0), count: count + 1, next, ands, xors }
+		{ clauses, count, next, ands, xors, profile } = net
+		{ clauses: clauses.concat(lits).append(0), count: count + 1, next, ands, xors, profile }
 	}
 
 	key : I32, I32 -> U64
@@ -85,9 +89,9 @@ Circuit := [].{
 			match net.ands.get(k) {
 				Ok(out) => (net, out)
 				Err(_) => {
-					{ clauses, count, next, ands, xors } = net
+					{ clauses, count, next, ands, xors, profile } = net
 					added = clauses.append(-lo).append(-hi).append(next).append(0).append(lo).append(-next).append(0).append(hi).append(-next).append(0)
-					({ clauses: added, count: count + 3, next: next + 1, ands: ands.insert(k, next), xors }, next)
+					({ clauses: added, count: count + 3, next: next + 1, ands: ands.insert(k, next), xors, profile }, next)
 				}
 			}
 		}
@@ -138,10 +142,10 @@ Circuit := [].{
 					},
 				)
 				Err(_) => {
-					{ clauses, count, next, ands, xors } = net
+					{ clauses, count, next, ands, xors, profile } = net
 					added = clauses.append(-lo).append(-hi).append(-next).append(0).append(lo).append(hi).append(-next).append(0).append(lo).append(-hi).append(next).append(0).append(-lo).append(hi).append(next).append(0)
 					(
-						{ clauses: added, count: count + 4, next: next + 1, ands, xors: xors.insert(k, next) },
+						{ clauses: added, count: count + 4, next: next + 1, ands, xors: xors.insert(k, next), profile },
 						if flipped {
 							-next
 						} else {
