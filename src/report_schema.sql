@@ -239,6 +239,14 @@ CREATE TABLE bench_function_growth (
     PRIMARY KEY (target_id, series, frame_id)
 );
 
+CREATE TABLE bench_function_case_weights (
+    case_id INTEGER NOT NULL REFERENCES bench_cases(case_id),
+    frame_id INTEGER NOT NULL REFERENCES frames(frame_id),
+    series TEXT NOT NULL,
+    share REAL NOT NULL,
+    PRIMARY KEY (case_id, frame_id, series)
+);
+
 CREATE TABLE bench_alloc_sites (
     site_id INTEGER PRIMARY KEY,
     target_id INTEGER NOT NULL REFERENCES targets(target_id),

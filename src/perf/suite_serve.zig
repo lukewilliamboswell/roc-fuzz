@@ -4,7 +4,7 @@ const std = @import("std");
 const db = @import("../report_db.zig");
 const serve = @import("serve.zig");
 
-const Query = struct { key: []const u8, statement: [:0]const u8 };
+const Query = struct { key: []const u8, statement: [:0]const u8, requires_table: ?[]const u8 = null };
 const eql = std.mem.eql;
 
 fn scoped(comptime key: []const u8, comptime table: []const u8, comptime order: []const u8) Query {
@@ -43,6 +43,8 @@ const overview = [_]Query{
 };
 
 const bench = [_]Query{
+    .{ .key = "run_meta", .statement = "SELECT * FROM run_meta WHERE id=1 AND ?1>0" },
+    scoped("notes", "notes", "note_id"),
     scoped("cases", "bench_cases", "case_index,probe_seq,case_id"),
     forCases("params", "bench_case_params", "case_id,param_name"),
     forCases("metrics", "bench_case_metrics", "case_id,metric"),
@@ -67,13 +69,16 @@ const model = [_]Query{
     scoped("events", "model_events", "event_name"),
     scoped("traces", "model_trace_steps", "trace_id,step_idx"),
     scoped("edges", "model_abstract_edges", "edge_id"),
-    .{ .key = "companion", .statement = "SELECT t.* FROM targets t JOIN model_runs m ON t.target_id=m.paired_target_id WHERE m.target_id=?1" },
+    .{ .key = "companion", .statement = "SELECT t.*,f.mode,f.outside_rejects,f.trace_len_p50,f.trace_len_max FROM targets t" ++
+        " JOIN model_runs m ON t.target_id=m.paired_target_id LEFT JOIN model_runs f ON f.target_id=t.target_id WHERE m.target_id=?1" },
+    .{ .key = "companion_histogram", .statement = "SELECT h.* FROM model_trace_histogram h JOIN model_runs m ON m.paired_target_id=h.target_id WHERE m.target_id=?1 ORDER BY minimum", .requires_table = "model_trace_histogram" },
+    .{ .key = "companion_goals", .statement = "SELECT g.* FROM fuzz_goals g JOIN model_runs m ON m.paired_target_id=g.target_id WHERE m.target_id=?1 ORDER BY name" },
 };
 const solve = [_]Query{
     scoped("claims", "solve_claims", "claim_id"),
     forClaims("variables", "solve_variables", "claim_id,solution_index,var_order"),
     forClaims("blast_ops", "solve_blast_ops", "claim_id,clauses_added DESC,op_name,width_bits"),
-    forClaims("eval_nodes", "solve_eval_nodes", "claim_id,node_id"),
+    forClaims("eval_nodes", "solve_eval_nodes", "claim_id,solution_index,node_id"),
 };
 const profile = [_]Query{
     scoped("inputs", "profile_inputs", "input_id"),
@@ -87,7 +92,18 @@ const profile = [_]Query{
 
 const runs = [_]Query{.{
     .key = "runs",
-    .statement = "SELECT r.run_idx,r.ns,r.instructions,r.cycles,1.0*r.instructions/nullif(r.cycles,0) AS ipc,1.0*r.cycles/nullif(r.ns,0) AS effective_ghz FROM bench_run_samples r JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND r.case_id=?2 ORDER BY r.run_idx",
+    .statement =
+    \\WITH RECURSIVE last(n) AS (
+    \\ SELECT max(run_idx) FROM bench_run_samples WHERE case_id=?2
+    \\), chosen(run_idx, final_idx, stride) AS (
+    \\ SELECT 0,n,max(1,(n+1998)/1999) FROM last WHERE n IS NOT NULL
+    \\ UNION ALL SELECT min(run_idx+stride,final_idx),final_idx,stride FROM chosen WHERE run_idx<final_idx
+    \\)
+    \\SELECT r.run_idx,r.ns,r.instructions,r.cycles,1.0*r.instructions/nullif(r.cycles,0) AS ipc,
+    \\ 1.0*r.cycles/nullif(r.ns,0) AS effective_ghz
+    \\FROM chosen JOIN bench_run_samples r ON r.run_idx=chosen.run_idx
+    \\ JOIN bench_cases c USING(case_id) WHERE c.target_id=?1 AND r.case_id=?2 ORDER BY r.run_idx
+    ,
 }};
 
 const flame_cte =
@@ -141,6 +157,17 @@ fn valueJson(j: *std.json.Stringify, value: db.Value) !void {
 const Params = struct { target_id: i64 = 0, case_id: i64 = 0, diff_case: i64 = 0, series: ?[]const u8 = null };
 
 fn queryRows(database: db.Database, out: *std.Io.Writer.Allocating, j: *std.json.Stringify, query: Query, params: Params, count: u8) !usize {
+    if (query.requires_table) |table| {
+        const check = try database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+        defer check.finalize();
+        try check.bindText(1, table);
+        if (try check.step() != .row) {
+            try j.objectField(query.key);
+            try j.beginArray();
+            try j.endArray();
+            return 0;
+        }
+    }
     var statement = try database.prepare(query.statement);
     defer statement.finalize();
     if (count >= 1) try statement.bindInt(1, params.target_id);

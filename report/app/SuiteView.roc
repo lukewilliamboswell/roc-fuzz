@@ -83,6 +83,49 @@ SuiteView := [].{
 		}
 	}
 
+	timeline_color : Str -> Str
+	timeline_color = |status_code| match status_code {
+		"finding" => "var(--bad)"
+		"error" => "var(--bad)"
+		"inconclusive" => "var(--warnc)"
+		"passed_bounded" => "var(--warnc)"
+		"running" => "var(--accent)"
+		_ => "var(--ok)"
+	}
+
+	timeline : List(Decode.Row) -> Str
+	timeline = |targets| {
+		started = targets.keep_if(|row| !Decode.text(row, "started_ms").is_empty())
+		extent = started.fold(1.F64, |latest, row| {
+			start = Decode.number(row, "started_ms") ?? 0
+			duration = Decode.number(row, "duration_ms") ?? 0
+			latest.max(start + duration)
+		})
+		if started.is_empty() { return "" }
+		segments = started.map(|row| {
+			start = Decode.number(row, "started_ms") ?? 0
+			duration = Decode.number(row, "duration_ms") ?? 0
+			x = Fmt.fixed(start / extent * 776, 2)
+			width = Fmt.fixed((duration / extent * 776).max(2), 2)
+			fill = SuiteView.timeline_color(Decode.text(row, "status"))
+			label = Fmt.xml("${Decode.text(row, "name")} · ${SuiteView.status(Decode.text(row, "status"))} · ${Fmt.fixed(duration / 1000, 2)} s")
+			"<rect x=\"${x}\" y=\"6\" width=\"${width}\" height=\"13\" rx=\"2\" fill=\"${fill}\"><title>${label}</title></rect>"
+		})
+		label = "${Fmt.fixed(extent / 1000, 2)} s"
+		"<svg class=\"suite-svg\" viewBox=\"0 0 800 43\" role=\"img\" aria-label=\"Serial execution over ${label}\"><rect x=\"0\" y=\"6\" width=\"776\" height=\"13\" rx=\"2\" fill=\"var(--line)\"/>${Str.join_with(segments, "")}<text x=\"0\" y=\"36\" fill=\"var(--muted)\" font-size=\"12\">0 s</text><text x=\"776\" y=\"36\" fill=\"var(--muted)\" text-anchor=\"end\" font-size=\"12\">${label}</text></svg>"
+	}
+
+	counts : List(Decode.Row) -> Str
+	counts = |targets| {
+		keys = ["running", "pending", "verified", "passed_bounded", "improved", "inconclusive", "finding", "error"]
+		labels = ["running", "waiting", "verified", "passed within bounds", "improved", "inconclusive", "findings", "errors"]
+		parts = keys.map_with_index(|key, i| {
+			n = targets.keep_if(|row| Decode.text(row, "status") == key).len()
+			if n == 0 { "" } else { "${n.to_str()} ${labels.get(i) ?? key}" }
+		}).keep_if(|part| !part.is_empty())
+		Str.join_with(parts, " · ")
+	}
+
 	view : Signal(ctx, Decode.Slice), Signal(ctx, Str) -> Elem(ctx)
 	view = |data, token| {
 		meta = data.map(|d| Decode.first(d, "run_meta"))
@@ -98,6 +141,8 @@ SuiteView := [].{
 			),
 			Engine.each(data.map(|d| Decode.rows(d, "notes").keep_if(|r| Decode.text(r, "target_id").is_empty())), |n| Decode.text(n, "note_id"), |r| Html.p_s(r.field(|n| Decode.text(n, "message")), [Engine.class("banner warn")])),
 			Html.h2("Execution timeline", ""),
+			Html.p_s(inventory.map(SuiteView.counts), [Engine.class("muted")]),
+			Html.unsafe_html("div", [], inventory.map(SuiteView.timeline)),
 			Html.div("suite-ledger", [
 				Engine.each(inventory, |r| Decode.text(r, "target_id"), |r| {
 					item = r.field(|row| row)

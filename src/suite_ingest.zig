@@ -55,6 +55,10 @@ pub const State = struct {
                 const name = str(get(parsed, "paired_target_name"));
                 const paired = if (name) |fuzz_name| try lookupId(d, "SELECT target_id FROM targets WHERE name=? AND kind='fuzz'", fuzz_name) else null;
                 try insert(a, d, "model_runs", "target_id,paired_target_id", .{ target, paired }, "mode verdict extent depth_limit max_depth_reached total_states total_steps verify_mode blame_mode outside_rejects trace_len_p50 trace_len_max", parsed);
+                if (paired) |id| try d.run(
+                    "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?,?,'model_to_fuzz','The model search and this fuzz target exercise the same state machine.')",
+                    .{ target, id },
+                );
             },
             .model_fuzz => try modelFuzz(d, target, parsed),
             .model_depth_frontier => try insert(a, d, "model_depth_frontier", "target_id", target, "depth new_states revisited_transitions self_loops deadlocks", parsed),
@@ -143,7 +147,8 @@ pub const State = struct {
                 \\WHERE f.kind='fuzz' AND (
                 \\ EXISTS (SELECT 1 FROM fuzz_examples WHERE target_id=f.target_id AND witness_id=?2)
                 \\ OR EXISTS (SELECT 1 FROM fuzz_goals WHERE target_id=f.target_id AND witness_id=?2)
-                \\ OR EXISTS (SELECT 1 FROM fuzz_findings WHERE target_id=f.target_id AND witness_id=?2))
+                \\ OR EXISTS (SELECT 1 FROM fuzz_findings WHERE target_id=f.target_id AND witness_id=?2)
+                \\ OR EXISTS (SELECT 1 FROM fuzz_worst_frontier WHERE target_id=f.target_id AND witness_id=?2))
             , .{ target, witness });
         }
         try saveWeights(d, "profile_weights", "target_id", target, assets.stacks, get(report, "profiles"));
@@ -172,6 +177,12 @@ pub const State = struct {
             \\ON CONFLICT(target_id,source_id,line) DO UPDATE SET cpu_samples=excluded.cpu_samples,alloc_bytes=excluded.alloc_bytes
         , .{target});
         try saveNotes(d, target, get(report, "notes"));
+        try d.run("UPDATE run_meta SET debug_info=coalesce(debug_info,?) WHERE id=1", .{boolean(get(report, "debug_info"))});
+        try attributeModule(d, target);
+        try d.run(
+            "UPDATE targets AS f SET module_hint=(SELECT p.module_hint FROM targets p WHERE p.target_id=?) WHERE f.kind='fuzz' AND f.module_hint IS NULL AND f.name=(SELECT name FROM targets WHERE target_id=?)",
+            .{ target, target },
+        );
     }
 };
 
@@ -558,7 +569,10 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     const ceiling = get(w, "max_growth");
     const validity = get(report, "validity");
     try d.run("UPDATE targets SET validity_json=?,trust_level=? WHERE target_id=?", .{ try asSql(a, validity), if (boolean(get(validity, "machine_busy")) or boolean(get(report, "instrumented"))) "caveat" else "full", target });
-    for (rows(get(w, "cases"))) |c| {
+    const reported_cases = rows(get(w, "cases"));
+    const case_ids = try a.alloc(?i64, reported_cases.len);
+    @memset(case_ids, null);
+    for (reported_cases, case_ids) |c, *stored_id| {
         const label = str(get(c, "label")) orelse continue;
         const stmt = try d.prepare("SELECT case_id FROM bench_cases WHERE target_id=? AND label=? AND probe_seq=0");
         defer stmt.finalize();
@@ -566,7 +580,8 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
         try stmt.bindText(2, label);
         if (try stmt.step() != .row) continue;
         const id = stmt.column(0).integer;
-        try d.run("UPDATE bench_cases SET x_value=?,axis_name=?,axis_source=?,in_fit=?,at_floor=? WHERE case_id=?", .{ number(get(c, "x")), axis_name, axis_source, boolean(get(c, "in_fit")), boolean(get(c, "at_floor")), id });
+        stored_id.* = id;
+        try d.run("UPDATE bench_cases SET x_value=?,axis_name=?,axis_source=?,in_fit=?,at_floor=?,seed_spread_json=? WHERE case_id=?", .{ number(get(c, "x")), axis_name, axis_source, boolean(get(c, "in_fit")), boolean(get(c, "at_floor")), try asSql(a, get(c, "instances")), id });
         try benchParams(d, id, get(c, "sizes"), true);
         try saveWeights(d, "bench_profile_weights", "case_id", id, assets.stacks, get(c, "profiles"));
         for (rows(get(c, "allocation_site_details"))) |site| {
@@ -584,6 +599,12 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     for ([_][]const u8{ "functions", "alloc_functions" }, [_][]const u8{ "cpu", "alloc_bytes" }) |field, series| {
         for (rows(get(w, field))) |f| {
             const frame = atIndex(assets.frames, get(f, "frame")) orelse continue;
+            const shares = rows(get(f, "per_case"));
+            for (shares[0..@min(shares.len, case_ids.len)], 0..) |share, i| {
+                const id = case_ids[i] orelse continue;
+                const weight = number(share) orelse continue;
+                try d.run("INSERT INTO bench_function_case_weights(case_id,frame_id,series,share) VALUES (?,?,?,?) ON CONFLICT DO NOTHING", .{ id, frame, series, weight });
+            }
             if (get(f, "r2") == .null) continue;
             try d.run(
                 \\INSERT INTO bench_function_growth(target_id,series,frame_id,decl_line,share_largest,exponent,r2,class,per_case_json)
@@ -593,6 +614,20 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     }
     try saveNotes(d, target, get(report, "notes"));
     try saveNotes(d, target, get(w, "findings"));
+    try attributeModule(d, target);
+}
+
+fn attributeModule(d: db.Database, target: i64) !void {
+    try d.run(
+        \\UPDATE targets SET module_hint = (
+        \\ SELECT f.module FROM (
+        \\  SELECT stack_id,weight FROM profile_weights WHERE target_id=?1 AND series='cpu'
+        \\  UNION ALL SELECT p.stack_id,p.weight FROM bench_profile_weights p JOIN bench_cases c USING(case_id)
+        \\   WHERE c.target_id=?1 AND p.series='cpu'
+        \\ ) AS weights JOIN stacks s USING(stack_id) JOIN json_each(s.frame_ids_json) x JOIN frames f ON f.frame_id=x.value
+        \\ WHERE f.kind='roc' AND f.module<>'' GROUP BY f.module ORDER BY sum(weights.weight) DESC,f.module LIMIT 1
+        \\) WHERE target_id=?1 AND module_hint IS NULL
+    , .{target});
 }
 
 fn saveGrowth(a: Allocator, d: db.Database, target: i64, axis: []const u8, ceiling: Json, fit: Json) !void {

@@ -532,7 +532,14 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         const insns_summary = bench_stats.summarize(&insns_samples, &stat_scratch);
         rows[i] = .{
             .name = item.name,
-            .source_kind = if (std.mem.startsWith(u8, item.name, "example/")) "example" else if (first.status == 0) "corpus_accepted" else "corpus_rejected",
+            .source_kind = if (std.mem.startsWith(u8, item.name, "example/"))
+                "example"
+            else if (suite_wire.active() and std.mem.indexOf(u8, item.name, "/worst-witnesses/") != null)
+                "worst_witness"
+            else if (first.status == 0)
+                "corpus_accepted"
+            else
+                "corpus_rejected",
             .ns_median = ns_summary.median,
             .ns_iqr = ns_summary.q3 - ns_summary.q1,
             .insns_median = if (counters.available) insns_summary.median else null,

@@ -520,6 +520,7 @@ const Case = struct {
     wall_ns: u64 = 0,
     values: [metric_count][]u64 = @splat(&.{}),
     summary: [metric_count]stats.Summary = @splat(.{}),
+    suite_summary: [metric_count]?stats.SuiteSummary = @splat(null),
     cpu_runs: u64 = 0,
     cpu_wall_ns: u64 = 0,
     cpu_samples: u64 = 0,
@@ -1462,8 +1463,14 @@ fn instructionJitter() f64 {
 
 /// The relative standard error of a case's median: the runs' spread (MAD
 /// scaled to a standard deviation) over the square root of their count.
-fn medianNoise(s: stats.Summary) f64 {
+fn medianNoise(c: *const Case, metric: usize) f64 {
+    const s = c.summary[metric];
     if (s.median <= 0 or s.n == 0) return 0;
+    if (c.suite_summary[metric]) |summary| {
+        const lo = summary.ci_low orelse return 0;
+        const hi = summary.ci_high orelse return 0;
+        return @max(s.median - lo, hi - s.median) / (1.96 * s.median);
+    }
     return 1.4826 * s.mad / s.median * 1.2533 / @sqrt(@as(f64, @floatFromInt(s.n)));
 }
 
@@ -1496,7 +1503,7 @@ fn analyse(arena: std.mem.Allocator, table: *model.Table, w: *Workload) !void {
             if (mi == 0 and longest_ns < 1000) continue;
             for (cases, 0..) |c, i| {
                 values[i] = if (c.failed != null) 0 else c.summary[mi].median;
-                noise[i] = medianNoise(c.summary[mi]);
+                noise[i] = medianNoise(&c, mi);
                 // A run's instruction count moves by a few dozen between
                 // processes (code and stack alignment): a floor for tiny runs.
                 if (mi == 1 and values[i] > 0) noise[i] += instructionJitter() / values[i];
@@ -2636,7 +2643,7 @@ fn writeFunctions(j: *std.json.Stringify, rows: []const FunctionRow) !void {
 
 /// Emit each isolated case before analysis so earlier cases stay visible
 /// if the worker is interrupted. Three arrays share the same run index.
-fn emitSuiteCase(w: *const Workload, c: *const Case, index: usize) !void {
+fn emitSuiteCase(w: *const Workload, c: *Case, index: usize) !void {
     const gpa = std.heap.c_allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -2651,7 +2658,7 @@ fn emitSuiteCase(w: *const Workload, c: *const Case, index: usize) !void {
         .x_value = c.size,
         .axis_name = w.axis,
         .axis_source = @tagName(w.plan.measure),
-        .in_fit = c.in_fit,
+        .in_fit = c.in_fit and c.seed == null,
         .at_floor = counters.available and c.runs != 0 and c.summary[1].median <= floorTolerance(),
         .single_run = c.runs == 1,
         .wall_capped = c.wall_capped or c.cpu_wall_capped,
@@ -2694,19 +2701,30 @@ fn emitSuiteCase(w: *const Workload, c: *const Case, index: usize) !void {
     try j.beginObject();
     for (metric_names, c.values, 0..) |name, raw, m| {
         if ((m == 1 or m == 2) and !counters.available) continue;
-        const samples = try a.alloc(f64, raw.len);
-        for (samples, raw) |*out_sample, value| out_sample.* = @floatFromInt(value);
-        if (try stats.suiteSummary(gpa, samples)) |summary| {
+        const count = if (c.instances.len == 0) raw.len else c.summary[m].n;
+        const samples = try a.alloc(f64, count);
+        if (c.instances.len == 0) {
+            for (samples, raw) |*out_sample, value| out_sample.* = @floatFromInt(value);
+        } else {
+            var populated: usize = 0;
+            for (c.instances) |instance| {
+                if (instance.failed != null) continue;
+                samples[populated] = instance.summary[m].median;
+                populated += 1;
+            }
+        }
+        c.suite_summary[m] = try stats.suiteSummary(gpa, samples);
+        if (c.suite_summary[m]) |summary| {
             try j.objectField(name);
             try j.write(summary);
         }
     }
     try j.endObject();
-    for (metric_names[0..3], c.values[0..3], 0..) |name, samples, m| {
+    if (c.instances.len == 0) for (metric_names[0..3], c.values[0..3], 0..) |name, samples, m| {
         if (m != 0 and !counters.available) continue;
         try j.objectField(name);
         try j.write(samples);
-    }
+    };
     try j.endObject();
     suite_wire.emitRaw(.bench_case, out.written());
 }
@@ -3919,6 +3937,7 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
     c.instances = members;
     c.cpu_raw = .empty;
     c.alloc_raw = .empty;
+    c.suite_summary = @splat(null);
     c.failed = null;
     var ok: usize = 0;
     var failed_text: std.ArrayList(u8) = .empty;
@@ -3934,6 +3953,9 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
         return c;
     }
     c.runs = 0;
+    c.start_offset_ms = std.math.maxInt(u64);
+    c.minor_page_faults = null;
+    c.major_page_faults = null;
     c.warmup_runs = 0;
     c.wall_ns = 0;
     c.measured_ns = 0;
@@ -3965,6 +3987,9 @@ fn aggregate(arena: std.mem.Allocator, gpa: std.mem.Allocator, members: []Case) 
     for (members) |*m| {
         if (m.failed != null) continue;
         c.runs += m.runs;
+        c.start_offset_ms = @min(c.start_offset_ms, m.start_offset_ms);
+        if (m.minor_page_faults) |n| c.minor_page_faults = (c.minor_page_faults orelse 0) + n;
+        if (m.major_page_faults) |n| c.major_page_faults = (c.major_page_faults orelse 0) + n;
         c.warmup_runs += m.warmup_runs;
         c.wall_ns += m.wall_ns;
         c.measured_ns += m.measured_ns;
@@ -4109,7 +4134,7 @@ fn axisGrowths(arena: std.mem.Allocator, w: *Workload) !void {
         for (w.cases, 0..) |*c, i| {
             xs[i] = 0;
             ys[i] = if (c.failed != null) 0 else c.summary[m].median;
-            noise[i] = medianNoise(c.summary[m]);
+            noise[i] = medianNoise(c, m);
             if (m == 1 and ys[i] > 0) noise[i] += instructionJitter() / ys[i];
             if (w.plan.measure != .case) {
                 if (cases_mod.find(c.sizes, name)) |p| xs[i] = p.value.number() orelse 0;
@@ -4445,7 +4470,14 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     if (tty) writeFd(1, "\r\x1b[K");
     const total_ns = nowNs() - started;
 
-    for (workloads.items) |*w| settleCases(arena, gpa, w);
+    for (workloads.items) |*w| {
+        const original_count = w.cases.len;
+        settleCases(arena, gpa, w);
+        if (suite_wire.active()) for (w.cases, 0..) |*c, i| {
+            if (c.instances.len == 0) continue;
+            emitSuiteCase(w, c, original_count + i) catch |err| fail("cannot record case: {s}", .{@errorName(err)});
+        };
+    }
     const table = model.Table.create(arena, session.instrumented) catch fail("out of memory", .{});
     for (workloads.items) |*w| {
         for (w.cases) |*c| {

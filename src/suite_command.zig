@@ -8,6 +8,7 @@ const serve = @import("perf/serve.zig");
 const builtin = @import("builtin");
 const counters = @import("perf/counters.zig");
 const environment = @import("suite_environment.zig");
+const quality = @import("quality_runner.zig");
 
 const Allocator = std.mem.Allocator;
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
@@ -44,6 +45,8 @@ const Options = struct {
     seconds: [:0]const u8 = "60",
     fuzz_options: [24][]const u8 = undefined,
     fuzz_option_count: usize = 0,
+    source_dirs: [16][]const u8 = undefined,
+    source_count: usize = 0,
     timeout: ?u64 = null,
     serve_options: ?serve.Options = null,
     help: bool = false,
@@ -124,6 +127,10 @@ fn parse(argc: usize, argv: [*][*:0]u8) !Options {
             const seconds = try std.fmt.parseInt(u32, value, 10);
             if (seconds == 0) return error.UnboundedSuite;
             result.timeout = @as(u64, seconds) * 1000;
+        } else if (optionValue(arg, "--source-dir=")) |value| {
+            if (value.len == 0 or result.source_count == result.source_dirs.len) return error.InvalidSourceDirectory;
+            result.source_dirs[result.source_count] = arg;
+            result.source_count += 1;
         } else if (optionValue(arg, "--port=")) |value| {
             server.port = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, arg, "--no-open")) {
@@ -159,6 +166,7 @@ pub fn run(argc: usize, argv: [*][*:0]u8, host: Host) noreturn {
             \\Run targets in series and save evidence to a new SQLite database.
             \\--time sets the fuzz campaign duration (default 60 seconds).
             \\--timeout sets the total deadline per target.
+            \\--source-dir=DIR adds a source lookup root for profiles and benchmarks.
             \\
         , .{});
         std.c._exit(0);
@@ -324,13 +332,21 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
                 try args.appendSlice(a, &.{ corpus, try std.fmt.allocPrint(a, "--time={s}", .{options.seconds}), try std.fmt.allocPrint(a, "--worst-dir={s}/worst", .{report_dir}) });
                 try args.appendSlice(a, options.fuzz_options[0..options.fuzz_option_count]);
             }
-            if (!instrumented) try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'caveat','fuzz_build_required','Declared examples and baseline only. Build with --fuzz to explore new inputs.')", .{member.id});
+            if (!instrumented) {
+                try database.run("INSERT INTO notes(target_id,severity,code,message) VALUES (?1,'caveat','fuzz_build_required','Declared examples and baseline only. Build with --fuzz to explore new inputs.')", .{member.id});
+                try database.run("UPDATE targets SET trust_level='caveat' WHERE target_id=?", .{member.id});
+            }
         },
         .profile => {
             try args.appendSlice(a, &.{ "profile", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
             if (std.Io.Dir.cwd().access(io, corpus, .{})) |_| try args.append(a, corpus) else |_| {}
+            if (try stageWorstWitnesses(a, io, database.*, member, report_dir)) |paths| try args.append(a, paths);
+            try args.appendSlice(a, options.source_dirs[0..options.source_count]);
         },
-        .bench_workload, .bench_scenario => try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) }),
+        .bench_workload, .bench_scenario => {
+            try args.appendSlice(a, &.{ "bench", selector, try std.fmt.allocPrint(a, "--output={s}", .{report_dir}) });
+            try args.appendSlice(a, options.source_dirs[0..options.source_count]);
+        },
     }
     var child = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .stdout = .pipe, .pgid = 0 });
     const group = child.id.?;
@@ -427,6 +443,26 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
         1 => .finding,
         else => .@"error",
     } };
+}
+
+fn stageWorstWitnesses(a: Allocator, io: std.Io, database: db.Database, member: Member, report_dir: []const u8) !?[]const u8 {
+    const query = try database.prepare(
+        \\SELECT DISTINCT w.witness_id, w.raw_bytes FROM fuzz_worst_frontier f
+        \\JOIN targets t USING(target_id) JOIN witnesses w USING(witness_id)
+        \\WHERE t.kind='fuzz' AND t.name=? ORDER BY w.witness_id
+    );
+    defer query.finalize();
+    try query.bindText(1, member.name);
+    const folder = try std.fs.path.join(a, &.{ report_dir, "worst-witnesses" });
+    var present = false;
+    while (try query.step() == .row) {
+        if (!present) try std.Io.Dir.cwd().createDirPath(io, folder);
+        present = true;
+        const id = query.column(0).integer;
+        const path = try std.fmt.allocPrint(a, "{s}/{d}.bin", .{ folder, id });
+        try quality.atomicWrite(a, path, query.column(1).blob);
+    }
+    return if (present) folder else null;
 }
 
 fn hash(bytes: []const u8) [32]u8 {
