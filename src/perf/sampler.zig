@@ -263,6 +263,12 @@ fn ticker(_: ?*anyopaque) callconv(.c) ?*anyopaque {
     var timebase: MachTimebase = .{ .numer = 1, .denom = 1 };
     if (builtin.os.tag.isDarwin()) _ = mach_timebase_info(&timebase);
     const step = @max(1, ticker_interval_ns * timebase.denom / timebase.numer);
+    if (builtin.os.tag == .linux) {
+        // Timer slack is per thread. Request 1 ns for the sampling ticker
+        // without changing the measured thread's clock or scheduling.
+        const linux = std.os.linux;
+        _ = linux.prctl(@backingInt(linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
+    }
     tickerRealtime(step);
     // Sleep in slices of at most 10 ms so `stop` never waits out a long
     // interval.

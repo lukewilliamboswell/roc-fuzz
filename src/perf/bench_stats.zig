@@ -20,16 +20,19 @@ pub const Summary = struct {
     n: usize = 0,
 };
 
-fn quantileSorted(sorted: []const u64, q: f64) f64 {
+fn asFloat(value: anytype) f64 {
+    return if (@TypeOf(value) == f64) value else @floatFromInt(value);
+}
+
+fn quantileSorted(comptime T: type, sorted: []const T, q: f64) f64 {
     if (sorted.len == 0) return 0;
-    if (sorted.len == 1) return @floatFromInt(sorted[0]);
-    const pos = q * @as(f64, @floatFromInt(sorted.len - 1));
-    const lo: usize = @intFromFloat(@floor(pos));
+    const pos = q * asFloat(sorted.len - 1);
+    const floor = @floor(pos);
+    const lo: usize = @intFromFloat(floor);
     const hi = @min(lo + 1, sorted.len - 1);
-    const frac = pos - @floor(pos);
-    const a: f64 = @floatFromInt(sorted[lo]);
-    const b: f64 = @floatFromInt(sorted[hi]);
-    return a + (b - a) * frac;
+    const a = asFloat(sorted[lo]);
+    const b = asFloat(sorted[hi]);
+    return a + (b - a) * (pos - floor);
 }
 
 /// Summarise `values` (not modified); `scratch` must be as long.
@@ -48,9 +51,9 @@ pub fn summarize(values: []const u64, scratch: []u64) Summary {
         sq += d * d;
     }
     const stddev = if (sorted.len > 1) @sqrt(sq / (n - 1)) else 0;
-    const median = quantileSorted(sorted, 0.5);
-    const q1 = quantileSorted(sorted, 0.25);
-    const q3 = quantileSorted(sorted, 0.75);
+    const median = quantileSorted(u64, sorted, 0.5);
+    const q1 = quantileSorted(u64, sorted, 0.25);
+    const q3 = quantileSorted(u64, sorted, 0.75);
     const iqr = q3 - q1;
     var outliers: usize = 0;
     for (sorted) |v| {
@@ -64,7 +67,7 @@ pub fn summarize(values: []const u64, scratch: []u64) Summary {
         v.* = @intFromFloat(@round(@abs(x - median)));
     }
     std.mem.sort(u64, deviations, {}, std.sort.asc(u64));
-    const mad = quantileSorted(deviations, 0.5);
+    const mad = quantileSorted(u64, deviations, 0.5);
     var min: u64 = std.math.maxInt(u64);
     var max: u64 = 0;
     for (values) |v| {
@@ -72,6 +75,130 @@ pub fn summarize(values: []const u64, scratch: []u64) Summary {
         max = @max(max, v);
     }
     return .{ .min = min, .median = median, .mean = mean, .max = max, .stddev = stddev, .mad = mad, .outliers = outliers, .q1 = q1, .q3 = q3, .n = values.len };
+}
+
+pub const SuiteSummary = struct {
+    n: usize,
+    min: f64,
+    p5: f64,
+    q1: f64,
+    median: f64,
+    mean: f64,
+    q3: f64,
+    p95: f64,
+    p99: f64,
+    max: f64,
+    stddev: ?f64 = null,
+    mad: ?f64 = null,
+    ci_low: ?f64 = null,
+    ci_high: ?f64 = null,
+    outliers: usize = 0,
+    drift_score: ?f64 = null,
+    bimodal: ?bool = null,
+};
+
+/// Statistics over all measured runs in execution order. A one-run
+/// summary has no repeatability estimates. Missing samples yield no summary.
+pub fn suiteSummary(allocator: std.mem.Allocator, chronological: []const f64) !?SuiteSummary {
+    if (chronological.len == 0) return null;
+    const sorted = try allocator.dupe(f64, chronological);
+    defer allocator.free(sorted);
+    var sum: f64 = 0;
+    for (sorted) |value| {
+        if (!std.math.isFinite(value)) return error.NonFiniteSample;
+        sum += value;
+    }
+    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    var summary: SuiteSummary = .{
+        .n = sorted.len,
+        .min = sorted[0],
+        .p5 = quantileSorted(f64, sorted, 0.05),
+        .q1 = quantileSorted(f64, sorted, 0.25),
+        .median = quantileSorted(f64, sorted, 0.5),
+        .mean = sum / asFloat(sorted.len),
+        .q3 = quantileSorted(f64, sorted, 0.75),
+        .p95 = quantileSorted(f64, sorted, 0.95),
+        .p99 = quantileSorted(f64, sorted, 0.99),
+        .max = sorted[sorted.len - 1],
+    };
+    if (sorted.len == 1) return summary;
+
+    summary.bimodal = if (sorted.len >= 8) hasTwoModes(sorted) else null;
+    const ci = try bootstrapMedian(allocator, sorted);
+    summary.ci_low = ci[0];
+    summary.ci_high = ci[1];
+
+    const iqr = summary.q3 - summary.q1;
+    var squared: f64 = 0;
+    for (sorted) |*v| {
+        const value = v.*;
+        const deviation = value - summary.mean;
+        squared += deviation * deviation;
+        if (value < summary.q1 - 1.5 * iqr or value > summary.q3 + 1.5 * iqr) summary.outliers += 1;
+        v.* = @abs(value - summary.median);
+    }
+    summary.stddev = @sqrt(squared / asFloat(sorted.len - 1));
+    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
+    summary.mad = quantileSorted(f64, sorted, 0.5);
+
+    // Equal-size halves exclude the middle run when the count is odd.
+    const half = sorted.len / 2;
+    const first = sorted[0..half];
+    const last = sorted[half..][0..half];
+    @memcpy(first, chronological[0..half]);
+    @memcpy(last, chronological[chronological.len - half ..]);
+    std.mem.sort(f64, first, {}, std.sort.asc(f64));
+    std.mem.sort(f64, last, {}, std.sort.asc(f64));
+    const early = quantileSorted(f64, first, 0.5);
+    const late = quantileSorted(f64, last, 0.5);
+    summary.drift_score = if (early != 0) (late - early) / @abs(early) else null;
+    return summary;
+}
+
+/// A percentile bootstrap of the median, with a deterministic random stream.
+/// Counting draws by rank computes the ordinary resample median without
+/// sorting each replicate or truncating long input series.
+fn bootstrapMedian(allocator: std.mem.Allocator, sorted: []const f64) ![2]f64 {
+    if (sorted[0] == sorted[sorted.len - 1]) return @splat(sorted[0]);
+    const counts = try allocator.alloc(usize, sorted.len);
+    defer allocator.free(counts);
+    const lower = (sorted.len - 1) / 2;
+    const upper = sorted.len / 2;
+    var prng = std.Random.DefaultPrng.init(0x4477_8ced_4fb0_27a3);
+    const random = prng.random();
+    var medians: [512]f64 = undefined;
+    for (&medians) |*median| {
+        @memset(counts, 0);
+        for (sorted) |_| counts[random.uintLessThan(usize, sorted.len)] += 1;
+        var tally: usize = 0;
+        var left: ?f64 = null;
+        for (counts, sorted) |count, value| {
+            tally += count;
+            if (tally > lower and left == null) left = value;
+            if (tally > upper) {
+                median.* = left.? + (value - left.?) * 0.5;
+                break;
+            }
+        }
+    }
+    std.mem.sort(f64, &medians, {}, std.sort.asc(f64));
+    return .{ quantileSorted(f64, &medians, 0.025), quantileSorted(f64, &medians, 0.975) };
+}
+
+/// Flag separated rails only when both sides contain substantial mass and
+/// the gap exceeds the interquartile spread within either side.
+fn hasTwoModes(sorted: []const f64) bool {
+    const min_cluster = @max(3, (sorted.len + 4) / 5);
+    for (min_cluster..sorted.len - min_cluster + 1) |split| {
+        const gap = sorted[split] - sorted[split - 1];
+        if (gap <= 0) continue;
+        const left = sorted[0..split];
+        const right = sorted[split..];
+        const left_iqr = quantileSorted(f64, left, 0.75) - quantileSorted(f64, left, 0.25);
+        const right_iqr = quantileSorted(f64, right, 0.75) - quantileSorted(f64, right, 0.25);
+        if (gap > 1.5 * @max(left_iqr, right_iqr)) return true;
+    }
+    return false;
 }
 
 pub const Class = enum {
@@ -981,4 +1108,39 @@ test "growth: measured series keep their verdicts" {
     // Four sizes with a small growing part: linear is the simplest shape.
     const g = try expectShape(&wide_sizes, &wide, .linear, .n_log_n);
     try std.testing.expect(g.fixed_share > 0.8);
+}
+
+test "suite metrics leave one-run dispersion unknown" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqual(null, try suiteSummary(allocator, &.{}));
+    const s = (try suiteSummary(allocator, &.{12.5})).?;
+    try std.testing.expectEqual(@as(f64, 12.5), s.median);
+    try std.testing.expectEqual(null, s.stddev);
+    try std.testing.expectEqual(null, s.mad);
+    try std.testing.expectEqual(null, s.ci_low);
+    try std.testing.expectEqual(null, s.ci_high);
+    try std.testing.expectEqual(null, s.drift_score);
+    try std.testing.expectEqual(null, s.bimodal);
+}
+
+test "suite metrics compute quantiles, chronological drift and separated rails" {
+    const allocator = std.testing.allocator;
+    const s = (try suiteSummary(allocator, &.{ 10, 11, 10, 11, 20, 21, 20, 21 })).?;
+    try std.testing.expectEqual(@as(f64, 15.5), s.median);
+    try std.testing.expectEqual(@as(f64, 10), s.p5);
+    try std.testing.expectEqual(@as(f64, 21), s.p95);
+    try std.testing.expectEqual(@as(f64, 21), s.p99);
+    try std.testing.expectEqual(@as(f64, 5), s.mad.?);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0 / 10.5), s.drift_score.?, 0.000001);
+    try std.testing.expect(s.bimodal.?);
+    try std.testing.expect(s.ci_low.? >= s.min and s.ci_low.? < s.median);
+    try std.testing.expect(s.ci_high.? > s.median and s.ci_high.? <= s.max);
+
+    const flat = (try suiteSummary(allocator, &.{ 42, 42, 42, 42, 42, 42, 42, 42 })).?;
+    try std.testing.expectEqual(@as(f64, 42), flat.ci_low.?);
+    try std.testing.expectEqual(@as(f64, 42), flat.ci_high.?);
+    try std.testing.expectEqual(@as(f64, 0), flat.mad.?);
+    try std.testing.expect(!flat.bimodal.?);
+    const uniform = (try suiteSummary(allocator, &.{ 1, 2, 3, 4, 5, 6, 7, 8 })).?;
+    try std.testing.expect(!uniform.bimodal.?);
 }

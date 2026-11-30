@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 
 pub const Reading = struct { instructions: u64 = 0, cycles: u64 = 0 };
 
-pub var available = builtin.os.tag == .macos;
+pub var available = false;
 
 /// `struct rusage_info_v4` from <sys/resource.h>.
 const RusageInfoV4 = extern struct {
@@ -98,22 +98,56 @@ fn readPerfGroup(leader: std.c.fd_t) ?Reading {
     }
 }
 
+fn readBackend() ?Reading {
+    if (builtin.os.tag == .linux) {
+        const fds = perf_fds orelse return null;
+        return readPerfGroup(fds[0]);
+    }
+    if (builtin.os.tag != .macos) return null;
+    var info: RusageInfoV4 = undefined;
+    if (proc_pid_rusage(pid, rusage_info_v4, &info) != 0) return null;
+    return .{ .instructions = info.instructions, .cycles = info.cycles };
+}
+
+fn disable() void {
+    if (perf_fds) |fds| for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    perf_fds = null;
+    available = false;
+    overhead = .{};
+}
+
+fn verifyCounting() bool {
+    // Opening a perf fd or getting a successful rusage status does not prove
+    // the counters are advancing, particularly under a VM or restricted PMU.
+    for (0..3) |_| {
+        const before = readBackend() orelse return false;
+        for (0..4096) |_| asm volatile ("nop");
+        const after = readBackend() orelse return false;
+        if (after.instructions > before.instructions and after.cycles > before.cycles) return true;
+    }
+    return false;
+}
+
+fn openBackend() void {
+    if (builtin.os.tag == .linux) {
+        perf_fds = openPerfGroup() catch null;
+    } else if (builtin.os.tag == .macos) {
+        pid = std.c.getpid();
+    }
+    available = verifyCounting();
+    if (!available) disable();
+}
+
 pub inline fn read() Reading {
     if (!available) return .{};
-    if (builtin.os.tag == .linux) {
-        const fds = perf_fds orelse return .{};
-        return readPerfGroup(fds[0]) orelse {
-            // Pinned groups can become unschedulable, for example after CPU
-            // migration. Stop publishing hardware metrics if this happens.
-            for (fds) |fd| _ = std.c.close(fd);
-            perf_fds = null;
-            available = false;
-            return .{};
-        };
-    }
-    var info: RusageInfoV4 = undefined;
-    if (proc_pid_rusage(pid, rusage_info_v4, &info) != 0) return .{};
-    return .{ .instructions = info.instructions, .cycles = info.cycles };
+    return readBackend() orelse {
+        // Pinned groups can become unschedulable after migration. A failed
+        // read on either platform invalidates the counter channel.
+        disable();
+        return .{};
+    };
 }
 
 /// The cost of an empty read-to-read interval, subtracted from every delta.
@@ -123,33 +157,28 @@ pub var overhead: Reading = .{};
 pub fn calibrate() void {
     if (!initialized) {
         initialized = true;
-        if (builtin.os.tag == .linux) {
-            perf_fds = openPerfGroup() catch null;
-            available = perf_fds != null;
-        } else pid = std.c.getpid();
+        openBackend();
     }
     if (!available) return;
     var best: Reading = .{ .instructions = std.math.maxInt(u64), .cycles = std.math.maxInt(u64) };
     for (0..200) |_| {
         const a = read();
         const b = read();
+        if (!available) return;
         best.instructions = @min(best.instructions, b.instructions -| a.instructions);
         best.cycles = @min(best.cycles, b.cycles -| a.cycles);
     }
     overhead = best;
 }
 
-/// In a forked child: count this process, not the parent the counters were
-/// opened for.
+/// In a forked child: reopen counters for this process and verify its own
+/// readings. Keep the parent calibration when both backends are available.
 pub fn afterFork() void {
     if (!initialized) return;
-    if (builtin.os.tag == .linux) {
-        if (perf_fds) |fds| for (fds) |fd| {
-            _ = std.c.close(fd);
-        };
-        perf_fds = openPerfGroup() catch null;
-        available = perf_fds != null;
-    } else pid = std.c.getpid();
+    const prior_overhead = overhead;
+    disable();
+    openBackend();
+    if (available) overhead = prior_overhead;
 }
 
 pub fn delta(before: Reading, after: Reading) Reading {
@@ -170,5 +199,15 @@ test "Linux perf group counts user-space instructions and cycles" {
     for (0..4096) |_| asm volatile ("nop");
     const after = readPerfGroup(fds[0]) orelse return error.CounterReadFailed;
     try std.testing.expect(after.instructions -| before.instructions >= 4096);
+    try std.testing.expect(after.cycles > before.cycles);
+}
+
+test "calibration publishes hardware counters only after a positive delta" {
+    calibrate();
+    if (!available) return error.SkipZigTest;
+    const before = read();
+    for (0..4096) |_| asm volatile ("nop");
+    const after = read();
+    try std.testing.expect(after.instructions > before.instructions);
     try std.testing.expect(after.cycles > before.cycles);
 }
