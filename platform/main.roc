@@ -48,6 +48,7 @@ platform "roc-star"
 		"roc_star_scope_finish": Star.scope_finish!,
 		"roc_star_scope_finish_return": Star.scope_finish_return!,
 		"roc_star_scope_start": Star.scope_start!,
+		"roc_star_telemetry_emit": Telemetry.emit!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -62,6 +63,7 @@ import Model
 import Solve
 import Star
 import Target
+import Telemetry
 
 # `target` holds functions, so it is not a constant: every function that names
 # it evaluates it again. Only `build_for_host` does. The host calls it once in

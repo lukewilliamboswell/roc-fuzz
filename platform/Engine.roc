@@ -331,9 +331,16 @@ Engine := [].{
 	## does, for a formula that was built but not loaded.
 	fresh : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try(Answer, Term.Fault)
 	fresh = |compiled, wanted, proposed, assumed, budget| {
-		sat = load(compiled, wanted)?
-		(_, answer, _) = run(sat, asked(compiled, wanted), proposed, assumed, budget)?
+		(answer, _) = fresh_detail(compiled, wanted, proposed, assumed, budget)?
 		Ok(answer)
+	}
+
+	## Keep the solver counters for each verdict, including successful answers.
+	fresh_detail : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try((Answer, Effort), Term.Fault)
+	fresh_detail = |compiled, wanted, proposed, assumed, budget| {
+		sat = load(compiled, wanted)?
+		(_, answer, spent) = run(sat, asked(compiled, wanted), proposed, assumed, budget)?
+		Ok((answer, spent))
 	}
 
 	## One answer to the question, or `Nothing` when the solver shows there is
@@ -358,7 +365,7 @@ Engine := [].{
 	## bit differ, and the same solver carries on. `stopped` says why the list
 	## ends: `Finished` when there are no more answers or `limit` was reached,
 	## `GaveUp` when the budget ran out first.
-	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, GaveUp(Effort)] }, Term.Fault)
+	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, GaveUp(Effort)], spent : Effort }, Term.Fault)
 	many_within = |compiled, wanted, limit, budget| {
 		question = asked(compiled, wanted)
 		var $sat = load(compiled, wanted)?
@@ -402,7 +409,7 @@ Engine := [].{
 				}
 			}
 		}
-		Ok({ found: $found, stopped: $stopped })
+		Ok({ found: $found, stopped: $stopped, spent: $spent })
 	}
 
 	## Up to `limit` different answers, with no limit on the solver.
