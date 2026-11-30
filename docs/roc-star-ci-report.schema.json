@@ -379,6 +379,17 @@
             "invalid_observations"
           ]
         },
+        "duration_ms": {
+          "description": "Elapsed milliseconds for an example run in a suite, when recorded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "breadcrumbs": {
+          "description": "Captured JSON breadcrumbs for the example run, when available."
+        },
         "termination": {
           "$ref": "#/$defs/termination"
         },
