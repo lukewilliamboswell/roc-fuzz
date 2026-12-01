@@ -106,9 +106,13 @@ Model := [].{
 	## want to read when it fails.
 	##
 	## A rule is about a state ([`always`](#Model.always), [`sometimes`](#Model.sometimes),
-	## [`at_rest`](#Model.at_rest), [`always_reachable`](#Model.always_reachable)) or about one step
+	## [`at_rest`](#Model.at_rest), [`always_reachable`](#Model.always_reachable)),
+	## about eventual progress and fairness ([`eventually`](#Model.eventually),
+	## [`leads_to`](#Model.leads_to), [`weakly_fair`](#Model.weakly_fair),
+	## [`strongly_fair`](#Model.strongly_fair)), or about one step
 	## ([`step_always`](#Model.step_always), [`step_sometimes`](#Model.step_sometimes)). Every
-	## engine checks both kinds, except that only a search can check `always_reachable`.
+	## engine checks state and step rules, while only a search checks
+	## `always_reachable`, liveness, and fairness rules.
 	##
 	## `truth` is what a rule's check returns. Every engine here takes rules
 	## whose checks return `Bool`.
@@ -117,6 +121,10 @@ Model := [].{
 		Sometimes(Str, state -> truth),
 		AtRest(Str, state -> truth),
 		AlwaysReachable(Str, state -> truth),
+		Eventually(Str, state -> truth),
+		LeadsTo(Str, state -> truth, state -> truth),
+		WeaklyFair(Str, event -> truth),
+		StronglyFair(Str, event -> truth),
 		StepAlways(Str, Transition(state, event) -> truth),
 		StepSometimes(Str, Transition(state, event) -> truth),
 	]
@@ -175,6 +183,35 @@ Model := [].{
 	## ```
 	always_reachable : Str, (state -> truth) -> Rule(state, event, truth)
 	always_reachable = |name, target| AlwaysReachable(name, target)
+
+	## A liveness rule: along every maximal fair run from `init`, some state
+	## must satisfy `target`. A fair run that loops forever or halts without
+	## meeting `target` is reported as `Unfulfilled` with a lasso (`stem` and
+	## repeating `cycle`, or an empty `cycle` if the machine halted).
+	##
+	## Only a search checks this rule; single-path engines leave it alone.
+	eventually : Str, (state -> truth) -> Rule(state, event, truth)
+	eventually = |name, target| Eventually(name, target)
+
+	## A response liveness rule (`trigger ~> response`): whenever a reachable
+	## state satisfies `trigger`, every maximal fair continuation from that
+	## state must reach a state satisfying `response`.
+	##
+	## Only a search checks this rule; single-path engines leave it alone.
+	leads_to : Str, (state -> truth), (state -> truth) -> Rule(state, event, truth)
+	leads_to = |name, trigger, response| LeadsTo(name, trigger, response)
+
+	## A weak fairness assumption for liveness rules: if an event matching
+	## `matches` stays continuously enabled along a cycle, it must eventually
+	## be taken. Unfair cycles that starve it are ruled out as counterexamples.
+	weakly_fair : Str, (event -> truth) -> Rule(state, event, truth)
+	weakly_fair = |name, matches| WeaklyFair(name, matches)
+
+	## A strong fairness assumption for liveness rules: if an event matching
+	## `matches` is enabled infinitely often along a cycle, it must eventually
+	## be taken. Unfair cycles that starve it are ruled out as counterexamples.
+	strongly_fair : Str, (event -> truth) -> Rule(state, event, truth)
+	strongly_fair = |name, matches| StronglyFair(name, matches)
 
 	## A rule that must hold of every step an engine takes. It is handed a
 	## [`Transition`](#Model.Transition).
@@ -256,6 +293,9 @@ Model := [].{
 	##   events to a state from which this `always_reachable` rule's target can
 	##   never be reached. Every state reachable from there was visited, so
 	##   this holds whatever the extent.
+	## - `Unfulfilled`: no safety, deadlock, or reachability rule failed, and a
+	##   fair run along `stem` halts (`cycle == []`) or repeats `cycle` forever
+	##   without fulfilling this `eventually` or `leads_to` rule.
 	## - `Unreached`: no `always` rule failed, and no state visited or step
 	##   taken satisfied this `sometimes` rule. When the extent is `Exhausted`
 	##   none ever will.
@@ -264,6 +304,7 @@ Model := [].{
 		Violated({ rule : Str, trace : List(event) }),
 		Deadlock({ rule : Str, trace : List(event) }),
 		Stranded({ rule : Str, trace : List(event) }),
+		Unfulfilled({ rule : Str, stem : List(event), cycle : List(event) }),
 		Unreached({ rule : Str, extent : Extent }),
 	]
 
@@ -291,7 +332,7 @@ Model := [].{
 	## }
 	## ```
 	check : Machine(state, event), { depth : U64 } -> Search(event)
-		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher]
+		where [state.is_eq : state, state -> Bool, state.to_hash : state, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	check = |machine, { depth }| {
 		report = explore(machine, { depth, key: itself })
 		{ verdict: report.verdict, states: report.states, depth: report.depth }
@@ -318,11 +359,24 @@ Model := [].{
 	##   state and step break, so the order of the rules does not decide which
 	##   is blamed. Every rule is then called on a state that already broke
 	##   one, so they must not crash on such a state.
-	Options(state, key) := {
+	## - `max_states`: stop after reaching at least this many distinct states,
+	##   checked between complete node expansions so `Bounded` never leaves
+	##   partially-expanded states.
+	## - `independent`: opt-in sleep-set partial-order reduction. Requires an
+	##   injective `key`, symmetry, irreflexivity, and global commutativity with
+	##   enabledness preservation on all reachable states. Automatically disabled
+	##   when step rules, temporal/liveness rules, or `Fingerprint128` are used.
+	## - `dedup`: `Exact` stores full keys in `seen`, while `Fingerprint128(fp)`
+	##   stores 128-bit `(U64, U64)` fingerprints paired automatically with
+	##   `verify: EveryStep`.
+	Options(state, event, key) := {
 		depth : U64,
 		key : state -> key,
 		verify : [NewStates, EveryStep] ?? NewStates,
 		blame : [FirstRule, EveryRule] ?? FirstRule,
+		max_states : U64 ?? U64.highest,
+		independent : [None, Independent((event, event -> Bool))] ?? None,
+		dedup : [Exact, Fingerprint128(key -> (U64, U64))] ?? Exact,
 	}
 
 	## Everything a search found.
@@ -332,14 +386,17 @@ Model := [].{
 	##   farthest of them is from `init` (for `Violated`, the length of the
 	##   trace). `steps`: how many steps were taken and checked.
 	## - `blamed`: the `always` or `at_rest` rules the offending state and step
-	##   break, state rules first, or for `Stranded` the `always_reachable` rules
-	##   some state strands; see `blame` in [`Options`](#Model.Options). Empty unless
-	##   the verdict is `Violated`, `Deadlock` or `Stranded`.
+	##   break, state rules first, or for `Stranded`/`Unfulfilled` the rules
+	##   violated; see `blame` in [`Options`](#Model.Options). Empty unless the
+	##   verdict is `Violated`, `Deadlock`, `Stranded` or `Unfulfilled`.
 	## - `reached`: every goal that was met, in the order the rules are
 	##   written, each with a shortest trace that meets it.
 	## - `unreached`: every goal that was not met, not only the first. After
 	##   `Violated` or `Deadlock` the search stopped early, so these two lists
 	##   say only how far it had got.
+	## - `bounded_reason`: `None` when `Exhausted` or stopped by a safety
+	##   finding, `Depth` when stopped by `depth`, or `States` when stopped by
+	##   `max_states`.
 	Report(event) : {
 		verdict : Verdict(event),
 		states : U64,
@@ -348,6 +405,7 @@ Model := [].{
 		blamed : List(Str),
 		reached : List({ rule : Str, trace : List(event) }),
 		unreached : List(Str),
+		bounded_reason : [None, Depth, States],
 	}
 
 	## The search behind [`check`](#Model.check), with the whole of what it found and a
@@ -358,15 +416,15 @@ Model := [].{
 	## ```
 	##
 	## The state needs no `==` and no hash of its own, only its key does.
-	explore : Machine(state, event), Options(state, key) -> Report(event)
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+	explore : Machine(state, event), Options(state, event, key) -> Report(event)
+		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	explore = |machine, options| {
 		var $search = match seed_search(machine, options) {
 			Ok(search) => search
 			Err(report) => return report
 		}
-		while $search.level < options.depth and !$search.frontier.is_empty() {
-			advanced = advance_search(machine, options, $search, empty_activity({}), Bool.False, |_| "", |_| "")
+		while $search.level < options.depth and !$search.frontier.is_empty() and !$search.budget_stopped and dedup_len($search.seen) < options.max_states {
+			advanced = advance_search(machine, options, $search, empty_activity(options.dedup), Bool.False, |_| "", |_| "")
 			match advanced.result {
 				More(next) => {
 					$search = next
@@ -385,7 +443,7 @@ Model := [].{
 	ExploreTarget(state, event, key) := {
 		name : Str,
 		machine : Machine(state, event),
-		options : Options(state, key),
+		options : Options(state, event, key),
 		show_state : state -> Str,
 		show_event : event -> Str,
 		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
@@ -396,12 +454,61 @@ Model := [].{
 	## Search a model as a suite member, with coverage and the shortest witness
 	## for each reached goal. A depth-limited pass is reported as bounded.
 	explore_target : ExploreTarget(state, event, key) -> Target
-		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 	explore_target = |config| Target.new_verification({
 		name: config.name,
 		kind: ModelExplore,
 		run!: || explore_report!(config),
 	})
+
+	## Canonical multiset counts for symmetric finite-state actors (ordered by
+	## `tag_index : a -> U64`, given `tag_count : U64`), returning a hashable
+	## `List(U64)` of length `tag_count`.
+	canonical_bag : List(a), U64, (a -> U64) -> List(U64)
+	canonical_bag = |items, tag_count, tag_index| {
+		var $counts = List.repeat(0, tag_count)
+		for item in items {
+			idx = tag_index(item)
+			if idx >= tag_count {
+				crash "Model.canonical_bag: tag_index (${idx.to_str()}) must be less than tag_count (${tag_count.to_str()})"
+			}
+			prev = $counts.get(idx) ?? 0
+			$counts = $counts.set(idx, prev + 1) ?? $counts
+		}
+		$counts
+	}
+
+	## Canonical first-occurrence ID renumbering for lists of opaque actor or
+	## key IDs (`0, 1, 2, ...`).
+	renumber_ids : List(id) -> List(U64)
+		where [id.is_eq : id, id -> Bool]
+	renumber_ids = |ids| {
+		var $seen = []
+		var $out = []
+		for id in ids {
+			match position($seen, id) {
+				Ok(idx) => {
+					$out = $out.append(idx)
+				}
+				Err(NotFound) => {
+					idx = $seen.len()
+					$seen = $seen.append(id)
+					$out = $out.append(idx)
+				}
+			}
+		}
+		$out
+	}
+
+	## Compute a deterministic 128-bit BLAKE3 fingerprint `(lo, hi)` of any
+	## encodable key via `Fuzz.encode`. Keys containing `Dict` or `Set` must
+	## canonicalize entry order before fingerprinting.
+	blake3_fingerprint : key -> (U64, U64)
+		where [key.Fuzz.Encodable]
+	blake3_fingerprint = |value| {
+		digest = Crypto.BLAKE3.hash(Fuzz.encode(value)).to_bytes()
+		(read_le_u64(digest, 0), read_le_u64(digest, 8))
+	}
 
 	## The shortest trace the search found that meets the goal with this name.
 	## Keep it as a regression with [`replay`](#Model.replay), or as a fuzz
@@ -431,15 +538,27 @@ Model := [].{
 		missed = "${report.unreached.len().to_str()} of ${total}"
 		exhausted = "The search ran out of new states: ${states} visited, the farthest ${depth} events from the start, and every step from each of them checked (${steps} steps)."
 		bounded = "The depth limit stopped the search: ${states} states visited, ${steps} steps checked, and the farthest states not stepped from."
+		bounded_states = "The state budget stopped the search: ${states} states visited, ${steps} steps checked, and depth ${depth} incomplete."
 		stopped = "The search stopped there (states visited: ${states}, steps checked: ${steps})."
 		match report.verdict {
 			Holds(Exhausted) => "Holds for every reachable state. ${exhausted} Goals reached: ${total} of ${total}."
-			Holds(Bounded) => "Holds within ${depth} events of the start, and nothing is known beyond that. ${bounded} Goals reached: ${total} of ${total}."
+			Holds(Bounded) => match report.bounded_reason {
+				States => "Holds up to ${states} states visited (depth ${depth} incomplete), and nothing is known beyond that. ${bounded_states} Goals reached: ${total} of ${total}."
+				_ => "Holds within ${depth} events of the start, and nothing is known beyond that. ${bounded} Goals reached: ${total} of ${total}."
+			}
 			Unreached({ rule: _, extent: Exhausted }) => "No rule fails in any reachable state, and ${missed} goals can never be reached: ${quoted(report.unreached)}. ${exhausted}"
-			Unreached({ rule: _, extent: Bounded }) => "No rule fails within ${depth} events of the start, and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded}"
+			Unreached({ rule: _, extent: Bounded }) => match report.bounded_reason {
+				States => "No rule fails in ${states} states visited (depth ${depth} incomplete), and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded_states}"
+				_ => "No rule fails within ${depth} events of the start, and ${missed} goals were not reached there: ${quoted(report.unreached)}. They may be reachable further on. ${bounded}"
+			}
 			Violated({ rule, trace }) => "Violated: \"${rule}\" fails at the end of a trace of length ${trace.len().to_str()}, and no shorter trace breaks an `always` rule. Rules broken there: ${quoted(report.blamed)}. ${stopped}"
 			Deadlock({ rule, trace }) => "Deadlock: a trace of length ${trace.len().to_str()} leaves the machine at rest where \"${rule}\" forbids it, and no shorter trace breaks any rule. ${stopped}"
 			Stranded({ rule, trace }) => "Stranded: a trace of length ${trace.len().to_str()} leads to a state from which \"${rule}\" can never be met, and no shorter trace leads to such a state. Every state reachable from there was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+			Unfulfilled({ rule, stem, cycle }) => if cycle.is_empty() {
+				"Unfulfilled: a trace of length ${stem.len().to_str()} halts without fulfilling \"${rule}\". Every state along it was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+			} else {
+				"Unfulfilled: a fair run follows a stem of length ${stem.len().to_str()} and repeats a cycle of length ${cycle.len().to_str()} without fulfilling \"${rule}\". Every state in the cycle was visited, and no `always` rule fails (states visited: ${states}, steps checked: ${steps})."
+			}
 		}
 	}
 
@@ -755,23 +874,40 @@ Model := [].{
 	}).with_goals(goals(machine))
 }
 
+DedupId(key) : [ExactId(key), FpId((U64, U64))]
+
+Seen(key) : [ExactSeen(Set(key)), FpSeen(Set((U64, U64)))]
+
+Index(key) : [ExactIndex(Dict(key, U64)), FpIndex(Dict((U64, U64), U64))]
+
+SleepEntry(event) : { id : U64, sleep : List(event), expanded : Bool }
+
+PorStatus(event) : [
+	Disabled,
+	Active((event, event -> Bool)),
+	AutoDisabled(List(Str)),
+]
+
 SearchState(state, event, key) : {
 	rules : Sorted(state, event),
-	index : Dict(key, U64),
+	index : Index(key),
 	graph : List(Visited(event)),
+	liveness : List(LivenessNode(event)),
 	found : List({ id : U64, rule : Str, trace : List(event) }),
 	state_goals : List(Held(state)),
 	step_goals : List(Held(Model.Transition(state, event))),
-	seen : Set(key),
+	seen : Seen(key),
+	sleep_info : Dict(key, SleepEntry(event)),
 	frontier : List(SearchNode(state, event, key)),
 	level : U64,
 	deepest : U64,
 	steps : U64,
+	budget_stopped : Bool,
 }
 
-SearchNode(state, event, key) : { state : state, key : key, trace : List(event), id : U64 }
+SearchNode(state, event, key) : { state : state, id_key : DedupId(key), trace : List(event), id : U64, sleep : List(event) }
 
-seed_search : Model.Machine(state, event), Model.Options(state, key) -> Try(SearchState(state, event, key), Model.Report(event))
+seed_search : Model.Machine(state, event), Model.Options(state, event, key) -> Try(SearchState(state, event, key), Model.Report(event))
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 seed_search = |machine, options| {
 	rules = sorted(machine.rules)
@@ -782,37 +918,65 @@ seed_search = |machine, options| {
 				FirstRule => [rule]
 				EveryRule => every_broken(rules.always, init)
 			}
-			return Err({ verdict: Violated({ rule, trace: [] }), states: 1, depth: 0, steps: 0, blamed, reached: [], unreached: waiting(rules.goals, rules.step_goals) })
+			return Err({
+				verdict: Violated({ rule, trace: [] }),
+				states: 1,
+				depth: 0,
+				steps: 0,
+				blamed,
+				reached: [],
+				unreached: waiting(rules.goals, rules.step_goals),
+				bounded_reason: None,
+			})
 		}
 		Fine => {}
 	}
 
-	init_key = (options.key)(init)
-	tracking = !rules.reachable.is_empty()
-	index = if tracking {
-		Dict.empty().insert(init_key, 0)
+	(init_id, exact_init) = make_dedup_id(options.key, options.dedup, init)
+	track_reachable = !rules.reachable.is_empty()
+	track_liveness = !rules.liveness.is_empty()
+	tracking = track_reachable or track_liveness
+	index = empty_index(options.dedup)
+	seeded_index = if tracking {
+		index_insert(index, init_id, 0)
 	} else {
-		Dict.empty()
+		index
 	}
-	graph = if tracking {
+	graph = if track_reachable {
 		[{ trace: [], next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(init)) }]
 	} else {
 		[]
+	}
+	liveness = if track_liveness {
+		[make_liveness_node([], rules.liveness, init)]
+	} else {
+		[]
+	}
+	por_active = match resolve_por(options, rules) {
+		Active(_) => Bool.True
+		_ => Bool.False
+	}
+	sleep_info = match (por_active, exact_init) {
+		(Bool.True, Ok(k)) => Dict.empty().insert(k, { id: 0, sleep: [], expanded: Bool.False })
+		_ => Dict.empty()
 	}
 	found = rules.goals.keep_if(|wanted| (wanted.test)(init)).map(|met| { id: met.id, rule: met.name, trace: [] })
 	state_goals = rules.goals.drop_if(|wanted| (wanted.test)(init))
 	Ok({
 		rules,
-		index,
+		index: seeded_index,
 		graph,
+		liveness,
 		found,
 		state_goals,
 		step_goals: rules.step_goals,
-		seen: Set.empty().insert(init_key),
-		frontier: [{ state: init, key: init_key, trace: [], id: 0 }],
+		seen: dedup_insert(empty_seen(options.dedup), init_id),
+		sleep_info,
+		frontier: [{ state: init, id_key: init_id, trace: [], id: 0, sleep: [] }],
 		level: 0,
 		deepest: 0,
 		steps: 0,
+		budget_stopped: Bool.False,
 	})
 }
 
@@ -825,34 +989,69 @@ Advance(state, event, key) : {
 	result : [More(SearchState(state, event, key)), Done(Model.Report(event))],
 }
 
-advance_search : Model.Machine(state, event), Model.Options(state, key), SearchState(state, event, key), Activity(key), Bool, (state -> Str), (event -> Str) -> Advance(state, event, key)
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+advance_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key), Activity(key), Bool, (state -> Str), (event -> Str) -> Advance(state, event, key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 advance_search = |machine, options, search, activity, collect, show_state, show_event| {
 	rules = search.rules
 	count = machine.rules.len()
-	every = options.verify == EveryStep
+	every = options.verify == EveryStep or is_fingerprint128(options.dedup)
 	key = options.key
-	tracking = !rules.reachable.is_empty()
+	track_reachable = !rules.reachable.is_empty()
+	track_liveness = !rules.liveness.is_empty()
+	tracking = track_reachable or track_liveness
+	wf_words = bs_word_count(rules.weakly_fair.len())
+	sf_words = bs_word_count(rules.strongly_fair.len())
 	rests = !rules.rest.is_empty()
+	(por_active, indep_fn) = match resolve_por(options, rules) {
+		Active(fn) => (Bool.True, fn)
+		_ => (Bool.False, |_, _| Bool.False)
+	}
 	var $activity = activity
 	var $revisited = 0
 	var $self_loops = 0
 	var $deadlocks = 0
 	var $index = search.index
 	var $graph = search.graph
+	var $liveness = search.liveness
 	var $found = search.found
 	var $state_goals = search.state_goals
 	var $step_goals = search.step_goals
 	var $seen = search.seen
+	var $sleep_info = search.sleep_info
 	var $deepest = search.deepest
 	var $steps = search.steps
+	var $budget_stopped = search.budget_stopped
 	var $next = []
 	for node in search.frontier {
+		if dedup_len($seen) >= options.max_states {
+			$budget_stopped = Bool.True
+			break
+		}
+		node_sleep = if por_active {
+			match node.id_key {
+				ExactId(k) => {
+					s = match $sleep_info.get(k) {
+						Ok(info) => info.sleep
+						Err(_) => node.sleep
+					}
+					$sleep_info = $sleep_info.insert(k, { id: node.id, sleep: s, expanded: Bool.True })
+					s
+				}
+				FpId(_) => node.sleep
+			}
+		} else {
+			[]
+		}
 		if collect {
 			$activity = { ..$activity, expanded: $activity.expanded + 1 }
 		}
 		var $moved = Bool.False
 		var $out = []
+		var $liveness_out = []
+		var $wf_enabled = bs_empty(wf_words)
+		var $sf_enabled = bs_empty(sf_words)
+		var $cur_sleep = node_sleep
+		var $slept_events = []
 		enabled = (machine.enabled)(node.state)
 		if collect {
 			# A display name identifies an event in the matrix. Count it once
@@ -867,116 +1066,192 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 			}
 		}
 		for event in enabled {
-			after = (machine.step)(node.state, event)
-			$steps = $steps + 1
-			after_key = key(after)
-			if !$moved and after_key != node.key {
-				$moved = Bool.True
-			}
-			new = !$seen.contains(after_key)
-			if collect {
-				if after_key == node.key {
-					$self_loops = $self_loops + 1
-				} else if !new {
-					$revisited = $revisited + 1
-				}
-				$activity = record_transition($activity, node, after, after_key, new, $seen.len(), show_state, show_event(event), search.level + 1)
-			}
-			look = new or every
-			step = { before: node.state, event, after }
-			state_broken = if (look) first_broken(rules.always, after) else Fine
-			either_broken = match state_broken {
-				Fine => first_broken(rules.step_always, step)
-				Broken(rule) => Broken(rule)
-			}
-			match either_broken {
-				Broken(rule) => {
-					blamed = match options.blame {
-						FirstRule => [rule]
-						EveryRule => every_broken(rules.always, after).concat(every_broken(rules.step_always, step))
-					}
-					return {
-						activity: $activity,
-						revisited: $revisited,
-						self_loops: $self_loops,
-						deadlocks: $deadlocks,
-						next_count: $next.len() + (
-							if new {
-								1
-							} else {
-								0
-							}
-						),
-						result: Done({
-							verdict: Violated({ rule, trace: node.trace.append(event) }),
-							states: if (new) $seen.len() + 1 else $seen.len(),
-							depth: search.level + 1,
-							steps: $steps,
-							blamed,
-							reached: witnesses($found, count),
-							unreached: waiting($state_goals, $step_goals),
-						}),
-					}
-				}
-				Fine => {}
-			}
-			state_hits = if look {
-				(
-					if collect {
-						rules.goals
-					} else {
-						$state_goals
-					}
-				).keep_if(|wanted| (wanted.test)(after))
+			if por_active and list_contains($cur_sleep, event) {
+				$slept_events = $slept_events.append(event)
 			} else {
-				[]
-			}
-			step_hits = (
+				after = (machine.step)(node.state, event)
+				$steps = $steps + 1
+				(after_id, exact_after) = make_dedup_id(key, options.dedup, after)
+				if !$moved and !dedup_id_eq(after_id, node.id_key) {
+					$moved = Bool.True
+				}
+				new = !dedup_contains($seen, after_id)
 				if collect {
-					rules.step_goals
-				} else {
-					$step_goals
+					if dedup_id_eq(after_id, node.id_key) {
+						$self_loops = $self_loops + 1
+					} else if !new {
+						$revisited = $revisited + 1
+					}
+					$activity = record_transition($activity, node, after, after_id, new, dedup_len($seen), show_state, show_event(event), search.level + 1)
 				}
-			).keep_if(|wanted| (wanted.test)(step))
-			if collect {
-				hits = state_hits.map(|met| (met.id, met.name)).concat(step_hits.map(|met| (met.id, met.name)))
-				$activity = record_goal_hits($activity, show_event(event), hits)
-			}
-			if !state_hits.is_empty() {
-				hit_ids = state_hits.map(|met| met.id)
-				trace = node.trace.append(event)
-				$found = $found.concat($state_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
-				$state_goals = $state_goals.drop_if(|met| hit_ids.contains(met.id))
-			}
-			if !step_hits.is_empty() {
-				hit_ids = step_hits.map(|met| met.id)
-				trace = node.trace.append(event)
-				$found = $found.concat($step_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
-				$step_goals = $step_goals.drop_if(|met| hit_ids.contains(met.id))
-			}
-			if tracking {
-				if new {
-					$out = $out.append($graph.len())
-					$index = $index.insert(after_key, $graph.len())
-					$graph = $graph.append({ trace: node.trace.append(event), next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(after)) })
+				look = new or every
+				step = { before: node.state, event, after }
+				state_broken = if (look) first_broken(rules.always, after) else Fine
+				either_broken = match state_broken {
+					Fine => first_broken(rules.step_always, step)
+					Broken(rule) => Broken(rule)
+				}
+				match either_broken {
+					Broken(rule) => {
+						blamed = match options.blame {
+							FirstRule => [rule]
+							EveryRule => every_broken(rules.always, after).concat(every_broken(rules.step_always, step))
+						}
+						return {
+							activity: $activity,
+							revisited: $revisited,
+							self_loops: $self_loops,
+							deadlocks: $deadlocks,
+							next_count: $next.len() + (
+								if new {
+									1
+								} else {
+									0
+								}
+							),
+							result: Done({
+								verdict: Violated({ rule, trace: node.trace.append(event) }),
+								states: if (new) dedup_len($seen) + 1 else dedup_len($seen),
+								depth: search.level + 1,
+								steps: $steps,
+								blamed,
+								reached: witnesses($found, count),
+								unreached: waiting($state_goals, $step_goals),
+								bounded_reason: None,
+							}),
+						}
+					}
+					Fine => {}
+				}
+				state_hits = if look {
+					(
+						if collect {
+							rules.goals
+						} else {
+							$state_goals
+						}
+					).keep_if(|wanted| (wanted.test)(after))
 				} else {
-					$out = $out.append($index.get(after_key) ?? 0)
+					[]
+				}
+				step_hits = (
+					if collect {
+						rules.step_goals
+					} else {
+						$step_goals
+					}
+				).keep_if(|wanted| (wanted.test)(step))
+				if collect {
+					hits = state_hits.map(|met| (met.id, met.name)).concat(step_hits.map(|met| (met.id, met.name)))
+					$activity = record_goal_hits($activity, show_event(event), hits)
+				}
+				if !state_hits.is_empty() {
+					hit_ids = state_hits.map(|met| met.id)
+					trace = node.trace.append(event)
+					$found = $found.concat($state_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
+					$state_goals = $state_goals.drop_if(|met| hit_ids.contains(met.id))
+				}
+				if !step_hits.is_empty() {
+					hit_ids = step_hits.map(|met| met.id)
+					trace = node.trace.append(event)
+					$found = $found.concat($step_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
+					$step_goals = $step_goals.drop_if(|met| hit_ids.contains(met.id))
+				}
+				if tracking {
+					to_id = if new {
+						next_id = dedup_len($seen)
+						$index = index_insert($index, after_id, next_id)
+						if track_reachable {
+							$graph = $graph.append({ trace: node.trace.append(event), next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(after)) })
+						}
+						if track_liveness {
+							$liveness = $liveness.append(make_liveness_node(node.trace.append(event), rules.liveness, after))
+						}
+						next_id
+					} else {
+						match index_get($index, after_id) {
+							Ok(existing) => existing
+							Err(_) => 0
+						}
+					}
+					if track_reachable {
+						$out = $out.append(to_id)
+					}
+					if track_liveness {
+						edge_wf = bs_from_tests(rules.weakly_fair, event)
+						edge_sf = bs_from_tests(rules.strongly_fair, event)
+						$wf_enabled = bs_or($wf_enabled, edge_wf)
+						$sf_enabled = bs_or($sf_enabled, edge_sf)
+						$liveness_out = $liveness_out.append({ event, to: to_id, wf_taken: edge_wf, sf_taken: edge_sf })
+					}
+				}
+				if por_active {
+					child_sleep = $cur_sleep.keep_if(|slept| indep_fn(slept, event))
+					$cur_sleep = $cur_sleep.append(event)
+					match exact_after {
+						Ok(ak) => {
+							if new {
+								id = dedup_len($seen)
+								$seen = dedup_insert($seen, after_id)
+								$sleep_info = $sleep_info.insert(ak, { id, sleep: child_sleep, expanded: Bool.False })
+								$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: child_sleep })
+								$deepest = search.level + 1
+							} else {
+								match $sleep_info.get(ak) {
+									Ok(info) => {
+										inter = info.sleep.keep_if(|e| list_contains(child_sleep, e))
+										if inter.len() < info.sleep.len() {
+											$sleep_info = $sleep_info.insert(ak, { id: info.id, sleep: inter, expanded: Bool.False })
+											if info.expanded {
+												$next = $next.append({ state: after, id_key: after_id, id: info.id, trace: node.trace.append(event), sleep: inter })
+											}
+										}
+									}
+									Err(_) => {}
+								}
+							}
+						}
+						Err(_) => {}
+					}
+				} else if new {
+					id = dedup_len($seen)
+					$seen = dedup_insert($seen, after_id)
+					$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: [] })
+					$deepest = search.level + 1
 				}
 			}
-			if new {
-				id = $seen.len()
-				$seen = $seen.insert(after_key)
-				$next = $next.append({ state: after, key: after_key, id, trace: node.trace.append(event) })
-				$deepest = search.level + 1
+		}
+		if por_active and !$moved and (rests or (collect and $activity.small)) {
+			for slept_ev in $slept_events {
+				if !$moved {
+					after = (machine.step)(node.state, slept_ev)
+					(after_id, _) = make_dedup_id(key, options.dedup, after)
+					if !dedup_id_eq(after_id, node.id_key) {
+						$moved = Bool.True
+					}
+				}
 			}
 		}
 		if tracking {
-			at = $index.get(node.key) ?? 0
-			match $graph.get(at) {
-				Ok(stepped_from) => {
-					$graph = $graph.set(at, { ..stepped_from, next: $out, stepped: Bool.True }) ?? $graph
+			at = match index_get($index, node.id_key) {
+				Ok(existing) => existing
+				Err(_) => 0
+			}
+			if track_reachable {
+				match $graph.get(at) {
+					Ok(stepped_from) => {
+						$graph = $graph.set(at, { ..stepped_from, next: $out, stepped: Bool.True }) ?? $graph
+					}
+					Err(_) => {}
 				}
-				Err(_) => {}
+			}
+			if track_liveness {
+				match $liveness.get(at) {
+					Ok(stepped_from) => {
+						$liveness = $liveness.set(at, { ..stepped_from, edges: $liveness_out, stepped: Bool.True, wf_enabled: $wf_enabled, sf_enabled: $sf_enabled }) ?? $liveness
+					}
+					Err(_) => {}
+				}
 			}
 		}
 		if collect and !$moved and $activity.small {
@@ -998,12 +1273,13 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 						next_count: $next.len(),
 						result: Done({
 							verdict: Deadlock({ rule, trace: node.trace }),
-							states: $seen.len(),
+							states: dedup_len($seen),
 							depth: $deepest,
 							steps: $steps,
 							blamed,
 							reached: witnesses($found, count),
 							unreached: waiting($state_goals, $step_goals),
+							bounded_reason: None,
 						}),
 					}
 				}
@@ -1021,38 +1297,62 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 			rules,
 			index: $index,
 			graph: $graph,
+			liveness: $liveness,
 			found: $found,
 			state_goals: $state_goals,
 			step_goals: $step_goals,
 			seen: $seen,
+			sleep_info: $sleep_info,
 			frontier: $next,
 			level: search.level + 1,
 			deepest: $deepest,
 			steps: $steps,
+			budget_stopped: $budget_stopped,
 		}),
 	}
 }
 
-finish_search : Model.Machine(state, event), Model.Options(state, key), SearchState(state, event, key) -> Model.Report(event)
+finish_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key) -> Model.Report(event)
 finish_search = |machine, options, search| {
 	rules = search.rules
-	tracking = !rules.reachable.is_empty()
-	extent = if (search.frontier.is_empty()) Exhausted else Bounded
+	track_reachable = !rules.reachable.is_empty()
+	track_liveness = !rules.liveness.is_empty()
+	seen_count = dedup_len(search.seen)
+	is_bounded = search.budget_stopped or !search.frontier.is_empty()
+	extent = if (is_bounded) Bounded else Exhausted
+	bounded_by_states = search.budget_stopped or (seen_count >= options.max_states and (search.level < options.depth or options.max_states == 0))
+	bounded_reason = if !is_bounded {
+		None
+	} else if bounded_by_states {
+		States
+	} else {
+		Depth
+	}
 	unreached = waiting(search.state_goals, search.step_goals)
-	strands = if (tracking) stranded(search.graph, rules.reachable) else []
+	strands = if (track_reachable) stranded(search.graph, rules.reachable) else []
+	unfulfilled = if strands.is_empty() and track_liveness {
+		check_liveness(search.liveness, rules.liveness, rules.weakly_fair.len(), rules.strongly_fair.len())
+	} else {
+		[]
+	}
 	verdict = match strands.first() {
 		Ok(strand) => Stranded(strand)
-		Err(_) => match unreached.first() {
-			Ok(rule) => Unreached({ rule, extent })
-			Err(_) => Holds(extent)
+		Err(_) => match unfulfilled.first() {
+			Ok(issue) => Unfulfilled(issue)
+			Err(_) => match unreached.first() {
+				Ok(rule) => Unreached({ rule, extent })
+				Err(_) => Holds(extent)
+			}
 		}
 	}
-	blamed = match (strands.first(), options.blame) {
-		(Ok(strand), FirstRule) => [strand.rule]
-		(Ok(_), EveryRule) => strands.map(|strand| strand.rule)
-		(Err(_), _) => []
+	blamed = match (strands.first(), unfulfilled.first(), options.blame) {
+		(Ok(strand), _, FirstRule) => [strand.rule]
+		(Ok(_), _, EveryRule) => strands.map(|strand| strand.rule)
+		(Err(_), Ok(issue), FirstRule) => [issue.rule]
+		(Err(_), Ok(_), EveryRule) => unfulfilled.map(|issue| issue.rule)
+		(Err(_), Err(_), _) => []
 	}
-	{ verdict, states: search.seen.len(), depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached }
+	{ verdict, states: seen_count, depth: search.deepest, steps: search.steps, blamed, reached: witnesses(search.found, machine.rules.len()), unreached, bounded_reason }
 }
 
 Activity(key) : {
@@ -1060,7 +1360,7 @@ Activity(key) : {
 	events : Dict(Str, EventCoverage),
 	goal_hits : Dict(U64, U64),
 	small : Bool,
-	ids : Dict(key, U64),
+	ids : Index(key),
 	states : List({ label : Str, depth : U64 }),
 	resting : Set(U64),
 	edges : Dict(Edge, U64),
@@ -1070,13 +1370,14 @@ EventCoverage : { enabled : U64, taken : U64, self_loops : U64, goals : Set(Str)
 
 Edge : (U64, U64, Str)
 
-empty_activity : {} -> Activity(key)
-empty_activity = |{}| {
+empty_activity : [Exact, Fingerprint128(key -> (U64, U64))] -> Activity(key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+empty_activity = |dedup| {
 	expanded: 0,
 	events: Dict.empty(),
 	goal_hits: Dict.empty(),
 	small: Bool.True,
-	ids: Dict.empty(),
+	ids: empty_index(dedup),
 	states: [],
 	resting: Set.empty(),
 	edges: Dict.empty(),
@@ -1091,12 +1392,12 @@ record_enabled = |activity, name| {
 	{ ..activity, events: activity.events.insert(name, { ..previous, enabled: previous.enabled + 1 }) }
 }
 
-record_transition : Activity(key), SearchNode(state, event, key), state, key, Bool, U64, (state -> Str), Str, U64 -> Activity(key)
+record_transition : Activity(key), SearchNode(state, event, key), state, DedupId(key), Bool, U64, (state -> Str), Str, U64 -> Activity(key)
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
-record_transition = |activity, node, after, after_key, new, next_id, show_state, name, next_depth| {
+record_transition = |activity, node, after, after_id, new, next_id, show_state, name, next_depth| {
 	previous = activity.events.get(name) ?? empty_event
 	loops = previous.self_loops + (
-		if after_key == node.key {
+		if dedup_id_eq(after_id, node.id_key) {
 			1
 		} else {
 			0
@@ -1107,10 +1408,19 @@ record_transition = |activity, node, after, after_key, new, next_id, show_state,
 		return { ..activity, events }
 	}
 	if new and next_id >= 40 {
-		return { ..empty_activity({}), expanded: activity.expanded, events, goal_hits: activity.goal_hits, small: Bool.False }
+		return {
+			expanded: activity.expanded,
+			events,
+			goal_hits: activity.goal_hits,
+			small: Bool.False,
+			ids: empty_index_like(activity.ids),
+			states: [],
+			resting: Set.empty(),
+			edges: Dict.empty(),
+		}
 	}
 	ids = if new {
-		activity.ids.insert(after_key, next_id)
+		index_insert(activity.ids, after_id, next_id)
 	} else {
 		activity.ids
 	}
@@ -1119,7 +1429,10 @@ record_transition = |activity, node, after, after_key, new, next_id, show_state,
 	} else {
 		activity.states
 	}
-	to = ids.get(after_key) ?? 0
+	to = match index_get(ids, after_id) {
+		Ok(found_id) => found_id
+		Err(_) => 0
+	}
 	edge = (node.id, to, name)
 	edges = activity.edges.insert(edge, (activity.edges.get(edge) ?? 0) + 1)
 	{ ..activity, events, ids, states, edges }
@@ -1143,12 +1456,44 @@ record_goal_hits = |activity, name, hits| {
 no_fields : state -> List({ key : Str, value : Str })
 no_fields = |_| []
 
+emit_search_notes! : Model.Options(state, event, key), Sorted(state, event) => {}
+emit_search_notes! = |options, rules| {
+	if is_fingerprint128(options.dedup) {
+		Telemetry.row!(
+			29,
+			[
+				("severity", Telemetry.string("caveat")),
+				("code", Telemetry.string("probabilistic_state_dedup")),
+				("message", Telemetry.string("Using 128-bit fingerprint state deduplication (`Fingerprint128`) paired with `verify: EveryStep`; distinct states have a ~2^-128 collision probability.")),
+				("trust_downgrade", Telemetry.string("caveat")),
+			],
+		)
+	}
+	match resolve_por(options, rules) {
+		AutoDisabled(reasons) => {
+			reason_list = Str.join_with(reasons, ", ")
+			Telemetry.row!(
+				29,
+				[
+					("severity", Telemetry.string("info")),
+					("code", Telemetry.string("por_auto_disabled")),
+					("message", Telemetry.string("Sleep-set partial-order reduction (`independent`) was automatically disabled because the search uses ${reason_list}.")),
+					("trust_downgrade", Telemetry.string("none")),
+				],
+			)
+		}
+		_ => {}
+	}
+}
+
 explore_report! : Model.ExploreTarget(state, event, key) => U8
-	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 explore_report! = |config| {
 	machine = config.machine
 	options = config.options
-	init_activity = empty_activity({})
+	rules = sorted(machine.rules)
+	emit_search_notes!(options, rules)
+	init_activity = empty_activity(options.dedup)
 	var $search = match seed_search(machine, options) {
 		Ok(search) => search
 		Err(report) => {
@@ -1160,13 +1505,14 @@ explore_report! = |config| {
 	for goal in $search.found {
 		$initial_hits = $initial_hits.insert(goal.id, 1)
 	}
+	(init_id, _) = make_dedup_id(options.key, options.dedup, machine.init)
 	var $activity = {
 		..init_activity,
-		ids: Dict.empty().insert((options.key)(machine.init), 0),
+		ids: index_insert(empty_index(options.dedup), init_id, 0),
 		states: [{ label: (config.show_state)(machine.init), depth: 0 }],
 		goal_hits: $initial_hits,
 	}
-	while $search.level < options.depth and !$search.frontier.is_empty() {
+	while $search.level < options.depth and !$search.frontier.is_empty() and !$search.budget_stopped and dedup_len($search.seen) < options.max_states {
 		level = $search.level
 		count = $search.frontier.len()
 		advanced = advance_search(machine, options, $search, $activity, Bool.True, config.show_state, config.show_event)
@@ -1187,12 +1533,12 @@ explore_report! = |config| {
 	if !$search.frontier.is_empty() {
 		frontier_row!($search.level, $search.frontier.len(), 0, 0, 0)
 	}
-	extent = if $search.frontier.is_empty() {
-		"Exhausted"
-	} else {
-		"Bounded"
+	report = finish_search(machine, options, $search)
+	extent = match report.bounded_reason {
+		None => "Exhausted"
+		Depth | States => "Bounded"
 	}
-	report_search!(config, finish_search(machine, options, $search), $activity, Telemetry.string(extent))
+	report_search!(config, report, $activity, Telemetry.string(extent))
 }
 
 frontier_row! : U64, U64, U64, U64, U64 => {}
@@ -1210,13 +1556,28 @@ frontier_row! = |depth, count, revisited, self_loops, deadlocks| Telemetry.row!(
 report_search! : Model.ExploreTarget(state, event, key), Model.Report(event), Activity(key), Str => U8
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
 report_search! = |config, report, activity, extent| {
-	(verdict, status, failure) = match report.verdict {
-		Holds(Exhausted) => ("Holds", 0, NoFailure)
-		Holds(Bounded) => ("Holds", 4, NoFailure)
-		Unreached(_) => ("Unreached", 1, NoFailure)
-		Violated(issue) => ("Violated", 2, Failure(issue))
-		Deadlock(issue) => ("Deadlock", 2, Failure(issue))
-		Stranded(issue) => ("Stranded", 2, Failure(issue))
+	(verdict, status, failure, cycle_start_step) = match report.verdict {
+		Holds(Exhausted) => ("Holds", 0, NoFailure, "null")
+		Holds(Bounded) => ("Holds", 4, NoFailure, "null")
+		Unreached(_) => ("Unreached", 1, NoFailure, "null")
+		Violated(issue) => ("Violated", 2, Failure({ rule: issue.rule, trace: issue.trace, stem_len: 0, is_lasso: Bool.False }), "null")
+		Deadlock(issue) => ("Deadlock", 2, Failure({ rule: issue.rule, trace: issue.trace, stem_len: 0, is_lasso: Bool.False }), "null")
+		Stranded(issue) => ("Stranded", 2, Failure({ rule: issue.rule, trace: issue.trace, stem_len: 0, is_lasso: Bool.False }), "null")
+		Unfulfilled({ rule, stem, cycle }) => (
+			"Unfulfilled",
+			2,
+			Failure({ rule, trace: stem.concat(cycle), stem_len: stem.len(), is_lasso: !cycle.is_empty() }),
+			if cycle.is_empty() {
+				"null"
+			} else {
+				(stem.len() + 1).to_str()
+			},
+		)
+	}
+	bounded_reason = match report.bounded_reason {
+		None => "null"
+		Depth => Telemetry.string("max_steps")
+		States => Telemetry.string("max_states")
 	}
 	Telemetry.row!(
 		1,
@@ -1224,6 +1585,8 @@ report_search! = |config, report, activity, extent| {
 			("mode", Telemetry.string("bfs_search")),
 			("verdict", Telemetry.string(verdict)),
 			("extent", extent),
+			("bounded_reason", bounded_reason),
+			("cycle_start_step", cycle_start_step),
 			("depth_limit", Telemetry.unsigned(config.options.depth)),
 			("max_depth_reached", report.depth.to_str()),
 			("total_states", report.states.to_str()),
@@ -1241,29 +1604,35 @@ report_search! = |config, report, activity, extent| {
 	status
 }
 
-Failure(event) : [NoFailure, Failure({ rule : Str, trace : List(event) })]
+Failure(event) : [NoFailure, Failure({ rule : Str, trace : List(event), stem_len : U64, is_lasso : Bool })]
+
+RuleRole : [Check, Goal, Assumption]
 
 report_rules! : Model.ExploreTarget(state, event, key), Model.Report(event), Failure(event), Str, Dict(U64, U64) => {}
 report_rules! = |config, report, failure, result, goal_hits| {
 	match failure {
-		Failure({ rule, trace }) => report_trace!(config, 1, rule, "counterexample", trace, report.blamed)
+		Failure({ rule, trace, stem_len, is_lasso }) => report_trace!(config, 1, rule, "counterexample", trace, report.blamed, stem_len, is_lasso)
 		NoFailure => {}
 	}
 	var $id = 2
 	for met in report.reached {
-		report_trace!(config, $id, met.rule, "goal_witness", met.trace, [met.rule])
+		report_trace!(config, $id, met.rule, "goal_witness", met.trace, [met.rule], 0, Bool.False)
 		$id = $id + 1
 	}
 	var $rule_index = 0
 	var $trace_index = 2.U64
 	for rule in config.machine.rules {
-		(kind, name, goal) = match rule {
-			Always(label, _) => ("always", label, Bool.False)
-			StepAlways(label, _) => ("step_always", label, Bool.False)
-			AtRest(label, _) => ("at_rest", label, Bool.False)
-			AlwaysReachable(label, _) => ("always_reachable", label, Bool.False)
-			Sometimes(label, _) => ("sometimes", label, Bool.True)
-			StepSometimes(label, _) => ("step_sometimes", label, Bool.True)
+		(kind, name, role) = match rule {
+			Always(label, _) => ("always", label, Check)
+			StepAlways(label, _) => ("step_always", label, Check)
+			AtRest(label, _) => ("at_rest", label, Check)
+			AlwaysReachable(label, _) => ("always_reachable", label, Check)
+			Eventually(label, _) => ("eventually", label, Check)
+			LeadsTo(label, _, _) => ("leads_to", label, Check)
+			WeaklyFair(label, _) => ("weakly_fair", label, Assumption)
+			StronglyFair(label, _) => ("strongly_fair", label, Assumption)
+			Sometimes(label, _) => ("sometimes", label, Goal)
+			StepSometimes(label, _) => ("step_sometimes", label, Goal)
 		}
 		blamed = report.blamed.contains(name)
 		(primary, failed) = match failure {
@@ -1271,32 +1640,36 @@ report_rules! = |config, report, failure, result, goal_hits| {
 			NoFailure => (Bool.False, Bool.False)
 		}
 		count = goal_hits.get($rule_index) ?? 0
-		(verdict, hit_count, trace_id) = if goal {
-			if count > 0 {
+		(verdict, hit_count, trace_id) = match role {
+			Assumption => ("assumption", "null", "null")
+			Goal => if count > 0 {
 				witness_id = $trace_index
 				$trace_index = $trace_index + 1
 				("reached", count.to_str(), witness_id.to_str())
 			} else {
 				("unreached", "0", "null")
 			}
-		} else if blamed {
-			(
-				if result == "Stranded" {
-					"stranded"
-				} else {
-					"violated"
-				},
-				"1",
-				if primary {
-					"1"
-				} else {
-					"null"
-				},
-			)
-		} else if failed {
-			("unchecked", "null", "null")
-		} else {
-			("held", "null", "null")
+			Check => if blamed {
+				(
+					if result == "Stranded" {
+						"stranded"
+					} else if result == "Unfulfilled" {
+						"unfulfilled"
+					} else {
+						"violated"
+					},
+					"1",
+					if primary {
+						"1"
+					} else {
+						"null"
+					},
+				)
+			} else if failed {
+				("unchecked", "null", "null")
+			} else {
+				("held", "null", "null")
+			}
 		}
 		Telemetry.row!(
 			3,
@@ -1351,8 +1724,21 @@ ends_with_event = |trace, show_event, name| match trace.last() {
 	Err(_) => Bool.False
 }
 
-report_trace! : Model.ExploreTarget(state, event, key), U64, Str, Str, List(event), List(Str) => {}
-report_trace! = |config, trace_id, rule, purpose, trace, triggered| {
+step_trace_purpose : Str, Bool, U64, U64 -> Str
+step_trace_purpose = |purpose, is_lasso, stem_len, step_idx| {
+	if !is_lasso {
+		purpose
+	} else if step_idx == 0 {
+		if (stem_len > 0) "lasso_stem" else "lasso_cycle"
+	} else if step_idx <= stem_len {
+		"lasso_stem"
+	} else {
+		"lasso_cycle"
+	}
+}
+
+report_trace! : Model.ExploreTarget(state, event, key), U64, Str, Str, List(event), List(Str), U64, Bool => {}
+report_trace! = |config, trace_id, rule, purpose, trace, triggered, stem_len, is_lasso| {
 	machine = config.machine
 	var $before = machine.init
 	var $step_idx = 0
@@ -1361,7 +1747,7 @@ report_trace! = |config, trace_id, rule, purpose, trace, triggered| {
 	} else {
 		[]
 	}
-	trace_row!(config, trace_id, rule, purpose, $step_idx, "null", $before, $before, empty)
+	trace_row!(config, trace_id, rule, step_trace_purpose(purpose, is_lasso, stem_len, $step_idx), $step_idx, "null", $before, $before, empty)
 	for event in trace {
 		$step_idx = $step_idx + 1
 		after = (machine.step)($before, event)
@@ -1370,7 +1756,7 @@ report_trace! = |config, trace_id, rule, purpose, trace, triggered| {
 		} else {
 			[]
 		}
-		trace_row!(config, trace_id, rule, purpose, $step_idx, Telemetry.string((config.show_event)(event)), $before, after, hits)
+		trace_row!(config, trace_id, rule, step_trace_purpose(purpose, is_lasso, stem_len, $step_idx), $step_idx, Telemetry.string((config.show_event)(event)), $before, after, hits)
 		$before = after
 	}
 }
@@ -1450,16 +1836,29 @@ report_edges! = |config, activity, failure, is_stranded| {
 		NoFailure => []
 	}
 	key = config.options.key
+	dedup = config.options.dedup
 	for event in path_trace {
 		after = (config.machine.step)($before, event)
-		from = activity.ids.get(key($before)) ?? 0
-		to = activity.ids.get(key(after)) ?? 0
+		(from_id, _) = make_dedup_id(key, dedup, $before)
+		(to_id, _) = make_dedup_id(key, dedup, after)
+		from = match index_get(activity.ids, from_id) {
+			Ok(found_id) => found_id
+			Err(_) => 0
+		}
+		to = match index_get(activity.ids, to_id) {
+			Ok(found_id) => found_id
+			Err(_) => 0
+		}
 		$path = $path.insert((from, to, (config.show_event)(event)))
 		$before = after
 	}
 	edges = activity.edges.keys()
 	component = if is_stranded {
-		at = activity.ids.get(key($before)) ?? 0
+		(at_id, _) = make_dedup_id(key, dedup, $before)
+		at = match index_get(activity.ids, at_id) {
+			Ok(found_id) => found_id
+			Err(_) => 0
+		}
 		incoming = reachable_ids(at, edges.map(|(from, to, _)| (to, from)))
 		forward = reachable_ids(at, edges.map(|(from, to, _)| (from, to)))
 		incoming.to_list().keep_if(|id| forward.contains(id))
@@ -1589,12 +1988,22 @@ itself = |state| state
 ## it was sorted into.
 Held(subject) : { id : U64, name : Str, test : subject -> Bool }
 
+## A liveness rule held in declaration order.
+LivenessRule(state) : {
+	id : U64,
+	name : Str,
+	kind : [Eventually(state -> Bool), LeadsTo(state -> Bool, state -> Bool)],
+}
+
 ## A machine's rules, sorted by kind.
 Sorted(state, event) : {
 	always : List(Held(state)),
 	goals : List(Held(state)),
 	rest : List(Held(state)),
 	reachable : List(Held(state)),
+	liveness : List(LivenessRule(state)),
+	weakly_fair : List(Held(event)),
+	strongly_fair : List(Held(event)),
 	step_always : List(Held(Model.Transition(state, event))),
 	step_goals : List(Held(Model.Transition(state, event))),
 }
@@ -1605,6 +2014,9 @@ sorted = |rules| {
 	var $goals = []
 	var $rest = []
 	var $reachable = []
+	var $liveness = []
+	var $weakly_fair = []
+	var $strongly_fair = []
 	var $step_always = []
 	var $step_goals = []
 	var $id = 0
@@ -1622,6 +2034,18 @@ sorted = |rules| {
 			AlwaysReachable(name, test) => {
 				$reachable = $reachable.append({ id: $id, name, test })
 			}
+			Eventually(name, target) => {
+				$liveness = $liveness.append({ id: $id, name, kind: Eventually(target) })
+			}
+			LeadsTo(name, trigger, response) => {
+				$liveness = $liveness.append({ id: $id, name, kind: LeadsTo(trigger, response) })
+			}
+			WeaklyFair(name, matches) => {
+				$weakly_fair = $weakly_fair.append({ id: $id, name, test: matches })
+			}
+			StronglyFair(name, matches) => {
+				$strongly_fair = $strongly_fair.append({ id: $id, name, test: matches })
+			}
 			StepAlways(name, test) => {
 				$step_always = $step_always.append({ id: $id, name, test })
 			}
@@ -1631,8 +2055,136 @@ sorted = |rules| {
 		}
 		$id = $id + 1
 	}
-	{ always: $always, goals: $goals, rest: $rest, reachable: $reachable, step_always: $step_always, step_goals: $step_goals }
+	{
+		always: $always,
+		goals: $goals,
+		rest: $rest,
+		reachable: $reachable,
+		liveness: $liveness,
+		weakly_fair: $weakly_fair,
+		strongly_fair: $strongly_fair,
+		step_always: $step_always,
+		step_goals: $step_goals,
+	}
 }
+
+read_le_u64 : List(U8), U64 -> U64
+read_le_u64 = |bytes, offset| {
+	var $acc = 0.U64
+	for i in 0..<8 {
+		b = (bytes.get(offset + i) ?? 0).to_u64()
+		$acc = $acc.bitwise_or(b.shl_wrap((i * 8).to_u8_wrap()))
+	}
+	$acc
+}
+
+is_fingerprint128 : [Exact, Fingerprint128(key -> (U64, U64))] -> Bool
+is_fingerprint128 = |dedup| match dedup {
+	Exact => Bool.False
+	Fingerprint128(_) => Bool.True
+}
+
+resolve_por : Model.Options(state, event, key), Sorted(state, event) -> PorStatus(event)
+resolve_por = |options, rules| match options.independent {
+	None => Disabled
+	Independent(fn) => {
+		var $reasons = []
+		if !rules.step_always.is_empty() or !rules.step_goals.is_empty() {
+			$reasons = $reasons.append("step rules (`step_always`/`step_sometimes`)")
+		}
+		if !rules.reachable.is_empty() or !rules.liveness.is_empty() or !rules.weakly_fair.is_empty() or !rules.strongly_fair.is_empty() {
+			$reasons = $reasons.append("temporal/liveness/fairness rules")
+		}
+		if is_fingerprint128(options.dedup) {
+			$reasons = $reasons.append("128-bit fingerprint deduplication (`Fingerprint128`)")
+		}
+		if $reasons.is_empty() {
+			Active(fn)
+		} else {
+			AutoDisabled($reasons)
+		}
+	}
+}
+
+make_dedup_id : (state -> key), [Exact, Fingerprint128(key -> (U64, U64))], state -> (DedupId(key), Try(key, [NotExact]))
+make_dedup_id = |key_fn, dedup, state| {
+	k = key_fn(state)
+	match dedup {
+		Exact => (ExactId(k), Ok(k))
+		Fingerprint128(fp) => (FpId(fp(k)), Err(NotExact))
+	}
+}
+
+empty_seen : [Exact, Fingerprint128(key -> (U64, U64))] -> Seen(key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+empty_seen = |dedup| match dedup {
+	Exact => ExactSeen(Set.empty())
+	Fingerprint128(_) => FpSeen(Set.empty())
+}
+
+dedup_contains : Seen(key), DedupId(key) -> Bool
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+dedup_contains = |seen, id_key| match (seen, id_key) {
+	(ExactSeen(s), ExactId(k)) => s.contains(k)
+	(FpSeen(s), FpId(fp)) => s.contains(fp)
+	_ => Bool.False
+}
+
+dedup_insert : Seen(key), DedupId(key) -> Seen(key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+dedup_insert = |seen, id_key| match (seen, id_key) {
+	(ExactSeen(s), ExactId(k)) => ExactSeen(s.insert(k))
+	(FpSeen(s), FpId(fp)) => FpSeen(s.insert(fp))
+	_ => seen
+}
+
+dedup_len : Seen(key) -> U64
+dedup_len = |seen| match seen {
+	ExactSeen(s) => s.len()
+	FpSeen(s) => s.len()
+}
+
+dedup_id_eq : DedupId(key), DedupId(key) -> Bool
+	where [key.is_eq : key, key -> Bool]
+dedup_id_eq = |a, b| match (a, b) {
+	(ExactId(ka), ExactId(kb)) => ka == kb
+	(FpId(fa), FpId(fb)) => fa == fb
+	_ => Bool.False
+}
+
+empty_index : [Exact, Fingerprint128(key -> (U64, U64))] -> Index(key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+empty_index = |dedup| match dedup {
+	Exact => ExactIndex(Dict.empty())
+	Fingerprint128(_) => FpIndex(Dict.empty())
+}
+
+empty_index_like : Index(key) -> Index(key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+empty_index_like = |index| match index {
+	ExactIndex(_) => ExactIndex(Dict.empty())
+	FpIndex(_) => FpIndex(Dict.empty())
+}
+
+index_get : Index(key), DedupId(key) -> Try(U64, [KeyNotFound])
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+index_get = |index, id_key| match (index, id_key) {
+	(ExactIndex(d), ExactId(k)) => d.get(k)
+	(FpIndex(d), FpId(fp)) => d.get(fp)
+	_ => Err(KeyNotFound)
+}
+
+index_insert : Index(key), DedupId(key), U64 -> Index(key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+index_insert = |index, id_key, val| match (index, id_key) {
+	(ExactIndex(d), ExactId(k)) => ExactIndex(d.insert(k, val))
+	(FpIndex(d), FpId(fp)) => FpIndex(d.insert(fp, val))
+	_ => index
+}
+
+list_contains : List(item), item -> Bool
+	where [item.is_eq : item, item -> Bool]
+list_contains = |items, wanted| items.contains(wanted)
 
 ## A state a search visited, as an `always_reachable` rule needs it: how it
 ## was first reached, where its steps lead, whether it was stepped from, and
@@ -1685,6 +2237,787 @@ stranded = |graph, rules| {
 		$place = $place + 1
 	}
 	$strands
+}
+
+## A labeled transition in the liveness graph, tagged with which weak and strong
+## fairness predicates this event satisfies.
+LivenessEdge(event) : {
+	event : event,
+	to : U64,
+	wf_taken : List(U64),
+	sf_taken : List(U64),
+}
+
+## A state in the liveness graph. `wf_enabled` and `sf_enabled` record which
+## fairness predicates are enabled on at least one outgoing transition in the
+## full state graph (before filtering by `response`), so enabledness stays exact
+## inside any restricted subgraph.
+LivenessNode(event) : {
+	trace : List(event),
+	stepped : Bool,
+	edges : List(LivenessEdge(event)),
+	wf_enabled : List(U64),
+	sf_enabled : List(U64),
+	trigger : List(Bool),
+	response : List(Bool),
+}
+
+make_liveness_node : List(event), List(LivenessRule(state)), state -> LivenessNode(event)
+make_liveness_node = |trace, rules, state| {
+	var $trigger = []
+	var $response = []
+	for rule in rules {
+		match rule.kind {
+			Eventually(target) => {
+				$trigger = $trigger.append(Bool.False)
+				$response = $response.append(target(state))
+			}
+			LeadsTo(trig, resp) => {
+				$trigger = $trigger.append(trig(state))
+				$response = $response.append(resp(state))
+			}
+		}
+	}
+	{ trace, stepped: Bool.False, edges: [], wf_enabled: [], sf_enabled: [], trigger: $trigger, response: $response }
+}
+
+bs_word_count : U64 -> U64
+bs_word_count = |bits| if bits == 0 {
+	0
+} else {
+	(bits + 63) // 64
+}
+
+bs_empty : U64 -> List(U64)
+bs_empty = |words| List.repeat(0, words)
+
+bs_all : U64 -> List(U64)
+bs_all = |bits| {
+	words = bs_word_count(bits)
+	var $out = []
+	for i in 0..<words {
+		base = i * 64
+		rem = bits - base
+		word = if rem >= 64 {
+			U64.highest
+		} else {
+			U64.shl_wrap(1, rem.to_u8_wrap()) - 1
+		}
+		$out = $out.append(word)
+	}
+	$out
+}
+
+bs_from_tests : List(Held(item)), item -> List(U64)
+bs_from_tests = |rules, item| {
+	words = bs_word_count(rules.len())
+	if words == 0 {
+		return []
+	}
+	var $out = List.repeat(0, words)
+	var $bit = 0
+	for rule in rules {
+		if (rule.test)(item) {
+			w_idx = $bit // 64
+			mask = U64.shl_wrap(1, ($bit % 64).to_u8_wrap())
+			prev = $out.get(w_idx) ?? 0
+			$out = $out.set(w_idx, prev.bitwise_or(mask)) ?? $out
+		}
+		$bit = $bit + 1
+	}
+	$out
+}
+
+bs_or : List(U64), List(U64) -> List(U64)
+bs_or = |a, b| {
+	var $out = []
+	for i in 0..<a.len() {
+		$out = $out.append((a.get(i) ?? 0).bitwise_or(b.get(i) ?? 0))
+	}
+	$out
+}
+
+bs_and : List(U64), List(U64) -> List(U64)
+bs_and = |a, b| {
+	var $out = []
+	for i in 0..<a.len() {
+		$out = $out.append((a.get(i) ?? 0).bitwise_and(b.get(i) ?? 0))
+	}
+	$out
+}
+
+bs_and_not : List(U64), List(U64) -> List(U64)
+bs_and_not = |a, b| {
+	var $out = []
+	for i in 0..<a.len() {
+		bw = b.get(i) ?? 0
+		$out = $out.append((a.get(i) ?? 0).bitwise_and(bw.bitwise_xor(U64.highest)))
+	}
+	$out
+}
+
+bs_is_empty : List(U64) -> Bool
+bs_is_empty = |a| a.all(|w| w == 0)
+
+bs_intersects : List(U64), List(U64) -> Bool
+bs_intersects = |a, b| {
+	for i in 0..<a.len() {
+		if (a.get(i) ?? 0).bitwise_and(b.get(i) ?? 0) != 0 {
+			return Bool.True
+		}
+	}
+	Bool.False
+}
+
+SubNode(event) : {
+	orig_id : U64,
+	edges : List(LivenessEdge(event)),
+	wf_enabled : List(U64),
+	sf_enabled : List(U64),
+}
+
+StemParent(event) : [Root, Via({ from : U64, event : event })]
+
+## Check every liveness rule in declaration order and return a lasso
+## counterexample (`stem` + `cycle`) for each one that has a fair violation.
+## States that were not stepped from (at the depth limit or state budget of a
+## bounded search) are excluded from violating subgraphs so every reported lasso
+## is final.
+check_liveness : List(LivenessNode(event)), List(LivenessRule(state)), U64, U64 -> List({ rule : Str, stem : List(event), cycle : List(event) })
+check_liveness = |nodes, rules, wf_count, sf_count| {
+	var $issues = []
+	var $place = 0
+	for rule in rules {
+		is_eventually = match rule.kind {
+			Eventually(_) => Bool.True
+			LeadsTo(_, _) => Bool.False
+		}
+		match check_liveness_rule(nodes, rule.name, $place, is_eventually, wf_count, sf_count) {
+			Ok(issue) => {
+				$issues = $issues.append(issue)
+			}
+			Err(_) => {}
+		}
+		$place = $place + 1
+	}
+	$issues
+}
+
+check_liveness_rule : List(LivenessNode(event)), Str, U64, Bool, U64, U64 -> Try({ rule : Str, stem : List(event), cycle : List(event) }, [Holds])
+check_liveness_rule = |nodes, rule_name, rule_idx, is_eventually, wf_count, sf_count| {
+	n = nodes.len()
+	if n == 0 {
+		return Err(Holds)
+	}
+	in_neg_q = nodes.map(|node| node.stepped and !(node.response.get(rule_idx) ?? Bool.False))
+	var $triggers = []
+	if is_eventually {
+		if in_neg_q.get(0) ?? Bool.False {
+			$triggers = [0]
+		}
+	} else {
+		for u in 0..<n {
+			if in_neg_q.get(u) ?? Bool.False {
+				match nodes.get(u) {
+					Ok(node) if node.trigger.get(rule_idx) ?? Bool.False => {
+						$triggers = $triggers.append(u)
+					}
+					_ => {}
+				}
+			}
+		}
+	}
+	if $triggers.is_empty() {
+		return Err(Holds)
+	}
+
+	# Two-queue shortest-stem BFS inside G_{~Q}. `nodes` is ordered by BFS depth
+	# from `init`, so `$triggers` is already sorted by `trace.len()`.
+	unreached = U64.highest
+	var $stem_len = List.repeat(unreached, n)
+	var $parent = List.repeat(Root, n)
+	var $t_idx = 0
+	var $q = []
+	var $q_head = 0
+
+	while $t_idx < $triggers.len() or $q_head < $q.len() {
+		t_dist = if $t_idx < $triggers.len() {
+			t = $triggers.get($t_idx) ?? 0
+			match nodes.get(t) {
+				Ok(node) => node.trace.len()
+				Err(_) => unreached
+			}
+		} else {
+			unreached
+		}
+		q_dist = match $q.get($q_head) {
+			Ok(item) => item.dist
+			Err(_) => unreached
+		}
+		if t_dist <= q_dist and $t_idx < $triggers.len() {
+			t = $triggers.get($t_idx) ?? 0
+			$t_idx = $t_idx + 1
+			if ($stem_len.get(t) ?? unreached) == unreached {
+				$stem_len = $stem_len.set(t, t_dist) ?? $stem_len
+				$parent = $parent.set(t, Root) ?? $parent
+				match nodes.get(t) {
+					Ok(node) => {
+						for edge in node.edges {
+							if (in_neg_q.get(edge.to) ?? Bool.False) and (($stem_len.get(edge.to) ?? unreached) == unreached) {
+								$q = $q.append({ u: edge.to, dist: t_dist + 1, from: t, event: edge.event })
+							}
+						}
+					}
+					Err(_) => {}
+				}
+			}
+		} else {
+			match $q.get($q_head) {
+				Ok(item) => {
+					$q_head = $q_head + 1
+					if ($stem_len.get(item.u) ?? unreached) == unreached {
+						$stem_len = $stem_len.set(item.u, item.dist) ?? $stem_len
+						$parent = $parent.set(item.u, Via({ from: item.from, event: item.event })) ?? $parent
+						match nodes.get(item.u) {
+							Ok(node) => {
+								for edge in node.edges {
+									if (in_neg_q.get(edge.to) ?? Bool.False) and (($stem_len.get(edge.to) ?? unreached) == unreached) {
+										$q = $q.append({ u: edge.to, dist: item.dist + 1, from: item.u, event: edge.event })
+									}
+								}
+							}
+							Err(_) => {}
+						}
+					}
+				}
+				Err(_) => {
+					break
+				}
+			}
+		}
+	}
+
+	# Check halted states (no enabled events in the full graph) and build the
+	# compact reachable subgraph H <= G_{~Q}.
+	var $best_halt_len = unreached
+	var $best_halt_u = 0
+	var $keep = []
+	for u in 0..<n {
+		d = $stem_len.get(u) ?? unreached
+		if d != unreached {
+			$keep = $keep.append(u)
+			match nodes.get(u) {
+				Ok(node) if node.edges.is_empty() => {
+					if d < $best_halt_len {
+						$best_halt_len = d
+						$best_halt_u = u
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	# Build initial compact subgraph H from `$keep`.
+	k = $keep.len()
+	var $remap = List.repeat(k, n)
+	for local_i in 0..<k {
+		orig = $keep.get(local_i) ?? 0
+		$remap = $remap.set(orig, local_i) ?? $remap
+	}
+	var $initial_sub = []
+	for orig in $keep {
+		match nodes.get(orig) {
+			Ok(node) => {
+				var $sub_edges = []
+				for edge in node.edges {
+					mapped = $remap.get(edge.to) ?? k
+					if mapped < k {
+						$sub_edges = $sub_edges.append({ event: edge.event, to: mapped, wf_taken: edge.wf_taken, sf_taken: edge.sf_taken })
+					}
+				}
+				$initial_sub = $initial_sub.append({
+					orig_id: orig,
+					edges: $sub_edges,
+					wf_enabled: node.wf_enabled,
+					sf_enabled: node.sf_enabled,
+				})
+			}
+			Err(_) => {}
+		}
+	}
+
+	# Emerson-Lei SCC pruning for combined Weak + Strong Fairness.
+	all_wf = bs_all(wf_count)
+	wf_words = bs_word_count(wf_count)
+	sf_words = bs_word_count(sf_count)
+	var $worklist = [$initial_sub]
+	var $best_scc_len = unreached
+	var $best_scc_nodes = []
+	var $best_scc_entry = 0
+
+	while !$worklist.is_empty() {
+		match $worklist.last() {
+			Ok(sub) => {
+				$worklist = $worklist.drop_last(1)
+				sccs = tarjan_sccs(sub)
+				for comp in sccs {
+					m = sub.len()
+					var $in_comp = List.repeat(Bool.False, m)
+					for u in comp {
+						$in_comp = $in_comp.set(u, Bool.True) ?? $in_comp
+					}
+					var $all_wf_en = all_wf
+					var $any_wf_taken = bs_empty(wf_words)
+					var $any_sf_en = bs_empty(sf_words)
+					var $any_sf_taken = bs_empty(sf_words)
+					for u in comp {
+						match sub.get(u) {
+							Ok(node) => {
+								if wf_words > 0 {
+									$all_wf_en = bs_and($all_wf_en, node.wf_enabled)
+								}
+								if sf_words > 0 {
+									$any_sf_en = bs_or($any_sf_en, node.sf_enabled)
+								}
+								for edge in node.edges {
+									if $in_comp.get(edge.to) ?? Bool.False {
+										if wf_words > 0 {
+											$any_wf_taken = bs_or($any_wf_taken, edge.wf_taken)
+										}
+										if sf_words > 0 {
+											$any_sf_taken = bs_or($any_sf_taken, edge.sf_taken)
+										}
+									}
+								}
+							}
+							Err(_) => {}
+						}
+					}
+					violated_wf = bs_and_not($all_wf_en, $any_wf_taken)
+					if bs_is_empty(violated_wf) {
+						violated_sf = bs_and_not($any_sf_en, $any_sf_taken)
+						if bs_is_empty(violated_sf) {
+							# Fair non-trivial SCC! Pick the vertex with shortest stem.
+							var $entry_local = 0
+							var $entry_dist = unreached
+							var $idx = 0
+							for u in comp {
+								match sub.get(u) {
+									Ok(node) => {
+										d = $stem_len.get(node.orig_id) ?? unreached
+										if d < $entry_dist {
+											$entry_dist = d
+											$entry_local = $idx
+										}
+									}
+									Err(_) => {}
+								}
+								$idx = $idx + 1
+							}
+							if $entry_dist < $best_scc_len {
+								$best_scc_len = $entry_dist
+								$best_scc_nodes = compact_subgraph(sub, comp)
+								$best_scc_entry = $entry_local
+							}
+						} else {
+							# Prune every vertex where a violated SF predicate is enabled
+							# and re-check the remaining sub-SCCs.
+							var $survivors = []
+							for u in comp {
+								match sub.get(u) {
+									Ok(node) => {
+										if !bs_intersects(node.sf_enabled, violated_sf) {
+											$survivors = $survivors.append(u)
+										}
+									}
+									Err(_) => {}
+								}
+							}
+							if !$survivors.is_empty() {
+								$worklist = $worklist.append(compact_subgraph(sub, $survivors))
+							}
+						}
+					}
+				}
+			}
+			Err(_) => {
+				break
+			}
+		}
+	}
+
+	if $best_halt_len == unreached and $best_scc_len == unreached {
+		return Err(Holds)
+	}
+	if $best_halt_len <= $best_scc_len {
+		stem = reconstruct_stem(nodes, $parent, $best_halt_u)
+		Ok({ rule: rule_name, stem, cycle: [] })
+	} else {
+		entry_orig = match $best_scc_nodes.get($best_scc_entry) {
+			Ok(node) => node.orig_id
+			Err(_) => 0
+		}
+		stem = reconstruct_stem(nodes, $parent, entry_orig)
+		cycle = build_fair_cycle($best_scc_nodes, $best_scc_entry, wf_count, sf_count)
+		Ok({ rule: rule_name, stem, cycle })
+	}
+}
+
+reconstruct_stem : List(LivenessNode(event)), List(StemParent(event)), U64 -> List(event)
+reconstruct_stem = |nodes, parent, target| {
+	var $rev = []
+	var $cur = target
+	while Bool.True {
+		match parent.get($cur) {
+			Ok(Via({ from, event })) => {
+				$rev = $rev.append(event)
+				$cur = from
+			}
+			_ => {
+				break
+			}
+		}
+	}
+	prefix = match nodes.get($cur) {
+		Ok(node) => node.trace
+		Err(_) => []
+	}
+	var $out = prefix
+	var $i = $rev.len()
+	while $i > 0 {
+		$i = $i - 1
+		match $rev.get($i) {
+			Ok(ev) => {
+				$out = $out.append(ev)
+			}
+			Err(_) => {}
+		}
+	}
+	$out
+}
+
+compact_subgraph : List(SubNode(event)), List(U64) -> List(SubNode(event))
+compact_subgraph = |sub, keep| {
+	m = sub.len()
+	k = keep.len()
+	var $remap = List.repeat(k, m)
+	for local_i in 0..<k {
+		u = keep.get(local_i) ?? 0
+		$remap = $remap.set(u, local_i) ?? $remap
+	}
+	var $out = []
+	for u in keep {
+		match sub.get(u) {
+			Ok(node) => {
+				var $edges = []
+				for edge in node.edges {
+					mapped = $remap.get(edge.to) ?? k
+					if mapped < k {
+						$edges = $edges.append({ ..edge, to: mapped })
+					}
+				}
+				$out = $out.append({ ..node, edges: $edges })
+			}
+			Err(_) => {}
+		}
+	}
+	$out
+}
+
+## Iterative Tarjan's SCC algorithm. Returns all non-trivial strongly connected
+## components (those with at least two vertices, or a single vertex with a
+## self-loop) in O(|V| + |E|) time without recursion.
+tarjan_sccs : List(SubNode(event)) -> List(List(U64))
+tarjan_sccs = |nodes| {
+	k = nodes.len()
+	if k == 0 {
+		return []
+	}
+	var $disc = List.repeat(k, k)
+	var $low = List.repeat(k, k)
+	var $on_stack = List.repeat(Bool.False, k)
+	var $tstack = []
+	var $next_disc = 0
+	var $sccs = []
+	var $frames = []
+
+	for start in 0..<k {
+		if ($disc.get(start) ?? k) == k {
+			$disc = $disc.set(start, $next_disc) ?? $disc
+			$low = $low.set(start, $next_disc) ?? $low
+			$next_disc = $next_disc + 1
+			$tstack = $tstack.append(start)
+			$on_stack = $on_stack.set(start, Bool.True) ?? $on_stack
+			$frames = [{ u: start, edge_idx: 0 }]
+
+			while !$frames.is_empty() {
+				top_i = $frames.len() - 1
+				frame = $frames.get(top_i) ?? { u: 0, edge_idx: 0 }
+				u = frame.u
+				ei = frame.edge_idx
+				edge_count = match nodes.get(u) {
+					Ok(node) => node.edges.len()
+					Err(_) => 0
+				}
+				if ei < edge_count {
+					$frames = $frames.set(top_i, { u, edge_idx: ei + 1 }) ?? $frames
+					v = match nodes.get(u) {
+						Ok(node) => match node.edges.get(ei) {
+							Ok(edge) => edge.to
+							Err(_) => u
+						}
+						Err(_) => u
+					}
+					if ($disc.get(v) ?? k) == k {
+						$disc = $disc.set(v, $next_disc) ?? $disc
+						$low = $low.set(v, $next_disc) ?? $low
+						$next_disc = $next_disc + 1
+						$tstack = $tstack.append(v)
+						$on_stack = $on_stack.set(v, Bool.True) ?? $on_stack
+						$frames = $frames.append({ u: v, edge_idx: 0 })
+					} else if $on_stack.get(v) ?? Bool.False {
+						lu = $low.get(u) ?? k
+						dv = $disc.get(v) ?? k
+						if dv < lu {
+							$low = $low.set(u, dv) ?? $low
+						}
+					}
+				} else {
+					$frames = $frames.drop_last(1)
+					if !$frames.is_empty() {
+						parent_u = ($frames.last() ?? { u: 0, edge_idx: 0 }).u
+						lp = $low.get(parent_u) ?? k
+						lu = $low.get(u) ?? k
+						if lu < lp {
+							$low = $low.set(parent_u, lu) ?? $low
+						}
+					}
+					if ($low.get(u) ?? k) == ($disc.get(u) ?? k) {
+						var $comp = []
+						while !$tstack.is_empty() {
+							w = $tstack.last() ?? 0
+							$tstack = $tstack.drop_last(1)
+							$on_stack = $on_stack.set(w, Bool.False) ?? $on_stack
+							$comp = $comp.append(w)
+							if w == u {
+								break
+							}
+						}
+						has_self_loop = if $comp.len() == 1 {
+							match nodes.get(u) {
+								Ok(node) => node.edges.any(|e| e.to == u)
+								Err(_) => Bool.False
+							}
+						} else {
+							Bool.False
+						}
+						if $comp.len() > 1 or has_self_loop {
+							$sccs = $sccs.append($comp)
+						}
+					}
+				}
+			}
+		}
+	}
+	$sccs
+}
+
+EdgeStep(event) : { from : U64, edge : LivenessEdge(event) }
+
+build_fair_cycle : List(SubNode(event)), U64, U64, U64 -> List(event)
+build_fair_cycle = |scc, entry_idx, wf_count, sf_count| {
+	wf_words = bs_word_count(wf_count)
+	sf_words = bs_word_count(sf_count)
+	var $wf_need = match scc.get(entry_idx) {
+		Ok(node) => if wf_words > 0 {
+			node.wf_enabled
+		} else {
+			[]
+		}
+		Err(_) => bs_empty(wf_words)
+	}
+	var $sf_need = bs_empty(sf_words)
+	if sf_words > 0 {
+		for node in scc {
+			$sf_need = bs_or($sf_need, node.sf_enabled)
+		}
+	}
+	var $cur = entry_idx
+	var $cycle = []
+
+	while !bs_is_empty($wf_need) or !bs_is_empty($sf_need) {
+		segment = find_nearest_obligation(scc, $cur, $wf_need, $sf_need)
+		if segment.is_empty() {
+			break
+		}
+		for edge in segment {
+			$cycle = $cycle.append(edge.event)
+			if wf_words > 0 {
+				$wf_need = bs_and_not($wf_need, edge.wf_taken)
+				match scc.get(edge.to) {
+					Ok(dst) => {
+						$wf_need = bs_and($wf_need, dst.wf_enabled)
+					}
+					Err(_) => {}
+				}
+			}
+			if sf_words > 0 {
+				$sf_need = bs_and_not($sf_need, edge.sf_taken)
+			}
+			$cur = edge.to
+		}
+	}
+
+	if $cycle.is_empty() {
+		shortest_nonempty_cycle(scc, entry_idx)
+	} else if $cur != entry_idx {
+		$cycle.concat(shortest_path_events(scc, $cur, entry_idx))
+	} else {
+		$cycle
+	}
+}
+
+find_nearest_obligation : List(SubNode(event)), U64, List(U64), List(U64) -> List(LivenessEdge(event))
+find_nearest_obligation = |scc, start, wf_need, sf_need| {
+	m = scc.len()
+	var $seen = List.repeat(Bool.False, m)
+	$seen = $seen.set(start, Bool.True) ?? $seen
+	var $pred = List.repeat(None, m)
+	var $q = [start]
+	var $head = 0
+
+	while $head < $q.len() {
+		u = $q.get($head) ?? 0
+		$head = $head + 1
+		match scc.get(u) {
+			Ok(node) => {
+				for edge in node.edges {
+					edge_helps = bs_intersects(wf_need, edge.wf_taken) or bs_intersects(sf_need, edge.sf_taken)
+					dest_helps = match scc.get(edge.to) {
+						Ok(dst) => !bs_is_empty(bs_and_not(wf_need, dst.wf_enabled))
+						Err(_) => Bool.False
+					}
+					if edge_helps or dest_helps {
+						return unwind_edges($pred, u).append(edge)
+					}
+					if !($seen.get(edge.to) ?? Bool.True) {
+						$seen = $seen.set(edge.to, Bool.True) ?? $seen
+						$pred = $pred.set(edge.to, Some({ from: u, edge })) ?? $pred
+						$q = $q.append(edge.to)
+					}
+				}
+			}
+			Err(_) => {}
+		}
+	}
+	[]
+}
+
+shortest_nonempty_cycle : List(SubNode(event)), U64 -> List(event)
+shortest_nonempty_cycle = |scc, start| {
+	m = scc.len()
+	var $seen = List.repeat(Bool.False, m)
+	var $pred = List.repeat(None, m)
+	var $q = []
+	match scc.get(start) {
+		Ok(node) => {
+			for edge in node.edges {
+				if edge.to == start {
+					return [edge.event]
+				}
+				if !($seen.get(edge.to) ?? Bool.True) {
+					$seen = $seen.set(edge.to, Bool.True) ?? $seen
+					$pred = $pred.set(edge.to, Some({ from: start, edge })) ?? $pred
+					$q = $q.append(edge.to)
+				}
+			}
+		}
+		Err(_) => {}
+	}
+	var $head = 0
+	while $head < $q.len() {
+		u = $q.get($head) ?? 0
+		$head = $head + 1
+		match scc.get(u) {
+			Ok(node) => {
+				for edge in node.edges {
+					if edge.to == start {
+						return unwind_edges($pred, u).append(edge).map(|e| e.event)
+					}
+					if !($seen.get(edge.to) ?? Bool.True) {
+						$seen = $seen.set(edge.to, Bool.True) ?? $seen
+						$pred = $pred.set(edge.to, Some({ from: u, edge })) ?? $pred
+						$q = $q.append(edge.to)
+					}
+				}
+			}
+			Err(_) => {}
+		}
+	}
+	[]
+}
+
+shortest_path_events : List(SubNode(event)), U64, U64 -> List(event)
+shortest_path_events = |scc, start, goal| {
+	if start == goal {
+		return []
+	}
+	m = scc.len()
+	var $seen = List.repeat(Bool.False, m)
+	$seen = $seen.set(start, Bool.True) ?? $seen
+	var $pred = List.repeat(None, m)
+	var $q = [start]
+	var $head = 0
+	while $head < $q.len() {
+		u = $q.get($head) ?? 0
+		$head = $head + 1
+		match scc.get(u) {
+			Ok(node) => {
+				for edge in node.edges {
+					if edge.to == goal {
+						return unwind_edges($pred, u).append(edge).map(|e| e.event)
+					}
+					if !($seen.get(edge.to) ?? Bool.True) {
+						$seen = $seen.set(edge.to, Bool.True) ?? $seen
+						$pred = $pred.set(edge.to, Some({ from: u, edge })) ?? $pred
+						$q = $q.append(edge.to)
+					}
+				}
+			}
+			Err(_) => {}
+		}
+	}
+	[]
+}
+
+unwind_edges : List([None, Some(EdgeStep(event))]), U64 -> List(LivenessEdge(event))
+unwind_edges = |pred, target| {
+	var $rev = []
+	var $cur = target
+	while Bool.True {
+		match pred.get($cur) {
+			Ok(Some({ from, edge })) => {
+				$rev = $rev.append(edge)
+				$cur = from
+			}
+			_ => {
+				break
+			}
+		}
+	}
+	var $out = []
+	var $i = $rev.len()
+	while $i > 0 {
+		$i = $i - 1
+		match $rev.get($i) {
+			Ok(ev) => {
+				$out = $out.append(ev)
+			}
+			Err(_) => {}
+		}
+	}
+	$out
 }
 
 ## The first of these rules that this state, or this step, fails.
@@ -1965,3 +3298,26 @@ expect Model.check(lift, { depth: 10 }) == { verdict: Deadlock({ rule: "the lift
 expect Model.walk(lift, [0, 1, 0, 0, 1, 1]).verdict == Deadlock({ rule: "the lift never jams" })
 expect Model.walk(lift, [0, 1, 0]).verdict == Completed
 expect Model.step_from(lift, 2) == Stuck({ rule: "the lift never jams" })
+
+# Telemetry lasso step-purpose alignment (`cycle_start_step = stem.len() + 1`).
+expect step_trace_purpose("counterexample", Bool.False, 0, 0) == "counterexample"
+expect step_trace_purpose("counterexample", Bool.True, 0, 0) == "lasso_cycle"
+expect step_trace_purpose("counterexample", Bool.True, 0, 1) == "lasso_cycle"
+expect step_trace_purpose("counterexample", Bool.True, 2, 0) == "lasso_stem"
+expect step_trace_purpose("counterexample", Bool.True, 2, 1) == "lasso_stem"
+expect step_trace_purpose("counterexample", Bool.True, 2, 2) == "lasso_stem"
+expect step_trace_purpose("counterexample", Bool.True, 2, 3) == "lasso_cycle"
+
+# Little-endian 64-bit word assembly for 128-bit BLAKE3 fingerprints.
+expect read_le_u64([1, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], 0) == 513
+expect read_le_u64([1, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0], 8) == 3
+
+# POR auto-disable reasons on step, temporal/liveness, and Fingerprint128 rules.
+expect {
+	opts : Model.Options(U64, [Up, Down], U64)
+	opts = { depth: 5, key: itself, independent: Independent(|a, b| a != b) }
+	match resolve_por(opts, sorted([Model.step_always("s", |_| Bool.True), Model.eventually("e", |_| Bool.True)])) {
+		AutoDisabled(reasons) => reasons.len() == 2
+		_ => Bool.False
+	}
+}
