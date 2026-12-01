@@ -1,0 +1,18 @@
+(test "Model liveness shows eventually vs leads_to, fairness assumptions, and lasso loop jump"
+  (setup (initial-location "/#/model/9?token=abcd"))
+  (steps
+    (stub-http "liveness model" :url "/api/model/9" :status 200 :body "{\"target\":[{\"target_id\":9,\"name\":\"RetryingLink\",\"kind\":\"model_explore\",\"status\":\"finding\"}],\"run\":[{\"mode\":\"bfs_search\",\"verdict\":\"Unfulfilled\",\"extent\":\"Exhausted\",\"total_states\":6,\"cycle_start_step\":2,\"por_disabled_reason\":\"liveness\"}],\"frontier\":[{\"depth\":0,\"new_states\":1,\"revisited_transitions\":0,\"self_loops\":0},{\"depth\":1,\"new_states\":3,\"revisited_transitions\":0,\"self_loops\":0}],\"rules\":[{\"rule_id\":1,\"name\":\"eventually_delivered\",\"rule_kind\":\"eventually\",\"verdict\":\"unfulfilled\",\"shortest_trace_id\":1},{\"rule_id\":2,\"name\":\"send_leads_to_ack\",\"rule_kind\":\"leads_to\",\"verdict\":\"held\"},{\"rule_id\":3,\"name\":\"channel_fair\",\"rule_kind\":\"weakly_fair\",\"verdict\":\"assumption\"}],\"events\":[],\"traces\":[{\"target_id\":9,\"trace_id\":1,\"step_idx\":0,\"trace_purpose\":\"lasso_stem\",\"event_name\":null,\"state_before_json\":\"{\\\"summary\\\":\\\"Idle\\\"}\",\"state_after_json\":\"{\\\"summary\\\":\\\"Idle\\\"}\",\"diff_json\":\"{}\",\"enabled_events_json\":\"[\\\"Send\\\"]\"},{\"target_id\":9,\"trace_id\":1,\"step_idx\":1,\"trace_purpose\":\"lasso_stem\",\"event_name\":\"Send\",\"state_before_json\":\"{\\\"summary\\\":\\\"Idle\\\"}\",\"state_after_json\":\"{\\\"summary\\\":\\\"InFlight\\\"}\",\"diff_json\":\"{}\",\"enabled_events_json\":\"[\\\"Drop\\\"]\"},{\"target_id\":9,\"trace_id\":1,\"step_idx\":2,\"trace_purpose\":\"lasso_cycle\",\"event_name\":\"Drop\",\"state_before_json\":\"{\\\"summary\\\":\\\"InFlight\\\"}\",\"state_after_json\":\"{\\\"summary\\\":\\\"Retrying\\\"}\",\"diff_json\":\"{}\",\"enabled_events_json\":\"[\\\"Drop\\\"]\"},{\"target_id\":9,\"trace_id\":1,\"step_idx\":3,\"trace_purpose\":\"lasso_cycle\",\"event_name\":\"Drop\",\"state_before_json\":\"{\\\"summary\\\":\\\"Retrying\\\"}\",\"state_after_json\":\"{\\\"summary\\\":\\\"Retrying\\\"}\",\"diff_json\":\"{}\",\"enabled_events_json\":\"[\\\"Drop\\\"]\"}],\"edges\":[]}")
+    (run-effect 1)
+    (expect-text (test-id "suite-target-title") "RetryingLink")
+    (expect-text (test-id "model-horizon") "Unfulfilled liveness · 6 unique states · repeating lasso cycle starts at step 2 · POR off (liveness)")
+    (expect-text (test-id "model-lasso-summary") "Lasso cycle repeats from Step 2")
+    (expect-text (test-id "model-lasso-loop") "↻ Loops back to Step 2")
+    (click (test-id "model-lasso-loop"))
+    (expect-visible (text "Step 2 of 3"))
+    (click (text "Search coverage"))
+    (expect-visible (text "Must eventually hold"))
+    (expect-visible (text "Response (leads to)"))
+    (expect-visible (text "Weak fairness assumption"))
+    (expect-visible (text "! Unfulfilled"))
+    (expect-visible (text "Assumed fair"))
+  ))

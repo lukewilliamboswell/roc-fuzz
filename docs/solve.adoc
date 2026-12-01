@@ -115,8 +115,80 @@ in one executable and one SQLite report, wrap them as suite targets:
   (matching `Solve.ask`).
 * `Solve.group(name, specs)` — or its record-argument equivalent
   `Solve.suite_target({ name, claims })` — collects related `prove_spec`,
-  `find_spec`, `enumerate_spec`, and `ask_spec` queries under one suite member,
-  even when each query declares different free variables.
+  `prove_when_spec`, `find_spec`, `enumerate_spec`, and `ask_spec` queries
+  under one suite member, even when each query declares different free
+  variables. `Solve.lemmas_target` chains named lemmas and connectors into a
+  single multi-claim target.
+
+== Write claims with the compile-time expression DSL
+
+`Solve.Claim` and `Solve.Uint` support string literals and `${...}`
+interpolations parsed and type-checked at compile time:
+
+[source,roc]
+----
+expect Solve.prove(
+    { lo: Solve.u32, hi: Solve.u32 }.Solve,
+    |v| {
+        lo = v.lo
+        hi = v.hi
+        "let mid = ${lo} + (${hi} - ${lo}) // 2 in ${lo} <= ${hi} => (${lo} <= mid and mid <= ${hi})"
+    },
+) == Ok(Proved)
+----
+
+* Interpolations accept `Solve.Uint` values; syntax, arity, and type errors are
+  reported at the literal span during `roc check`.
+* `+`, `-`, `*`, `//`, and `%` are checked arithmetic (overflow and zero
+  division fault just like Roc); wrapping operations use named functions
+  (`plus_wrap`, `minus_wrap`, `times_wrap`).
+* Prefix `not` binds looser than comparisons (`not a < b` means `not (a < b)`),
+  `<=>` binds tighter than right-associative `=>`, and `!=` does not chain.
+* Non-literal `let` bindings used more than once are lifted into topological
+  shared definitions automatically; literal-only `let` bindings stay
+  width-polymorphic.
+
+== Bitvector operations, tables, and signed division
+
+In addition to fixed-width arithmetic and constant shifts, `Solve` provides:
+
+* *Symbolic table indexing:* `Solve.select(elems, idx)` (faults with
+  `OutOfBounds` when `idx >= elems.len()`), `Solve.select_or(elems, idx, fallback)`
+  (total), and `Solve.update(elems, idx, val)` — all short-circuiting unselected
+  element faults.
+* *Variable-width shifts and rotates:* `shl_by`, `shr_by`, `rotl_by`, and
+  `rotr_by` accept any count width from 1 to 64 bits.
+* *Bit slicing and counting:* zero-clause `bits` and `concat`, plus `clz`,
+  `ctz`, and `popcount`.
+* *Signed division and remainder:* `div_signed` and `rem_signed` follow Roc's
+  truncating two's-complement semantics, faulting on zero divisors and
+  `INT_MIN // -1`.
+
+== Diagnose UNSAT claims, check spec quality, and certify proofs
+
+* *Minimal UNSAT cores and hypothesis auditing:* `Solve.find_or_core` returns
+  either a satisfying assignment or a minimal unsatisfiable subset of named
+  rules. `Solve.audit_hypotheses` identifies redundant hypotheses without
+  dropping guards that prevent faults on partial operations (such as `d != 0`
+  before `a // d`).
+* *Goal-directed fuzz seeding:* `Solve.prepare_named` and lazy
+  `Solve.mint_examples` turn satisfying solutions into `Fuzz.Example` seeds on
+  demand. In suite targets, set `expect_mode: Satisfiable` on `find_target` or
+  `ask_target` to treat `None` as a finding with an UNSAT diagnostic.
+* *Vacuity detection and concrete cross-checking:* `Solve.prove_when` and
+  `Solve.prove_when_target` verify that `given` is satisfiable before accepting
+  a proof (`Vacuous` otherwise); `Solve.prove_target` runs the same check
+  automatically on top-level implications (`vacuity: Check`). Use
+  `Solve.cross_check*` and `Solve.prove_and_check` to tie a symbolic claim to
+  compiled Roc execution and link the proof target to its fuzz target in suite
+  reports.
+* *Opt-in DRUP proof verification:* `Solve.prove_certified` and
+  `certify: Bool.True` on `Solve` suite targets ask the SAT solver for a DRUP
+  unsatisfiability proof and check it independently in Roc (`InvalidProof(step)`
+  on mismatch).
+* *Diagnosing budget exhaustion:* `Solve.diagnose_gave_up` attributes clauses by
+  operation and bit width so you can tell nonlinear blowup from unshared DAG
+  expansion or backend speed limits.
 
 Supply `variable_names` in declaration order to label values in the report:
 
@@ -349,26 +421,22 @@ reach.
 
 * *Fixed widths only.* Every number is 1 to 64 bits wide. There are no
   unbounded integers, no `U128` or `I128`, no floats, and no `Dec`.
-* *No dynamic lists or strings.* `Solve.several` builds a fixed-length list of
-  free variables, but the length is not a free variable and a claim cannot
-  index a list by a symbolic term.
-* *No signed division or remainder.* `//` and `%` are unsigned.
+* *Fixed-length collections only.* `Solve.several` builds a fixed-length list
+  indexed via `Solve.select`, `Solve.select_or`, and `Solve.update`, but list
+  length is not a symbolic variable and there are no symbolic strings.
 * *Multiplication is costly.* Every product of two free variables builds a
   bit-level multiplier whose difficulty grows several times per bit, as shown
   above. `times_signed` builds a double-width multiplier.
 * *The default backend is slow.* Expect 30 to 150 times the optimised runtime
   under plain `roc test`; use `--opt=speed` for larger claims.
 * *A term is not automatically the shipped code.* When a claim restates an
-  expression by hand instead of calling one unannotated function, nothing ties
-  the two together. Cross-check the term against compiled Roc code using
-  `Solve.evaluate`, `eval`, or a fuzz target.
-* *`Proved` and `None` rest on the solver.* `Refuted`, `Crashes`, and `Found`
-  are checked independently by the plain evaluator; `Proved` and `None` are
-  not.
-* *Shared terms are identified by a 64-bit fingerprint.* `x.shared()` prevents
-  repeatedly reused sub-expressions from blowing up exponentially; two
-  distinct shared terms colliding on the same fingerprint would silently merge
-  (with 1,000 shared terms, the collision probability is roughly one in ten
-  trillion).
+  expression by hand instead of calling one unannotated function, tie them
+  together with `Solve.cross_check`, `Solve.prove_and_check`, or `Solve.evaluate`.
+* *DRUP certification is opt-in.* Plain `Proved` and `None` trust the bit-blaster
+  and SAT solver; enable `Solve.prove_certified` or `certify: Bool.True` to
+  check the solver's UNSAT proof independently.
+* *Shared terms use a 128-bit scope-aware fingerprint.* `x.shared()` and DSL
+  `let` bindings deduplicate structurally identical sub-terms within matching
+  scopes using a 128-bit fingerprint.
 
 The link:api/Solve/index.html[`Solve` API reference] documents every function.

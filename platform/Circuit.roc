@@ -74,23 +74,15 @@ Circuit := [].{
 			(net, b)
 		} else if b == yes {
 			(net, a)
+		} else if a > b {
+			and_gate(net, b, a)
 		} else {
-			lo = if a < b {
-				a
-			} else {
-				b
-			}
-			hi = if a < b {
-				b
-			} else {
-				a
-			}
-			k = key(lo, hi)
+			k = key(a, b)
 			match net.ands.get(k) {
 				Ok(out) => (net, out)
 				Err(_) => {
 					{ clauses, count, next, ands, xors, profile } = net
-					added = clauses.append(-lo).append(-hi).append(next).append(0).append(lo).append(-next).append(0).append(hi).append(-next).append(0)
+					added = clauses.append(-a).append(-b).append(next).append(0).append(a).append(-next).append(0).append(b).append(-next).append(0)
 					({ clauses: added, count: count + 3, next: next + 1, ands: ands.insert(k, next), xors, profile }, next)
 				}
 			}
@@ -117,20 +109,12 @@ Circuit := [].{
 			(net, no)
 		} else if a == -b {
 			(net, yes)
+		} else if a.abs() > b.abs() {
+			xor_gate(net, b, a)
 		} else {
-			pa = a.abs()
-			pb = b.abs()
+			lo = a.abs()
+			hi = b.abs()
 			flipped = (a < 0) != (b < 0)
-			lo = if pa < pb {
-				pa
-			} else {
-				pb
-			}
-			hi = if pa < pb {
-				pb
-			} else {
-				pa
-			}
 			k = key(lo, hi)
 			match net.xors.get(k) {
 				Ok(out) => (
@@ -348,6 +332,246 @@ Circuit := [].{
 	shift_right : Word, U64 -> Word
 	shift_right = |word, by| word.drop_first(by).concat(List.repeat(no, U64.min(by, word.len())))
 
+	rotate_left : Word, U64 -> Word
+	rotate_left = |word, by| {
+		w = word.len()
+		if w == 0 {
+			word
+		} else {
+			r = by % w
+			if r == 0 {
+				word
+			} else {
+				word.drop_first(w - r).concat(word.take_first(w - r))
+			}
+		}
+	}
+
+	rotate_right : Word, U64 -> Word
+	rotate_right = |word, by| {
+		w = word.len()
+		if w == 0 {
+			word
+		} else {
+			r = by % w
+			if r == 0 {
+				word
+			} else {
+				word.drop_first(r).concat(word.take_first(r))
+			}
+		}
+	}
+
+	bits_needed : U64 -> U64
+	bits_needed = |n| if n == 0 {
+		1
+	} else {
+		64 - n.count_leading_zero_bits().to_u64()
+	}
+
+	## Barrel shifter for variable shift and rotate amounts modulo `xs.len()`.
+	shift_by : Net, Word, [Left, Right, RotateLeft, RotateRight], Word -> (Net, Word)
+	shift_by = |net, xs, dir, count| {
+		width = xs.len()
+		if width <= 1 {
+			(net, xs)
+		} else {
+			match known(count) {
+				Ok(c) => {
+					by = c % width
+					shifted = match dir {
+						Left => shift_left(xs, by)
+						Right => shift_right(xs, by)
+						RotateLeft => rotate_left(xs, by)
+						RotateRight => rotate_right(xs, by)
+					}
+					(net, shifted)
+				}
+				Err(_) => {
+					(net1, amt) = if width.bitwise_and(width - 1) == 0 {
+						k = width.count_trailing_zero_bits().to_u64()
+						var $bits = List.with_capacity(k)
+						var $i = 0
+						while $i < k {
+							$bits = $bits.append(wire_at(count, $i))
+							$i = $i + 1
+						}
+						(net, $bits)
+					} else if count.len() < 64 and (1.U64).shl_wrap(count.len().to_u8_wrap()) <= width {
+						(net, count)
+					} else {
+						needed = bits_needed(width)
+						w = U64.max(count.len(), needed)
+						c_pad = count.concat(List.repeat(no, w - count.len()))
+						w_const = constant(width, w)
+						(net_d, _, rem, _) = divide(net, c_pad, w_const)
+						k = bits_needed(width - 1)
+						(net_d, rem.take_first(k))
+					}
+					var $net = net1
+					var $cur = xs
+					var $s = 0
+					while $s < amt.len() {
+						step = (1.U64).shl_wrap($s.to_u8_wrap())
+						if step < width {
+							shifted = match dir {
+								Left => shift_left($cur, step)
+								Right => shift_right($cur, step)
+								RotateLeft => rotate_left($cur, step)
+								RotateRight => rotate_right($cur, step)
+							}
+							(next, chosen) = choose($net, wire_at(amt, $s), shifted, $cur)
+							$net = next
+							$cur = chosen
+						}
+						$s = $s + 1
+					}
+					($net, $cur)
+				}
+			}
+		}
+	}
+
+	reverse_word : Word -> Word
+	reverse_word = |word| {
+		var $out = List.with_capacity(word.len())
+		var $i = word.len()
+		while $i > 0 {
+			$i = $i - 1
+			$out = $out.append(wire_at(word, $i))
+		}
+		$out
+	}
+
+	clz_pow2 : Net, Word, U64 -> (Net, I32, Word)
+	clz_pow2 = |net, bits, k| if k == 0 {
+		(net, -(wire_at(bits, 0)), [])
+	} else {
+		half = (1.U64).shl_wrap((k - 1).to_u8_wrap())
+		(net1, hi_zero, hi_cnt) = clz_pow2(net, bits.drop_first(half), k - 1)
+		(net2, lo_zero, lo_cnt) = clz_pow2(net1, bits.take_first(half), k - 1)
+		(net3, all_zero) = and_gate(net2, hi_zero, lo_zero)
+		(net4, low_cnt) = choose(net3, hi_zero, lo_cnt, hi_cnt)
+		(net4, all_zero, low_cnt.append(hi_zero))
+	}
+
+	## Leading zero bits of `xs`, returned at the same width.
+	clz : Net, Word -> (Net, Word)
+	clz = |net, xs| {
+		w = xs.len()
+		if w == 0 {
+			(net, [])
+		} else if w == 1 {
+			(net, [-(wire_at(xs, 0))])
+		} else {
+			var $k = 1.U64
+			var $m = 2.U64
+			while $m < w {
+				$k = $k + 1
+				$m = $m * 2
+			}
+			padded = List.repeat(yes, $m - w).concat(xs)
+			(net1, all_zero, cnt) = clz_pow2(net, padded, $k)
+			if w == $m {
+				var $net = net1
+				var $out = List.with_capacity($k)
+				for bit in cnt {
+					(next, gated) = and_gate($net, -all_zero, bit)
+					$net = next
+					$out = $out.append(gated)
+				}
+				($net, $out.append(all_zero).concat(List.repeat(no, w - $k - 1)))
+			} else {
+				(net1, cnt.concat(List.repeat(no, w - $k)))
+			}
+		}
+	}
+
+	## Trailing zero bits of `xs`, returned at the same width.
+	ctz : Net, Word -> (Net, Word)
+	ctz = |net, xs| clz(net, reverse_word(xs))
+
+	popcount_tree : Net, Word -> (Net, Word)
+	popcount_tree = |net, bits| {
+		n = bits.len()
+		if n == 0 {
+			(net, [])
+		} else if n == 1 {
+			(net, bits)
+		} else if n == 2 {
+			(net1, sum) = xor_gate(net, wire_at(bits, 0), wire_at(bits, 1))
+			(net2, carry) = and_gate(net1, wire_at(bits, 0), wire_at(bits, 1))
+			(net2, [sum, carry])
+		} else if n == 3 {
+			(net1, sum, carry) = full_add(net, wire_at(bits, 0), wire_at(bits, 1), wire_at(bits, 2))
+			(net1, [sum, carry])
+		} else {
+			mid = n // 2
+			(net1, left) = popcount_tree(net, bits.take_first(mid))
+			(net2, right) = popcount_tree(net1, bits.drop_first(mid))
+			w = U64.max(left.len(), right.len())
+			left_pad = left.concat(List.repeat(no, w - left.len()))
+			right_pad = right.concat(List.repeat(no, w - right.len()))
+			(net3, sum, carry) = add(net2, left_pad, right_pad, no)
+			if bits_needed(n) > w {
+				(net3, sum.append(carry))
+			} else {
+				(net3, sum)
+			}
+		}
+	}
+
+	## Number of set bits of `xs`, returned at the same width.
+	popcount : Net, Word -> (Net, Word)
+	popcount = |net, xs| {
+		(net1, cnt) = popcount_tree(net, xs)
+		(net1, cnt.concat(List.repeat(no, xs.len() - cnt.len())))
+	}
+
+	## Unsigned `idx < len` without truncating either operand when `idx` is
+	## narrower or wider than `bits_needed(len)`.
+	in_bounds : Net, Word, U64 -> (Net, I32)
+	in_bounds = |net, idx, len| if len == 0 {
+		(net, no)
+	} else if idx.len() < 64 and (1.U64).shl_wrap(idx.len().to_u8_wrap()) <= len {
+		(net, yes)
+	} else {
+		w = U64.max(idx.len(), bits_needed(len))
+		idx_pad = idx.concat(List.repeat(no, w - idx.len()))
+		less(net, idx_pad, constant(len, w))
+	}
+
+	## Binary mux tree over the low bits of `idx`, muxing both value words and
+	## defined wires. Assumes `items` is non-empty.
+	mux_table : Net, Word, List((Word, I32)) -> (Net, Word, I32)
+	mux_table = |net, idx, items| {
+		var $net = net
+		var $cur = items
+		var $bit = 0
+		while $cur.len() > 1 {
+			sel = wire_at(idx, $bit)
+			var $next_level = List.with_capacity(($cur.len() + 1) // 2)
+			var $j = 0
+			while $j + 1 < $cur.len() {
+				(lo_w, lo_d) = $cur.get($j) ?? ([], no)
+				(hi_w, hi_d) = $cur.get($j + 1) ?? ([], no)
+				(n1, w) = choose($net, sel, hi_w, lo_w)
+				(n2, d) = mux(n1, sel, hi_d, lo_d)
+				$net = n2
+				$next_level = $next_level.append((w, d))
+				$j = $j + 2
+			}
+			if $j < $cur.len() {
+				last_item = $cur.get($j) ?? ([], no)
+				$next_level = $next_level.append(last_item)
+			}
+			$cur = $next_level
+			$bit = $bit + 1
+		}
+		(out_w, out_d) = $cur.get(0) ?? ([], no)
+		($net, out_w, out_d)
+	}
+
 	## The word at a new width, and a wire that is true when no set bit was lost.
 	resize : Net, Word, U64 -> (Net, Word, I32)
 	resize = |net, word, width| {
@@ -360,11 +584,20 @@ Circuit := [].{
 	}
 
 	## The low bits of `xs * ys`, and a wire that is true when the product does
-	## not fit. Shift and add, one row per bit of `ys`. Every partial product is
-	## non-negative, so the true product fits exactly when no row loses a set
-	## bit off the top and no addition carries out.
+	## not fit. Shift and add, putting the operand with fewer active bits on the
+	## outer loop and skipping constant-zero multiplier bits.
 	multiply : Net, Word, Word -> (Net, Word, I32)
-	multiply = |net, xs, ys| {
+	multiply = |net, xs_in, ys_in| {
+		if xs_in.len() != ys_in.len() {
+			crash "Circuit.multiply: operand widths differ"
+		}
+		active_x = xs_in.count_if(|w| w != no)
+		active_y = ys_in.count_if(|w| w != no)
+		(xs, ys) = if active_x < active_y {
+			(ys_in, xs_in)
+		} else {
+			(xs_in, ys_in)
+		}
 		width = xs.len()
 		# above[k] is true when any of xs[k..] is set.
 		var $net = net
@@ -381,25 +614,27 @@ Circuit := [].{
 		var $i = 0
 		while $i < width {
 			y = wire_at(ys, $i)
-			var $row = List.with_capacity(width)
-			var $j = 0
-			while $j < width {
-				if $j < $i {
-					$row = $row.append(no)
-				} else {
-					(next, wire) = and_gate($net, wire_at(xs, $j - $i), y)
-					$net = next
-					$row = $row.append(wire)
+			if y != no {
+				var $row = List.with_capacity(width)
+				var $j = 0
+				while $j < width {
+					if $j < $i {
+						$row = $row.append(no)
+					} else {
+						(next, wire) = and_gate($net, wire_at(xs, $j - $i), y)
+						$net = next
+						$row = $row.append(wire)
+					}
+					$j = $j + 1
 				}
-				$j = $j + 1
+				(net1, sum, carry) = add($net, $acc, $row, no)
+				(net2, lost) = and_gate(net1, y, wire_at($above, width - $i))
+				(net3, spill1) = or_gate(net2, $spill, carry)
+				(net4, spill2) = or_gate(net3, spill1, lost)
+				$net = net4
+				$acc = sum
+				$spill = spill2
 			}
-			(net1, sum, carry) = add($net, $acc, $row, no)
-			(net2, lost) = and_gate(net1, y, wire_at($above, width - $i))
-			(net3, spill1) = or_gate(net2, $spill, carry)
-			(net4, spill2) = or_gate(net3, spill1, lost)
-			$net = net4
-			$acc = sum
-			$spill = spill2
 			$i = $i + 1
 		}
 		($net, $acc, $spill)
@@ -521,6 +756,37 @@ Circuit := [].{
 			}
 		}
 	}
+
+	## Signed truncating quotient and remainder of `xs` by `ys`, and a wire
+	## that is true when `ys != 0` and not `(xs == I_MIN and ys == -1)`.
+	divide_signed : Net, Word, Word -> (Net, Word, Word, I32)
+	divide_signed = |net, xs, ys| {
+		width = xs.len()
+		if width == 0 {
+			(net, [], [], no)
+		} else {
+			zero = List.repeat(no, width)
+			neg_x = sign(xs)
+			neg_y = sign(ys)
+			(net1, neg_xs, _) = subtract(net, zero, xs)
+			(net2, ax) = choose(net1, neg_x, neg_xs, xs)
+			(net3, neg_ys, _) = subtract(net2, zero, ys)
+			(net4, ay) = choose(net3, neg_y, neg_ys, ys)
+			(net5, uq, ur, nonzero) = divide(net4, ax, ay)
+			(net6, neg_q) = xor_gate(net5, neg_x, neg_y)
+			(net7, neg_uq, _) = subtract(net6, zero, uq)
+			(net8, q) = choose(net7, neg_q, neg_uq, uq)
+			(net9, neg_ur, _) = subtract(net8, zero, ur)
+			(net10, r) = choose(net9, neg_x, neg_ur, ur)
+			i_min = List.repeat(no, width - 1).append(yes)
+			neg_one = List.repeat(yes, width)
+			(net11, is_min) = equal(net10, xs, i_min)
+			(net12, is_neg_one) = equal(net11, ys, neg_one)
+			(net13, overflow) = and_gate(net12, is_min, is_neg_one)
+			(net14, valid) = and_gate(net13, nonzero, -overflow)
+			(net14, q, r, valid)
+		}
+	}
 }
 
 # Constants fold away, and a repeated gate is the same wire.
@@ -554,3 +820,41 @@ expect {
 expect Circuit.known(Circuit.shift_left(Circuit.constant(0b1011, 4), 1)) == Ok(0b0110)
 expect Circuit.known(Circuit.shift_right(Circuit.constant(0b1011, 4), 1)) == Ok(0b0101)
 expect Circuit.known(Circuit.shift_right(Circuit.constant(0b1011, 4), 9)) == Ok(0)
+
+# Active-bit operand ordering makes `c * x` and `x * c` generate identical clauses.
+expect {
+	net0 = Circuit.new({})
+	(net1, sym) = Circuit.input(net0, 64)
+	c = Circuit.constant(12, 64)
+	(n_left, p1, s1) = Circuit.multiply(net1, c, sym)
+	(n_right, p2, s2) = Circuit.multiply(net1, sym, c)
+	p1 == p2 and s1 == s2 and n_left.count == n_right.count
+}
+
+# Bit counting, barrel shifts/rotates, and signed division fold constants cleanly.
+expect {
+	net0 = Circuit.new({})
+	(net1, s1) = Circuit.shift_by(net0, Circuit.constant(0b1011, 4), Left, Circuit.constant(5, 8))
+	(net2, s2) = Circuit.shift_by(net1, Circuit.constant(0b1011, 4), RotateLeft, Circuit.constant(1, 8))
+	(net3, s3) = Circuit.shift_by(net2, Circuit.constant(0b1011, 4), RotateRight, Circuit.constant(1, 8))
+	(net4, c1) = Circuit.clz(net3, Circuit.constant(0b00101, 5))
+	(net5, c2) = Circuit.ctz(net4, Circuit.constant(0b01000, 5))
+	(net6, c3) = Circuit.popcount(net5, Circuit.constant(0b10110, 5))
+	(net7, q, r, v1) = Circuit.divide_signed(net6, Circuit.constant(256 - 7, 8), Circuit.constant(2, 8))
+	(net8, _, _, v2) = Circuit.divide_signed(net7, Circuit.constant(128, 8), Circuit.constant(255, 8))
+	(net9, ib1) = Circuit.in_bounds(net8, Circuit.constant(3, 2), 4)
+	(net10, ib2) = Circuit.in_bounds(net9, Circuit.constant(4, 8), 4)
+	Circuit.known(s1) == Ok(0b0110)
+		and Circuit.known(s2) == Ok(0b0111)
+		and Circuit.known(s3) == Ok(0b1101)
+		and Circuit.known(c1) == Ok(2)
+		and Circuit.known(c2) == Ok(3)
+		and Circuit.known(c3) == Ok(3)
+		and Circuit.known(q) == Ok(256 - 3)
+		and Circuit.known(r) == Ok(256 - 1)
+		and v1 == Circuit.yes
+		and v2 == Circuit.no
+		and ib1 == Circuit.yes
+		and ib2 == Circuit.no
+		and net10.count == 1
+}

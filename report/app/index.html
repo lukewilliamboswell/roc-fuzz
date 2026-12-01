@@ -361,6 +361,10 @@
       .suite-trace-step .suite-trace-card { display: grid; text-align: left; row-gap: 3px; min-width: 117px; }
       .suite-trace-card.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); }
       .suite-trace-card.fault { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 8%, var(--panel)); }
+      .suite-trace-card.lasso-cycle { border-style: dashed; border-color: var(--warnc); }
+      .suite-trace-card.active.lasso-cycle { border-style: solid; border-color: var(--accent); }
+      .suite-lasso-loop { border: 1px dashed var(--warnc); border-radius: 8px; padding: 8px 12px; font: 600 12px var(--mono); color: var(--warnc); background: var(--warn-bg); cursor: pointer; }
+      .suite-lasso-loop:hover { background: color-mix(in srgb, var(--warnc) 15%, var(--panel)); }
       .suite-trace-step-meta { font: 11px/1.35 system-ui, sans-serif; color: var(--muted); }
       .suite-trace-evidence h3 { font-size: 12px; font-weight: 500; color: var(--muted); margin: 0 0 6px; }
       .suite-trace-state { border: 1px solid var(--line); border-radius: 6px; background: var(--sel); padding: 10px 12px; }

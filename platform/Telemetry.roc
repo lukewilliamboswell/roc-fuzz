@@ -2,6 +2,8 @@
 Telemetry := [].{
 	emit! : U32, List(U8) => {}
 
+	diagnostic_mode! : () => Bool
+
 	row! : U32, List((Str, Str)) => {}
 	row! = |tag, columns| emit!(tag, object(columns).to_utf8())
 

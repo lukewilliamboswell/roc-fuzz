@@ -53,19 +53,29 @@ pub const State = struct {
         errdefer d.exec("ROLLBACK") catch {};
         switch (tag) {
             .model_runs => {
-                const name = str(get(parsed, "paired_target_name"));
-                const paired = if (name) |fuzz_name| try lookupId(d, "SELECT target_id FROM targets WHERE name=? AND kind='fuzz'", fuzz_name) else null;
-                try insert(a, d, "model_runs", "target_id,paired_target_id", .{ target, paired }, "mode verdict extent depth_limit max_depth_reached total_states total_steps verify_mode blame_mode outside_rejects trace_len_p50 trace_len_max", parsed);
-                if (paired) |id| try d.run(
-                    "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?,?,'model_to_fuzz','The model search and this fuzz target exercise the same state machine.')",
-                    .{ target, id },
+                const name = str(get(parsed, "paired_target_name")) orelse "";
+                const mode = str(get(parsed, "mode")) orelse "";
+                const is_symbolic = std.mem.startsWith(u8, mode, "symbolic_");
+                const paired = try lookupModelPaired(d, target, name, is_symbolic);
+                try insert(
+                    a,
+                    d,
+                    "model_runs",
+                    "target_id,paired_target_id",
+                    .{ target, if (paired) |p| p.id else null },
+                    "mode verdict extent depth_limit max_depth_reached total_states total_steps verify_mode blame_mode outside_rejects trace_len_p50 trace_len_max cycle_start_step bounded_reason k_bound actions_checked por_disabled_reason dedup_mode",
+                    parsed,
+                );
+                if (paired) |p| try d.run(
+                    "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?1,?2,?3,?4)",
+                    .{ target, p.id, p.link_kind, p.note },
                 );
             },
             .model_fuzz => try modelFuzz(d, target, parsed),
             .model_depth_frontier => try insert(a, d, "model_depth_frontier", "target_id", target, "depth new_states revisited_transitions self_loops deadlocks", parsed),
             .model_rules => {
                 const trace = try self.traceId(d, get(parsed, "shortest_trace_id"));
-                try insert(a, d, "model_rules", "target_id,shortest_trace_id", .{ target, trace }, "name rule_kind verdict hit_count blamed", parsed);
+                try insert(a, d, "model_rules", "target_id,shortest_trace_id,blamed", .{ target, trace, boolean(get(parsed, "blamed")) }, "name rule_kind verdict hit_count", parsed);
             },
             .model_events => try insert(a, d, "model_events", "target_id", target, "event_name times_enabled times_taken times_disabled self_loops rules_violated_json rules_reached_json", parsed),
             .model_trace_steps => {
@@ -81,7 +91,17 @@ pub const State = struct {
                 const index = int(get(parsed, "claim_index")) orelse return error.MissingClaimIndex;
                 const wall_ns = if (self.solve_start) |start| if (start.index == index) nowNs() - start.ns else null else null;
                 self.solve_start = null;
-                try insert(a, d, "solve_claims", "target_id,wall_ns", .{ target, wall_ns orelse 0 }, "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message", parsed);
+                const certified = boolean(get(parsed, "certified"));
+                const vacuous = boolean(get(parsed, "vacuous")) or std.mem.eql(u8, str(get(parsed, "verdict")) orelse "", "Vacuous");
+                try insert(
+                    a,
+                    d,
+                    "solve_claims",
+                    "target_id,wall_ns,certified,vacuous",
+                    .{ target, wall_ns orelse 0, certified, vacuous },
+                    "name query_kind verdict free_variables input_bits solver_variables clauses conflicts conflict_budget decisions propagations restarts assumptions_json error_message proof_steps unsat_core_json dropped_hypotheses_json expect_mode diagnostic_json",
+                    parsed,
+                );
                 try self.claims.putNoClobber(gpa, index, d.lastInsertRowId());
             },
             .solve_variables => try insert(a, d, "solve_variables", "claim_id", try self.claimId(parsed), "solution_index var_order name sort width_bits range_lo range_hi value_u64 signed_i64 near_proposal_u64 boundary_tag", parsed),
@@ -114,6 +134,9 @@ pub const State = struct {
                 "UPDATE run_meta SET floor_insns=?1,floor_cycles=?2,floor_ns=?3,floor_insns_mad=?4,floor_tolerance=?5,instruction_jitter=?6,large_blocks_enabled=?7,debug_info=?8 WHERE id=1",
                 .{ int(get(parsed, "floor_insns")), int(get(parsed, "floor_cycles")), number(get(parsed, "floor_ns")), number(get(parsed, "floor_insns_mad")), number(get(parsed, "floor_tolerance")), number(get(parsed, "instruction_jitter")), boolean(get(parsed, "large_blocks_enabled")), boolean(get(parsed, "debug_info")) },
             ),
+            .worker_note => try workerNote(a, d, target, parsed),
+            .mutant_summary => try mutantSummary(d, target, parsed),
+            .mutant_result => try mutantResult(a, d, target, parsed),
             else => unreachable,
         }
         try d.exec("COMMIT");
@@ -291,6 +314,188 @@ fn lookupId(d: db.Database, sql: [:0]const u8, key: anytype) !?i64 {
     return if (try stmt.step() == .row) stmt.column(0).integer else null;
 }
 
+fn lookupPairedTarget(d: db.Database, sql: [:0]const u8, name: []const u8, target: i64) !?i64 {
+    if (name.len == 0) return null;
+    const stmt = try d.prepare(sql);
+    defer stmt.finalize();
+    try stmt.bind(1, name);
+    try stmt.bind(2, target);
+    return if (try stmt.step() == .row) stmt.column(0).integer else null;
+}
+
+const PairedModelTarget = struct {
+    id: i64,
+    link_kind: []const u8,
+    note: []const u8,
+};
+
+fn lookupModelPaired(d: db.Database, target: i64, name: []const u8, is_symbolic: bool) !?PairedModelTarget {
+    if (name.len == 0) return null;
+    const sql: [:0]const u8 = if (is_symbolic)
+        "SELECT target_id, kind FROM targets WHERE name=?1 AND kind IN ('model_explore', 'fuzz') AND target_id!=?2 ORDER BY CASE kind WHEN 'model_explore' THEN 0 ELSE 1 END, seq_order LIMIT 1"
+    else
+        "SELECT target_id, kind FROM targets WHERE name=?1 AND kind IN ('fuzz', 'model_explore') AND target_id!=?2 ORDER BY CASE kind WHEN 'fuzz' THEN 0 ELSE 1 END, seq_order LIMIT 1";
+    const stmt = try d.prepare(sql);
+    defer stmt.finalize();
+    try stmt.bind(1, name);
+    try stmt.bind(2, target);
+    if (try stmt.step() != .row) return null;
+    const id = stmt.column(0).integer;
+    const kind = if (stmt.column(1) == .text) stmt.column(1).text else "";
+    if (std.mem.eql(u8, kind, "model_explore")) {
+        return .{
+            .id = id,
+            .link_kind = "symbolic_to_model",
+            .note = "Symbolic verification and this concrete model search exercise the same state machine.",
+        };
+    }
+    return .{
+        .id = id,
+        .link_kind = "model_to_fuzz",
+        .note = "The model search and this fuzz target exercise the same state machine.",
+    };
+}
+
+pub fn normalizeTrustLevel(raw: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw, "degraded")) return "degraded";
+    if (std.mem.eql(u8, raw, "caveat")) return "caveat";
+    return "full";
+}
+
+pub fn trustRank(level: []const u8) i64 {
+    if (std.mem.eql(u8, level, "degraded")) return 2;
+    if (std.mem.eql(u8, level, "caveat")) return 1;
+    return 0;
+}
+
+/// Upgrade trust severity monotonically: NULL < full < caveat < degraded.
+pub fn escalateTrustLevel(d: db.Database, target: i64, level: []const u8) !void {
+    const normalized = normalizeTrustLevel(level);
+    const rank = trustRank(normalized);
+    try d.run(
+        \\UPDATE targets SET trust_level = CASE
+        \\ WHEN trust_level IS NULL THEN ?2
+        \\ WHEN (CASE trust_level WHEN 'degraded' THEN 2 WHEN 'caveat' THEN 1 WHEN 'full' THEN 0 ELSE -1 END) < ?1 THEN ?2
+        \\ ELSE trust_level
+        \\END WHERE target_id = ?3
+    , .{ rank, normalized, target });
+}
+
+fn normalizeSeverity(raw: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw, "info") or std.mem.eql(u8, raw, "caveat") or std.mem.eql(u8, raw, "warning") or std.mem.eql(u8, raw, "error")) {
+        return raw;
+    }
+    if (std.mem.eql(u8, raw, "warn")) return "warning";
+    return "info";
+}
+
+fn workerNote(a: Allocator, d: db.Database, target: i64, note_obj: Json) !void {
+    const code = str(get(note_obj, "code")) orelse return error.MissingNoteCode;
+    const message = str(get(note_obj, "message")) orelse return error.MissingNoteMessage;
+    const severity = normalizeSeverity(str(get(note_obj, "severity")) orelse "info");
+    const raw_trust = str(get(note_obj, "trust_level")) orelse str(get(note_obj, "trust_downgrade")) orelse if (std.mem.eql(u8, severity, "caveat")) "caveat" else "full";
+    const trust_level = normalizeTrustLevel(raw_trust);
+    const raw_details = if (get(note_obj, "details_json") != .null) get(note_obj, "details_json") else get(note_obj, "details");
+    try d.run(
+        "INSERT INTO worker_notes(target_id,severity,code,trust_level,message,details_json) VALUES (?1,?2,?3,?4,?5,?6)",
+        .{ target, severity, code, trust_level, message, try asSql(a, raw_details) },
+    );
+    try d.run(
+        "INSERT INTO notes(target_id,severity,code,message) VALUES (?1,?2,?3,?4)",
+        .{ target, severity, code, message },
+    );
+    if (trustRank(trust_level) > 0) try escalateTrustLevel(d, target, trust_level);
+}
+
+fn mutantSummary(d: db.Database, target: i64, summary: Json) !void {
+    const mode = str(get(summary, "mode")) orelse return error.MissingMutantMode;
+    const paired_name = str(get(summary, "paired_target_name")) orelse "";
+    const paired = try lookupPairedTarget(
+        d,
+        "SELECT target_id FROM targets WHERE name=?1 AND kind IN ('solve','model_explore','fuzz') AND target_id!=?2 ORDER BY CASE kind WHEN 'model_explore' THEN 0 WHEN 'fuzz' THEN 1 ELSE 2 END, seq_order LIMIT 1",
+        paired_name,
+        target,
+    );
+    const baseline_ok = boolean(get(summary, "baseline_ok"));
+    const total = int(get(summary, "total_mutants")) orelse 0;
+    const killed = int(get(summary, "killed_mutants")) orelse 0;
+    const survived = int(get(summary, "survived_mutants")) orelse 0;
+    const crashed = int(get(summary, "crashed_mutants")) orelse 0;
+    const errored = int(get(summary, "errored_mutants")) orelse 0;
+    try d.run(
+        \\INSERT INTO mutant_summaries(
+        \\ target_id,mode,baseline_ok,baseline_status,baseline_duration_ms,
+        \\ total_mutants,killed_mutants,survived_mutants,crashed_mutants,errored_mutants,
+        \\ mutation_score_pct,seconds_per_mutant,paired_target_id
+        \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+        \\ON CONFLICT(target_id) DO UPDATE SET
+        \\ mode=excluded.mode,baseline_ok=excluded.baseline_ok,baseline_status=excluded.baseline_status,
+        \\ baseline_duration_ms=excluded.baseline_duration_ms,total_mutants=excluded.total_mutants,
+        \\ killed_mutants=excluded.killed_mutants,survived_mutants=excluded.survived_mutants,
+        \\ crashed_mutants=excluded.crashed_mutants,errored_mutants=excluded.errored_mutants,
+        \\ mutation_score_pct=excluded.mutation_score_pct,seconds_per_mutant=excluded.seconds_per_mutant,
+        \\ paired_target_id=coalesce(excluded.paired_target_id,mutant_summaries.paired_target_id)
+    , .{
+        target,
+        mode,
+        baseline_ok,
+        str(get(summary, "baseline_status")),
+        int(get(summary, "baseline_duration_ms")),
+        total,
+        killed,
+        survived,
+        crashed,
+        errored,
+        number(get(summary, "mutation_score_pct")),
+        int(get(summary, "seconds_per_mutant")),
+        paired,
+    });
+    if (paired) |spec_id| {
+        try d.run(
+            "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?1,?2,'mutants_to_spec','Mutation checks test whether this specification rejects seeded defects.')",
+            .{ target, spec_id },
+        );
+    }
+}
+
+fn mutantResult(a: Allocator, d: db.Database, target: i64, row: Json) !void {
+    const slot = int(get(row, "slot")) orelse return error.MissingMutantSlot;
+    const name = str(get(row, "name")) orelse return error.MissingMutantName;
+    const outcome = str(get(row, "outcome")) orelse return error.MissingMutantOutcome;
+    const witness = try witnessId(d, if (get(row, "witness_sha256") != .null) get(row, "witness_sha256") else get(row, "input_sha256"));
+    const blamed = if (get(row, "blamed_rules_json") != .null) get(row, "blamed_rules_json") else get(row, "blamed_rules");
+    try d.run(
+        \\INSERT INTO mutant_results(
+        \\ target_id,slot,name,outcome,kill_kind,primary_rule,blamed_rules_json,
+        \\ trace_len,states_visited,steps_checked,duration_ms,phase,witness_id,witness_text,error_message
+        \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+        \\ON CONFLICT(target_id,slot) DO UPDATE SET
+        \\ name=excluded.name,outcome=excluded.outcome,kill_kind=excluded.kill_kind,
+        \\ primary_rule=excluded.primary_rule,blamed_rules_json=excluded.blamed_rules_json,
+        \\ trace_len=excluded.trace_len,states_visited=excluded.states_visited,steps_checked=excluded.steps_checked,
+        \\ duration_ms=excluded.duration_ms,phase=excluded.phase,
+        \\ witness_id=coalesce(excluded.witness_id,mutant_results.witness_id),
+        \\ witness_text=coalesce(excluded.witness_text,mutant_results.witness_text),
+        \\ error_message=coalesce(excluded.error_message,mutant_results.error_message)
+    , .{
+        target,
+        slot,
+        name,
+        outcome,
+        str(get(row, "kill_kind")),
+        str(get(row, "primary_rule")),
+        try asSql(a, blamed),
+        int(get(row, "trace_len")),
+        int(get(row, "states_visited")),
+        int(get(row, "steps_checked")),
+        int(get(row, "duration_ms")),
+        str(get(row, "phase")),
+        witness,
+        str(get(row, "witness_text")),
+        str(get(row, "error_message")),
+    });
+}
+
 fn witnessId(d: db.Database, value: Json) !?i64 {
     const digest = str(value) orelse return null;
     return lookupId(d, "SELECT witness_id FROM witnesses WHERE sha256=?", digest);
@@ -419,6 +624,19 @@ fn fuzzReport(a: Allocator, d: db.Database, target: i64, report: Json) !void {
     const summary = str(get(report, "error_message")) orelse str(get(report, "outcome")) orelse "Fuzz report";
     try d.run("UPDATE targets SET config_json=?1,summary_line=?2 WHERE target_id=?3", .{ config, summary, target });
     try d.run("UPDATE model_runs SET verdict=?1 WHERE target_id=?2 AND extent='Fuzzing'", .{ summary, target });
+    if (str(get(report, "paired_target_name"))) |paired_name| {
+        if (try lookupPairedTarget(
+            d,
+            "SELECT target_id FROM targets WHERE name=?1 AND kind='solve' AND target_id!=?2 ORDER BY seq_order LIMIT 1",
+            paired_name,
+            target,
+        )) |solve_id| {
+            try d.run(
+                "INSERT INTO evidence_links(from_target_id,to_target_id,link_kind,note) VALUES (?1,?2,'solve_to_fuzz','This fuzz target cross-checks the paired symbolic Solve target.')",
+                .{ solve_id, target },
+            );
+        }
+    }
     const comparison = get(report, "baseline_comparison");
     for (rows(get(report, "examples"))) |example| {
         const name = str(get(example, "name")) orelse return error.MissingExampleName;
@@ -613,7 +831,11 @@ fn benchReport(a: Allocator, d: db.Database, target: i64, probe_seq: i64, report
     const axis_source = str(get(axis, "source")) orelse "case";
     const ceiling = get(w, "max_growth");
     const validity = get(report, "validity");
-    if (probe_seq == 0) try d.run("UPDATE targets SET validity_json=?,trust_level=? WHERE target_id=?", .{ try asSql(a, validity), if (boolean(get(validity, "machine_busy")) or @abs(number(get(validity, "sentinel_drift")) orelse 0) > 0.05 or boolean(get(report, "instrumented"))) "caveat" else "full", target });
+    if (probe_seq == 0) {
+        try d.run("UPDATE targets SET validity_json=? WHERE target_id=?", .{ try asSql(a, validity), target });
+        const level = if (boolean(get(validity, "machine_busy")) or @abs(number(get(validity, "sentinel_drift")) orelse 0) > 0.05 or boolean(get(report, "instrumented"))) "caveat" else "full";
+        try escalateTrustLevel(d, target, level);
+    }
     const reported_cases = rows(get(w, "cases"));
     const case_ids = try a.alloc(?i64, reported_cases.len);
     @memset(case_ids, null);
@@ -682,4 +904,199 @@ fn saveGrowth(a: Allocator, d: db.Database, target: i64, axis: []const u8, ceili
     try insert(a, d, "bench_growth_fits", "target_id,axis_name,slice_at_json,points,class,max_growth_declared,max_growth_over,max_growth_judged,unsettled_reason", .{
         target, axis, slice, int(get(fit, "points")) orelse 0, str(get(fit, "class")) orelse "unsettled", str(get(ceiling, "declared")), boolean(get(ceiling, "over")), boolean(get(ceiling, "judged")), str(get(fit, "reason")),
     }, "metric exponent r2 class_low class_high shape fixed scale power power_low power_high fixed_share misfit spread step_from step_to", fit);
+}
+
+fn testDbPath(dir: std.testing.TmpDir) ![:0]u8 {
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    return std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/ingest.sqlite", .{root}, 0);
+}
+
+test "worker_note and escalateTrustLevel maintain monotonic trust severity" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'m1','model_explore','running'),
+        \\ (2,2,'b1','bench_workload','running'),
+        \\ (3,3,'b2','bench_workload','running');
+    );
+    var state: State = .{};
+    defer state.deinit();
+
+    // Informational note leaves trust_level untouched (NULL), while caveat escalates it.
+    try state.record(&database, 1, .worker_note,
+        \\{"severity":"info","code":"por_auto_disabled","message":"POR off","trust_downgrade":"none"}
+    );
+    try state.record(&database, 1, .worker_note,
+        \\{"severity":"caveat","code":"probabilistic_state_dedup","message":"128-bit dedup","trust_downgrade":"caveat","details":{"bits":128}}
+    );
+    // Subsequent 'none' note never downgrades caveat back to full.
+    try state.record(&database, 1, .worker_note,
+        \\{"severity":"info","code":"extra","message":"still running","trust_downgrade":"none"}
+    );
+
+    const t1 = try database.prepare("SELECT trust_level FROM targets WHERE target_id=1");
+    defer t1.finalize();
+    try std.testing.expectEqual(.row, try t1.step());
+    try std.testing.expectEqualStrings("caveat", t1.column(0).text);
+
+    const wn = try database.prepare("SELECT code,trust_level,details_json FROM worker_notes WHERE target_id=1 AND code='probabilistic_state_dedup'");
+    defer wn.finalize();
+    try std.testing.expectEqual(.row, try wn.step());
+    try std.testing.expectEqualStrings("caveat", wn.column(1).text);
+    try std.testing.expectEqualStrings("{\"bits\":128}", wn.column(2).text);
+
+    // Degraded target cannot be overwritten back to 'full' by clean bench_report.
+    try state.record(&database, 2, .worker_note,
+        \\{"severity":"error","code":"timer_broken","message":"broken clock","trust_level":"degraded"}
+    );
+    try state.record(&database, 2, .bench_report,
+        \\{"instrumented":false,"validity":{"machine_busy":false,"sentinel_drift":0.0},"workloads":[{"axis":{"name":"size","source":"case"},"cases":[]}]}
+    );
+    const t2 = try database.prepare("SELECT trust_level FROM targets WHERE target_id=2");
+    defer t2.finalize();
+    try std.testing.expectEqual(.row, try t2.step());
+    try std.testing.expectEqualStrings("degraded", t2.column(0).text);
+
+    // NULL trust_level on target 3 becomes 'full' on clean bench_report.
+    try state.record(&database, 3, .bench_report,
+        \\{"instrumented":false,"validity":{"machine_busy":false,"sentinel_drift":0.0},"workloads":[{"axis":{"name":"size","source":"case"},"cases":[]}]}
+    );
+    const t3 = try database.prepare("SELECT trust_level FROM targets WHERE target_id=3");
+    defer t3.finalize();
+    try std.testing.expectEqual(.row, try t3.step());
+    try std.testing.expectEqualStrings("full", t3.column(0).text);
+}
+
+test "ingest handles v2 solve_claims, model_runs, evidence links, and mutant tags 30 and 31" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testDbPath(dir);
+    defer std.testing.allocator.free(path);
+    var database = try db.Database.create(path);
+    defer database.close();
+
+    try database.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status) VALUES
+        \\ (1,1,'queue','solve','running'),
+        \\ (2,2,'queue_fuzz','fuzz','running'),
+        \\ (3,3,'ring','fuzz','running'),
+        \\ (4,4,'ring','model_explore','running'),
+        \\ (5,5,'ring_inductive','model_explore','running'),
+        \\ (6,6,'ring_mutants','model_mutants','running');
+    );
+
+    var state: State = .{};
+    defer state.deinit();
+
+    // Legacy v1-shaped solve_claims without certified/vacuous/core fields still succeeds.
+    try state.record(&database, 1, .solve_start, "{\"claim_index\":0}");
+    try state.record(&database, 1, .solve_claims,
+        \\{"claim_index":0,"name":"legacy","query_kind":"prove","verdict":"Proved","conflict_budget":1000}
+    );
+    // New v2 solve_claims with certified, vacuous, unsat_core_json, dropped_hypotheses_json, expect_mode, diagnostic_json.
+    try state.record(&database, 1, .solve_start, "{\"claim_index\":1}");
+    try state.record(&database, 1, .solve_claims,
+        \\{"claim_index":1,"name":"v2_claim","query_kind":"prove_when","verdict":"Vacuous","conflict_budget":5000,"clauses":120,"conflicts":12,"certified":true,"proof_steps":42,"unsat_core_json":["h1","h2"],"dropped_hypotheses_json":["h3"],"expect_mode":"Satisfiable","diagnostic_json":{"kind":"vacuous"}}
+    );
+    try state.record(&database, 1, .solve_blast_ops,
+        \\{"claim_index":1,"op_name":"multiply","width_bits":64,"op_count":2,"clauses_added":90}
+    );
+
+    // Fuzz report pairing back to Solve target -> solve_to_fuzz.
+    try state.record(&database, 2, .fuzz_report,
+        \\{"paired_target_name":"queue","outcome":"verified","examples":[],"goals":{"required":false,"inventory":[]}}
+    );
+
+    // Concrete model_explore pairing with 'ring' prefers fuzz -> model_to_fuzz.
+    try state.record(&database, 4, .model_runs,
+        \\{"mode":"bfs_search","verdict":"Unfulfilled","extent":"Counterexample","cycle_start_step":3,"bounded_reason":"None","por_disabled_reason":"liveness","dedup_mode":"Exact","paired_target_name":"ring"}
+    );
+    try state.record(&database, 4, .model_rules,
+        \\{"name":"eventually_drained","rule_kind":"eventually","verdict":"unfulfilled","hit_count":0}
+    );
+
+    // Symbolic model_explore pairing with 'ring' prefers concrete model_explore -> symbolic_to_model.
+    try state.record(&database, 5, .model_runs,
+        \\{"mode":"symbolic_k_inductive","verdict":"Holds","extent":"Proved","k_bound":4,"actions_checked":3,"paired_target_name":"ring"}
+    );
+
+    // Mutant witness + tags 31 & 30 + phase update upsert.
+    const witness_raw = &[_]u8{ 1, 2, 3, 4 };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(witness_raw, &digest, .{});
+    const sha_hex = std.fmt.bytesToHex(digest, .lower);
+    try state.record(&database, 6, .fuzz_witness, witness_raw);
+    const m1_json = try std.fmt.allocPrint(std.testing.allocator, "{{\"slot\":1,\"name\":\"skip_step\",\"outcome\":\"Killed\",\"kill_kind\":\"Violated\",\"primary_rule\":\"safe\",\"blamed_rules\":[\"safe\"],\"trace_len\":2,\"states_visited\":5,\"steps_checked\":8,\"duration_ms\":15,\"phase\":\"replay\",\"witness_sha256\":\"{s}\",\"witness_text\":\"[StepA, StepB]\"}}", .{sha_hex});
+    defer std.testing.allocator.free(m1_json);
+    try state.record(&database, 6, .mutant_result, m1_json);
+    try state.record(&database, 6, .mutant_result,
+        \\{"slot":2,"name":"weak_guard","outcome":"Survived","phase":"replay"}
+    );
+    try state.record(&database, 6, .mutant_result,
+        \\{"slot":2,"name":"weak_guard","outcome":"KilledByCrash","kill_kind":"Crashed","phase":"explore","error_message":"crashed"}
+    );
+    try state.record(&database, 6, .mutant_summary,
+        \\{"mode":"model_mutants","baseline_ok":true,"baseline_status":"Holds","baseline_duration_ms":20,"total_mutants":2,"killed_mutants":2,"survived_mutants":0,"crashed_mutants":1,"errored_mutants":0,"mutation_score_pct":100.0,"seconds_per_mutant":5,"paired_target_name":"ring"}
+    );
+
+    const claims = try database.prepare("SELECT certified,vacuous,proof_steps,unsat_core_json,expect_mode FROM solve_claims WHERE name='v2_claim'");
+    defer claims.finalize();
+    try std.testing.expectEqual(.row, try claims.step());
+    try std.testing.expectEqual(@as(i64, 1), claims.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 1), claims.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 42), claims.column(2).integer);
+    try std.testing.expectEqualStrings("[\"h1\",\"h2\"]", claims.column(3).text);
+    try std.testing.expectEqualStrings("Satisfiable", claims.column(4).text);
+
+    const model_q = try database.prepare("SELECT cycle_start_step,bounded_reason,por_disabled_reason,dedup_mode,k_bound,actions_checked FROM model_runs ORDER BY target_id");
+    defer model_q.finalize();
+    try std.testing.expectEqual(.row, try model_q.step());
+    try std.testing.expectEqual(@as(i64, 3), model_q.column(0).integer);
+    try std.testing.expectEqualStrings("None", model_q.column(1).text);
+    try std.testing.expectEqualStrings("liveness", model_q.column(2).text);
+    try std.testing.expectEqualStrings("Exact", model_q.column(3).text);
+    try std.testing.expectEqual(.row, try model_q.step());
+    try std.testing.expectEqual(@as(i64, 4), model_q.column(4).integer);
+    try std.testing.expectEqual(@as(i64, 3), model_q.column(5).integer);
+
+    const links = try database.prepare("SELECT from_target_id,to_target_id,link_kind FROM evidence_links ORDER BY link_id");
+    defer links.finalize();
+    try std.testing.expectEqual(.row, try links.step());
+    try std.testing.expectEqual(@as(i64, 1), links.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 2), links.column(1).integer);
+    try std.testing.expectEqualStrings("solve_to_fuzz", links.column(2).text);
+    try std.testing.expectEqual(.row, try links.step());
+    try std.testing.expectEqual(@as(i64, 4), links.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 3), links.column(1).integer);
+    try std.testing.expectEqualStrings("model_to_fuzz", links.column(2).text);
+    try std.testing.expectEqual(.row, try links.step());
+    try std.testing.expectEqual(@as(i64, 5), links.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 4), links.column(1).integer);
+    try std.testing.expectEqualStrings("symbolic_to_model", links.column(2).text);
+    try std.testing.expectEqual(.row, try links.step());
+    try std.testing.expectEqual(@as(i64, 6), links.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 4), links.column(1).integer);
+    try std.testing.expectEqualStrings("mutants_to_spec", links.column(2).text);
+    try std.testing.expectEqual(.done, try links.step());
+
+    const score = try database.prepare("SELECT killed_mutants,crashed_mutants,mutation_score_pct FROM v_spec_mutation_score WHERE target_id=6");
+    defer score.finalize();
+    try std.testing.expectEqual(.row, try score.step());
+    try std.testing.expectEqual(@as(i64, 2), score.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 1), score.column(1).integer);
+    try std.testing.expectEqual(@as(f64, 100.0), score.column(2).real);
+
+    const mut2 = try database.prepare("SELECT outcome,phase,error_message FROM spec_mutants WHERE target_id=6 AND slot=2");
+    defer mut2.finalize();
+    try std.testing.expectEqual(.row, try mut2.step());
+    try std.testing.expectEqualStrings("KilledByCrash", mut2.column(0).text);
+    try std.testing.expectEqualStrings("explore", mut2.column(1).text);
+    try std.testing.expectEqualStrings("crashed", mut2.column(2).text);
 }

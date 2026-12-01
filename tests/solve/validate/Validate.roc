@@ -1497,8 +1497,8 @@ expect {
 
 # Random claims with shared parts and signed forms: none may differ from
 # brute force, and none may differ from itself with the marks removed. The
-# 24 claims elaborate to 137 definitions between them.
-expect Validate.varied_sweep(0, 24) == { agreed: 24, differed: [], unshared: [], definitions: 137 }
+# 24 claims elaborate to 138 definitions between them.
+expect Validate.varied_sweep(0, 24) == { agreed: 24, differed: [], unshared: [], definitions: 138 }
 
 # -- Steering --------------------------------------------------------------------
 

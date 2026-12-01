@@ -21,12 +21,45 @@ shows verdicts, witnesses, source excerpts, and the provenance and spread of
 measurements. Use the report's read-only SQL tab to inspect the saved data.
 Start the suite with `--serve` to inspect it as it runs and remeasure selected
 Bench cases or Profile inputs while preserving the original observations.
+Pass `--agent` to `suite` or `report RESULTS.sqlite` (compatible with both
+`roc-star-db/1` and `roc-star-db/2`) to print a compact Markdown repair report
+classifying findings with single-target reproduction commands.
 
 A `--debug` build checks declared fuzz examples and allocation baselines.
 Use a separate `--fuzz` build for coverage-guided exploration. To collect
 performance measurements without coverage instrumentation, run
 `suite --only=profile,bench` on the `--debug` build. Bench and Profile use
 wall time when the host cannot supply hardware counters.
+
+== Deeper proofs, symbolic models, liveness, and spec checks
+
+* Write `Solve.Claim` and `Solve.Uint` expressions in string literals with
+  `${...}` interpolations checked at compile time, automatic topological
+  sharing for non-literal `let` bindings, and 128-bit scope-aware `.shared()`
+  fingerprints.
+* Index fixed-length lists symbolically (`Solve.select`, `select_or`,
+  `update`), use variable-width shifts and rotates (`shl_by`, `shr_by`,
+  `rotl_by`, `rotr_by`), zero-clause `bits` and `concat`, `clz`/`ctz`/`popcount`,
+  signed `div_signed`/`rem_signed`, and `Solve.lemmas_target`. Opt into
+  independent DRUP proof checking with `Solve.prove_certified` or
+  `certify: Bool.True`.
+* Diagnose unsatisfiable constraints with `Solve.find_or_core` and crash-sound
+  `Solve.audit_hypotheses`, mint lazy `Fuzz` seeds with `Solve.prepare_named`
+  and `Solve.mint_examples`, catch vacuous preconditions with `Solve.prove_when`
+  and automatic implication vacuity checks, tie symbolic models to concrete
+  code with `Solve.cross_check*` and `Solve.prove_and_check`, and attribute
+  budget exhaustion with `Solve.diagnose_gave_up`.
+* Check `Model.eventually` and `Model.leads_to` under `Model.weakly_fair` and
+  `Model.strongly_fair` with lasso counterexamples (`Unfulfilled`), scale
+  searches with `canonical_bag`, `renumber_ids`, `max_states`, sleep-set POR
+  (`independent`), and `Fingerprint128` (`Model.blake3_fingerprint`), and prove
+  unbounded bitvector machines with `Model.prove_inductive`, `Model.bmc`,
+  `Model.prove_k_inductive`, and `Model.find_goal`.
+* Measure oracle strength with `Model.check_mutants`, `Model.mutants_target`,
+  and `Fuzz.mutants_target`. Suite exploration captures pre-step crash
+  snapshots into shared memory so crashing models report a recovered trace and
+  `Model.replay` snippet, and `Fuzz.saved` accepts `shown_sha256` to catch
+  silent witness drift.
 
 == Upgrade an existing target
 
@@ -56,7 +89,7 @@ import star.Star
   `Solve.check` to `Solve.evaluate`. The
   [0.9.0-rc1 notes](https://github.com/lukewilliamboswell/roc-star/releases/tag/0.9.0-rc1)
   list the vocabulary changes. Code matching every `Target.Kind` must also
-  handle `ModelExplore` and `Solve`.
+  handle `ModelExplore`, `Solve`, `ModelMutants`, and `FuzzMutants`.
 
 Rebuild your targets and rerun their declared examples. The supported hosts
 are Apple Silicon macOS and Linux x86-64. See [the manual]({manual-url}) for

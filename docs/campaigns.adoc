@@ -342,3 +342,20 @@ for `--baseline`, `--profile`, and `--allow-increase`.
 including the unchanged original if no smaller input reproduces; a failed
 minimization preserves any existing output file. `reduce-corpus` requires an
 absent or empty output directory that does not overlap the input directory.
+
+== Agent-readable suite reports and mutation targets
+
+* `TARGET suite --agent` (or `ROC_STAR_AGENT=1`) runs the suite and emits a
+  compact Markdown repair report classifying findings (`code_defect`,
+  `spec_or_invariant_defect`, `search_or_generator_blind_spot`,
+  `resource_or_horizon_ceiling`, `artifact_or_environment_drift`) with exact
+  single-target reproduction commands.
+* `TARGET report RESULTS.sqlite --agent` (or `--format=json`) renders the same
+  repair summary from any saved `roc-star-db/1` or `roc-star-db/2` database
+  without re-running targets.
+* `Fuzz.mutants_target` runs seeded property mutants in isolated subprocesses
+  after verifying the baseline passes, reporting killed vs. survived mutants in
+  both `--agent` output and the HTML report.
+* `Fuzz.saved` accepts an optional `shown_sha256` printed by `retain`; `check`
+  compares it against the freshly rendered witness to detect silent codec or
+  generator drift.

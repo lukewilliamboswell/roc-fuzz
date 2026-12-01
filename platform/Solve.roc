@@ -48,9 +48,9 @@
 ##   or truncates silently, so model such code with the `_wrap` forms.
 ## - A `Uint` is a row of bits, and the forms above read it as an unsigned
 ##   number. The `_signed` forms (`lt_signed`, `plus_signed`,
-##   `plus_overflows_signed`, `to_width_signed`, ...) read the same bits as a
-##   two's complement integer, which is what `I8` to `I64` are, and crash
-##   where those crash. There is no signed division or remainder.
+##   `plus_overflows_signed`, `div_signed`, `rem_signed`, `to_width_signed`,
+##   ...) read the same bits as a two's complement integer, which is what `I8`
+##   to `I64` are, and crash where those crash (including `INT_MIN // -1`).
 ## - `Solve.all`, `Solve.any`, `implies` and `Solve.if_else` evaluate left to
 ##   right and stop early like `and`, `or` and `if`. A guard written first
 ##   protects what follows: `b.neq(0).implies((a // b).lte(a))` never divides
@@ -74,11 +74,9 @@
 ## $highest = Solve.if_else(item.gt($highest), item, $highest).shared()
 ## ```
 ##
-## Shared terms are told apart by a 64-bit fingerprint of their structure. Two
-## different shared terms with the same fingerprint would be taken for one,
-## silently. Nothing checks for it, because checking would mean walking the
-## terms that sharing exists to avoid walking. With a thousand shared terms
-## the chance is about one in 10^13.
+## Shared terms are told apart by a 128-bit fingerprint of their structure and
+## scope. `let` bindings in the expression DSL lower non-literal shared terms
+## into topological `Given` scopes automatically.
 ##
 ## ## How long a question takes
 ##
@@ -118,8 +116,11 @@
 ## shared terms against the same terms written out.
 import Term
 import Engine
+import Fuzz
+import Star
 import Target
 import Telemetry
+import SolveDsl
 
 Solve := [].{
 
@@ -132,6 +133,20 @@ Solve := [].{
 	## Solve.find(Solve.map(Solve.u8, |x| { x: x }), |v| (v.x * 3).eq(51)) == Ok(Found({ x: 17 }))
 	## ```
 	Uint :: Term.{
+
+		## Compile-time checked DSL literal for a `Uint`.
+		from_quote : Str -> Try(Uint, [BadQuotedBytes(Str)])
+		from_quote = |src| match SolveDsl.compile_uint([src]) {
+			Ok(ast) => Ok(Uint.(SolveDsl.eval_uint(ast, [])))
+			Err(msg) => Err(BadQuotedBytes(msg))
+		}
+
+		## Compile-time checked interpolated DSL literal for a `Uint`.
+		from_interpolation : List(Str) -> Try((Iter(Uint) -> Uint), [InvalidInterpolation(Str)])
+		from_interpolation = |parts| match SolveDsl.compile_uint(parts) {
+			Ok(ast) => Ok(|iter| Uint.(SolveDsl.eval_uint(ast, List.from_iter(iter).map(|Uint.(t)| t))))
+			Err(msg) => Err(InvalidInterpolation(msg))
+		}
 
 		## Lets a number literal stand for a `Uint`, as in `v.x + 1`. The
 		## literal takes the width of the term it meets.
@@ -415,6 +430,60 @@ Solve := [].{
 			Lit(number) => number.to_str()
 			_ => Str.inspect(term)
 		}
+
+		## Logical left shift by a symbolic `count` (taken modulo the width of
+		## `a`, matching Roc `shl_wrap`). `count` may have any width `1..=64`.
+		shl_by : Uint, Uint -> Uint
+		shl_by = |Uint.(a), Uint.(count)| Uint.(ShiftBy(Left, a, count))
+
+		## Logical right shift by a symbolic `count` (taken modulo the width of
+		## `a`, matching Roc `shr_wrap`). `count` may have any width `1..=64`.
+		shr_by : Uint, Uint -> Uint
+		shr_by = |Uint.(a), Uint.(count)| Uint.(ShiftBy(Right, a, count))
+
+		## Bit rotation left by `count % width(a)`. `count` may have any width
+		## `1..=64`.
+		rotl_by : Uint, Uint -> Uint
+		rotl_by = |Uint.(a), Uint.(count)| Uint.(ShiftBy(RotateLeft, a, count))
+
+		## Bit rotation right by `count % width(a)`. `count` may have any width
+		## `1..=64`.
+		rotr_by : Uint, Uint -> Uint
+		rotr_by = |Uint.(a), Uint.(count)| Uint.(ShiftBy(RotateRight, a, count))
+
+		## Slice bits `[lo, hi)` (zero-indexed, inclusive-exclusive), yielding
+		## width `hi - lo`. Fails elaboration with `Err(BadWidth)` when
+		## `lo >= hi` or `hi > width(a)`. Zero SAT clauses.
+		bits : Uint, U8, U8 -> Uint
+		bits = |Uint.(a), lo, hi| Uint.(Bits(a, lo, hi))
+
+		## Concatenate two sized `Uint` values (`hi` in high bits, `lo` in low
+		## bits). Fails elaboration with `Err(BadWidth)` if combined width
+		## exceeds 64, or `Err(Malformed)` on unsized literals. Zero SAT clauses.
+		concat : Uint, Uint -> Uint
+		concat = |Uint.(hi), Uint.(lo)| Uint.(Concat(hi, lo))
+
+		## Count leading zero bits, returning the same width as `a`.
+		clz : Uint -> Uint
+		clz = |Uint.(a)| Uint.(BitCount(Clz, a))
+
+		## Count trailing zero bits, returning the same width as `a`.
+		ctz : Uint -> Uint
+		ctz = |Uint.(a)| Uint.(BitCount(Ctz, a))
+
+		## Population count (number of 1 bits), returning the same width as `a`.
+		popcount : Uint -> Uint
+		popcount = |Uint.(a)| Uint.(BitCount(Popcount, a))
+
+		## Signed truncating division (matching Roc `I8`..`I64`). Crashes on
+		## zero divisor (`DivByZero`) and `I_MIN // -1` (`Overflow`).
+		div_signed : Uint, Uint -> Uint
+		div_signed = |Uint.(a), Uint.(b)| Uint.(SignedDiv(Div, a, b))
+
+		## Signed remainder (matching Roc `I8`..`I64`). Crashes on zero divisor
+		## (`DivByZero`) and `I_MIN % -1` (`Overflow`).
+		rem_signed : Uint, Uint -> Uint
+		rem_signed = |Uint.(a), Uint.(b)| Uint.(SignedDiv(Rem, a, b))
 	}
 
 	## A statement for the solver about free variables, built from comparisons
@@ -422,6 +491,20 @@ Solve := [].{
 	## the rest. A claim is what `find` and `prove` take, and a free variable
 	## declared with `Solve.bool` is one too.
 	Claim :: Term.{
+
+		## Compile-time checked DSL literal for a `Claim`.
+		from_quote : Str -> Try(Claim, [BadQuotedBytes(Str)])
+		from_quote = |src| match SolveDsl.compile_claim([src]) {
+			Ok(ast) => Ok(Claim.(SolveDsl.eval_claim(ast, [])))
+			Err(msg) => Err(BadQuotedBytes(msg))
+		}
+
+		## Compile-time checked interpolated DSL literal for a `Claim`.
+		from_interpolation : List(Str) -> Try((Iter(Uint) -> Claim), [InvalidInterpolation(Str)])
+		from_interpolation = |parts| match SolveDsl.compile_claim(parts) {
+			Ok(ast) => Ok(|iter| Claim.(SolveDsl.eval_claim(ast, List.from_iter(iter).map(|Uint.(t)| t))))
+			Err(msg) => Err(InvalidInterpolation(msg))
+		}
 
 		## Two claims are equal when they are the same term. A solved truth
 		## value equals `Solve.truth` of the same `Bool`.
@@ -503,10 +586,13 @@ Solve := [].{
 	##   is `WidthMismatch({ left: 8, right: 16 })`.
 	## - `NoSuchExtra` means an `ask` assumed an extra claim the prepared
 	##   claim does not have.
+	## - `OutOfBounds` means `Solve.select` indexed at or past the list length.
+	## - `InvalidProof` means DRUP proof verification failed on a certified UNSAT verdict.
 	## - `Solver` and `Disagreement` are bugs in roc-star, not in the claim.
 	Problem : [
 		Overflow,
 		DivByZero,
+		OutOfBounds,
 		WidthMismatch({ left : U8, right : U8 }),
 		LiteralTooLarge({ literal : U64, width : U8 }),
 		BadWidth(U8),
@@ -516,6 +602,7 @@ Solve := [].{
 		Malformed,
 		GaveUp(Effort),
 		Solver([ZeroLiteral, LiteralOutOfRange(I32), UnknownVariable(I32), VariableLimit]),
+		InvalidProof(U64),
 		Disagreement,
 	]
 
@@ -551,6 +638,22 @@ Solve := [].{
 	if_else_claim : Claim, Claim, Claim -> Claim
 	if_else_claim = |Claim.(condition), Claim.(then), Claim.(otherwise)| Claim.(Choose(condition, then, otherwise))
 
+	## Symbolic table lookup. Crashes (`OutOfBounds`) when `idx >= items.len()`.
+	## Fails elaboration with `Err(Malformed)` when `items == []`.
+	select : List(Uint), Uint -> Uint
+	select = |items, Uint.(idx)| Uint.(Select(items.map(|Uint.(t)| t), idx))
+
+	## Symbolic table lookup returning `fallback` when `idx >= items.len()`
+	## or when `items == []`. Untaken elements cannot fault.
+	select_or : List(Uint), Uint, Uint -> Uint
+	select_or = |items, Uint.(idx), Uint.(fallback)| Uint.(SelectOr(items.map(|Uint.(t)| t), idx, fallback))
+
+	## Return a new fixed-length list with element `idx` replaced by `value`
+	## (unchanged if `idx >= items.len()`). `items == []` fails elaboration with
+	## `Err(Malformed)`.
+	update : List(Uint), Uint, Uint -> List(Uint)
+	update = |items, Uint.(idx), Uint.(val)| Term.update(items.map(|Uint.(t)| t), idx, val).map(|t| Uint.(t))
+
 	# -- Declaring free variables --------------------------------------------
 
 	## A description of the free variables of a question, giving a value of
@@ -566,6 +669,24 @@ Solve := [].{
 	## fields are written, which is the order `find_near` and `evaluate` take
 	## values in.
 	Vars(v) :: (Source -> { value : v, source : Source })
+
+	## Declare zero free variables and yield a fixed value. Useful for unit
+	## tags in symbolic state machines and constant builders.
+	pure : v -> Vars(v)
+	pure = |value| Vars.(|source| { value, source })
+
+	## Return `Bool.True` if any declared variable in `vars` has a tighter
+	## range than its full bit-width (`lo > 0` or `hi < Term.mask(width)`).
+	has_bounded_decls : Vars(v) -> Bool
+	has_bounded_decls = |Vars.(vars)| {
+		declared = vars(symbolic)
+		declared.source.decls.any(
+			|decl| match decl.sort {
+				Number(width) => decl.lo > 0 or decl.hi < Term.mask(width)
+				Flag => decl.lo > 0 or decl.hi < 1
+			},
+		)
+	}
 
 	## What the record builder `{ ... }.Solve` calls to combine two fields.
 	## It is rarely called by name.
@@ -818,6 +939,378 @@ Solve := [].{
 		}
 	}
 
+	## Like `prove_within`, also returning circuit bit, variable, clause, and
+	## shared-definition counts alongside the effort spent.
+	prove_detailed : Vars(v), (v -> Claim), U64 -> Try({ outcome : [Proved, Refuted(v), Crashes(v), GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64 }, Problem)
+	prove_detailed = |vars, claim, budget| {
+		compiled = compile(vars, claim, |_| [])?
+		stats = compiled_stats(compiled)
+		(answer, spent) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
+		outcome = match answer {
+			Nothing => Proved
+			GaveUp(gave_up_effort) => GaveUp(gave_up_effort)
+			Values(values) => match Term.holds(compiled.term, values) {
+				Ok(_) => Refuted(fill(vars, values))
+				Err(_) => Crashes(fill(vars, values))
+			}
+		}
+		Ok({ outcome, effort: spent, bits: stats.bits, vars: stats.vars, clauses: stats.clauses, definitions: stats.definitions })
+	}
+
+	## Like `find_within`, also returning circuit bit, variable, clause, and
+	## shared-definition counts alongside the effort spent.
+	find_detailed : Vars(v), (v -> Claim), U64 -> Try({ outcome : [Found(v), None, GaveUp(Effort)], effort : Effort, bits : U64, vars : U64, clauses : U64, definitions : U64 }, Problem)
+	find_detailed = |vars, claim, budget| {
+		compiled = compile(vars, claim, |_| [])?
+		stats = compiled_stats(compiled)
+		(answer, spent) = Engine.fresh_detail(compiled, Holding, [], [], budget)?
+		outcome = match answer {
+			Nothing => None
+			GaveUp(gave_up_effort) => GaveUp(gave_up_effort)
+			Values(values) => Found(fill(vars, values))
+		}
+		Ok({ outcome, effort: spent, bits: stats.bits, vars: stats.vars, clauses: stats.clauses, definitions: stats.definitions })
+	}
+
+	## Options for [`prove_certified`](#Solve.prove_certified).
+	ProveCertifiedSpec(v) := {
+		vars : Vars(v),
+		claim : v -> Claim,
+		budget : U64 ?? default_budget,
+	}
+
+	## Prove `claim` with DRUP proof logging and independent proof verification.
+	## On `Refuted`, `Crashes`, or `GaveUp`, returns without proof checking.
+	## On DRUP verification failure, returns `Err(InvalidProof(step_index))`.
+	prove_certified : ProveCertifiedSpec(v) -> Try([Proved({ proof_steps : U64 }), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
+	prove_certified = |{ vars, claim, budget }| {
+		compiled = compile(vars, claim, |_| [])?
+		(answer, _, proof_steps) = Engine.check_certified(compiled, Failing, [], budget)?
+		match answer {
+			Nothing => Ok(Proved({ proof_steps: proof_steps }))
+			GaveUp(spent) => Ok(GaveUp(spent))
+			Values(values) => match Term.holds(compiled.term, values) {
+				Ok(_) => Ok(Refuted(fill(vars, values)))
+				Err(_) => Ok(Crashes(fill(vars, values)))
+			}
+		}
+	}
+
+	## Options for [`prove_when`](#Solve.prove_when).
+	ProveWhenSpec(v) := {
+		vars : Vars(v),
+		given : v -> Claim,
+		claim : v -> Claim,
+		budget : U64 ?? default_budget,
+	}
+
+	## Prove that `claim` holds whenever `given` holds, and verify that `given`
+	## itself is satisfiable so the proof cannot succeed vacuously.
+	prove_when : ProveWhenSpec(v) -> Try([Proved({ witness : v, effort : Effort }), Vacuous({ effort : Effort }), Refuted(v), Crashes(v), GaveUp(Effort)], Problem)
+	prove_when = |{ vars, given, claim, budget }| {
+		compiled_impl = compile(vars, |v| given(v).implies(claim(v)), |_| [])?
+		(proof_answer, proof_effort) = Engine.fresh_detail(compiled_impl, Failing, [], [], budget)?
+		match proof_answer {
+			GaveUp(spent) => Ok(GaveUp(spent))
+			Values(values) => match Term.holds(compiled_impl.term, values) {
+				Ok(_) => Ok(Refuted(fill(vars, values)))
+				Err(_) => Ok(Crashes(fill(vars, values)))
+			}
+			Nothing => {
+				remaining = remaining_conflict_budget(budget, proof_effort)
+				if budget != no_limit and remaining == 0 {
+					Ok(GaveUp(proof_effort))
+				} else {
+					compiled_given = compile(vars, given, |_| [])?
+					(witness_answer, witness_effort) = Engine.fresh_detail(compiled_given, Holding, [], [], remaining)?
+					total = add_effort(proof_effort, witness_effort)
+					match witness_answer {
+						Nothing => Ok(Vacuous({ effort: total }))
+						GaveUp(_) => Ok(GaveUp(total))
+						Values(values) => match Term.holds(compiled_impl.term, values) {
+							Ok(Bool.True) => Ok(Proved({ witness: fill(vars, values), effort: total }))
+							_ => Err(Disagreement)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	## A named constraint or hypothesis used by [`find_or_core`](#Solve.find_or_core),
+	## [`audit_hypotheses`](#Solve.audit_hypotheses), and [`prepare_named`](#Solve.prepare_named).
+	NamedRule(v) : { name : Str, rule : v -> Claim }
+
+	## Result of [`find_or_core`](#Solve.find_or_core).
+	UnsatDiagnosis(v) : [
+		Satisfiable(v),
+		UnsatCore({ core : List(Str), core_indices : List(U64), calls : U64, effort : Effort }),
+		GaveUp({ calls : U64, effort : Effort }),
+	]
+
+	## Options for [`find_or_core`](#Solve.find_or_core).
+	FindOrCoreSpec(v) := {
+		vars : Vars(v),
+		base : v -> Claim,
+		rules : List(NamedRule(v)),
+		budget : U64 ?? default_budget,
+	}
+
+	## Find values satisfying `base` together with all `rules`, or extract a
+	## minimal unsatisfiable subset (MUS) via QuickXplain threading `sat1`
+	## across calls within a single total conflict `budget`.
+	find_or_core : FindOrCoreSpec(v) -> Try(UnsatDiagnosis(v), Problem)
+	find_or_core = |{ vars, base, rules, budget }| {
+		names = rules.map(|r| r.name)
+		compiled = compile(vars, base, |v| rules.map(|r| (r.rule)(v)))?
+		sess0 = Engine.start_session(compiled, Holding, names)?
+		all_indices = range_u64(0, rules.len())
+		(sess1, first_ans, _) = Engine.run_session(sess0, { proposed: [], assumed: all_indices, flags: [], budget })?
+		match first_ans {
+			Values(values) => Ok(Satisfiable(fill(vars, values)))
+			GaveUp(_) => Ok(GaveUp({ calls: 1, effort: sess1.spent }))
+			Nothing => if rules.is_empty() {
+				Ok(UnsatCore({ core: [], core_indices: [], calls: 1, effort: sess1.spent }))
+			} else {
+				rem2 = remaining_conflict_budget(budget, sess1.spent)
+				if budget != no_limit and rem2 == 0 {
+					Ok(GaveUp({ calls: 1, effort: sess1.spent }))
+				} else {
+					(sess2, base_ans, _) = Engine.run_session(sess1, { proposed: [], assumed: [], flags: [], budget: rem2 })?
+					match base_ans {
+						Nothing => Ok(UnsatCore({ core: [], core_indices: [], calls: 2, effort: sess2.spent }))
+						GaveUp(_) => Ok(GaveUp({ calls: 2, effort: sess2.spent }))
+						Values(_) => match qx_session(sess2, |sub| { assumed: sub, flags: [] }, [], [], all_indices, budget, 2)? {
+							QxAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
+							QxCore({ session, indices, calls }) => Ok(
+								UnsatCore({
+									core: names_at(names, indices),
+									core_indices: indices,
+									calls,
+									effort: session.spent,
+								}),
+							)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	## Result of [`audit_hypotheses`](#Solve.audit_hypotheses).
+	HypothesisAudit(v) : [
+		Proved({ witness : v, used : List(Str), unused : List(Str), calls : U64, effort : Effort }),
+		Vacuous({ conflicting : List(Str), conflicting_indices : List(U64), calls : U64, effort : Effort }),
+		Refuted({ witness : v, effort : Effort }),
+		Crashes({ witness : v, effort : Effort }),
+		GaveUp({ calls : U64, effort : Effort }),
+	]
+
+	## Options for [`audit_hypotheses`](#Solve.audit_hypotheses).
+	AuditHypothesesSpec(v) := {
+		vars : Vars(v),
+		hypotheses : List(NamedRule(v)),
+		claim : v -> Claim,
+		budget : U64 ?? default_budget,
+	}
+
+	## Prove `All(hypotheses).implies(claim)` and audit the hypotheses with
+	## crash-sound short-circuiting selector wires:
+	## - `Refuted` / `Crashes`: returned immediately on counterexample.
+	## - `Vacuous`: extracts a minimal conflicting hypothesis core.
+	## - `Proved`: returns a concrete witness and minimal `used` subset preserving
+	##   the crash-free proof, listing the remainder as `unused`.
+	audit_hypotheses : AuditHypothesesSpec(v) -> Try(HypothesisAudit(v), Problem)
+	audit_hypotheses = |{ vars, hypotheses, claim, budget }| {
+		Vars.(declare_vars) = vars
+		declared = declare_vars(symbolic)
+		user_decls = declared.source.decls
+		names = hypotheses.map(|h| h.name)
+		hyp_terms = hypotheses.map(
+			|h| {
+				Claim.(t) = (h.rule)(declared.value)
+				t
+			},
+		)
+		Claim.(claim_term) = claim(declared.value)
+		all_indices = range_u64(0, hypotheses.len())
+
+		q_proof = Engine.compile_selector_query(user_decls, hyp_terms, |premise| Implies(premise, claim_term))?
+		sess_p0 = Engine.start_session(q_proof.compiled, Failing, [])?
+		all_on = selector_flags(q_proof.selector_ids, all_indices)
+		(sess_p1, ans1, _) = Engine.run_session(sess_p0, { proposed: [], assumed: [], flags: all_on, budget })?
+		match ans1 {
+			GaveUp(_) => Ok(GaveUp({ calls: 1, effort: sess_p1.spent }))
+			Values(vals) => {
+				witness = fill(vars, vals.take_first(user_decls.len()))
+				match Term.holds(q_proof.compiled.term, vals) {
+					Ok(_) => Ok(Refuted({ witness, effort: sess_p1.spent }))
+					Err(_) => Ok(Crashes({ witness, effort: sess_p1.spent }))
+				}
+			}
+			Nothing => {
+				rem2 = remaining_conflict_budget(budget, sess_p1.spent)
+				if budget != no_limit and rem2 == 0 {
+					return Ok(GaveUp({ calls: 1, effort: sess_p1.spent }))
+				}
+				q_vac = Engine.compile_selector_query(user_decls, hyp_terms, |premise| Not(premise))?
+				sess_v0 = Engine.start_session(q_vac.compiled, Failing, [])?
+				vac_all_on = selector_flags(q_vac.selector_ids, all_indices)
+				(sess_v1, ans2, _) = Engine.run_session({ ..sess_v0, spent: sess_p1.spent }, { proposed: [], assumed: [], flags: vac_all_on, budget: rem2 })?
+				match ans2 {
+					GaveUp(_) => Ok(GaveUp({ calls: 2, effort: sess_v1.spent }))
+					Nothing => {
+						# Vacuous hypotheses: extract minimal conflicting core using Failing(Not(premise(sel))).
+						vac_qx = if hypotheses.is_empty() {
+							QxCore({ session: sess_v1, indices: [], calls: 2 })
+						} else {
+							qx_session(sess_v1, |sub| { assumed: [], flags: selector_flags(q_vac.selector_ids, sub) }, [], [], all_indices, budget, 2)?
+						}
+						match vac_qx {
+							QxAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
+							QxCore({ session: sess_vend, indices: core_idx, calls: c_vac }) => {
+								rem_sanity = remaining_conflict_budget(budget, sess_vend.spent)
+								if budget != no_limit and rem_sanity == 0 {
+									return Ok(GaveUp({ calls: c_vac, effort: sess_vend.spent }))
+								}
+								picked = pick_indices(hypotheses, core_idx)
+								sanity_comp = compile(vars, |v| all(picked.map(|h| (h.rule)(v))).not(), |_| [])?
+								(sanity_ans, sanity_eff) = Engine.fresh_detail(sanity_comp, Failing, [], [], rem_sanity)?
+								tot_eff = add_effort(sess_vend.spent, sanity_eff)
+								match sanity_ans {
+									Nothing => Ok(
+										Vacuous({
+											conflicting: names_at(names, core_idx),
+											conflicting_indices: core_idx,
+											calls: c_vac + 1,
+											effort: tot_eff,
+										}),
+									)
+									GaveUp(_) => Ok(GaveUp({ calls: c_vac + 1, effort: tot_eff }))
+									Values(_) => Err(Disagreement)
+								}
+							}
+						}
+					}
+					Values(vals2) => {
+						witness = fill(vars, vals2.take_first(user_decls.len()))
+						if hypotheses.is_empty() {
+							return Ok(Proved({ witness, used: [], unused: [], calls: 2, effort: sess_v1.spent }))
+						}
+						rem3 = remaining_conflict_budget(budget, sess_v1.spent)
+						if budget != no_limit and rem3 == 0 {
+							return Ok(GaveUp({ calls: 2, effort: sess_v1.spent }))
+						}
+						all_off = selector_flags(q_proof.selector_ids, [])
+						(sess_p2, ans3, _) = Engine.run_session({ ..sess_p1, spent: sess_v1.spent }, { proposed: [], assumed: [], flags: all_off, budget: rem3 })?
+						match ans3 {
+							GaveUp(_) => Ok(GaveUp({ calls: 3, effort: sess_p2.spent }))
+							Nothing => Ok(Proved({ witness, used: [], unused: names, calls: 3, effort: sess_p2.spent }))
+							Values(_) => match qx_session(sess_p2, |sub| { assumed: [], flags: selector_flags(q_proof.selector_ids, sub) }, [], [], all_indices, budget, 3)? {
+								QxAborted({ session, calls }) => Ok(GaveUp({ calls, effort: session.spent }))
+								QxCore({ session: sess_pend, indices: used_idx, calls: c_used }) => {
+									rem_sanity = remaining_conflict_budget(budget, sess_pend.spent)
+									if budget != no_limit and rem_sanity == 0 {
+										return Ok(GaveUp({ calls: c_used, effort: sess_pend.spent }))
+									}
+									picked = pick_indices(hypotheses, used_idx)
+									sanity_comp = compile(vars, |v| all(picked.map(|h| (h.rule)(v))).implies(claim(v)), |_| [])?
+									(sanity_ans, sanity_eff) = Engine.fresh_detail(sanity_comp, Failing, [], [], rem_sanity)?
+									tot_eff = add_effort(sess_pend.spent, sanity_eff)
+									match sanity_ans {
+										Nothing => Ok(
+											Proved({
+												witness,
+												used: names_at(names, used_idx),
+												unused: names_not_at(names, used_idx),
+												calls: c_used + 1,
+												effort: tot_eff,
+											}),
+										)
+										GaveUp(_) => Ok(GaveUp({ calls: c_used + 1, effort: tot_eff }))
+										Values(_) => Err(Disagreement)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	## Differential outcome comparing a symbolic expression against compiled Roc code.
+	CrossCheckOutcome(input, out) : [
+		Agreed({ checked : U64, rejected : U64 }),
+		Disagreed({ input : input, symbolic : out, concrete : out }),
+		SymbolicCrashed({ input : input, problem : Problem }),
+		GivenCrashed({ input : input, problem : Problem }),
+		AllRejected({ rejected : U64 }),
+	]
+
+	## Differentially check a symbolic `Uint` expression against compiled `U64` code.
+	cross_check : { given : v -> Claim, symbolic : v -> Uint, lift : input -> v, concrete : input -> U64, inputs : List(input) } -> CrossCheckOutcome(input, U64)
+	cross_check = |{ given, symbolic: sym, lift, concrete, inputs }| cross_check_with(
+		given,
+		|v| sym(v).eval(),
+		lift,
+		concrete,
+		inputs,
+	)
+
+	## Differentially check a symbolic `Uint` expression against compiled `I64` code.
+	cross_check_signed : { given : v -> Claim, symbolic : v -> Uint, lift : input -> v, concrete : input -> I64, inputs : List(input) } -> CrossCheckOutcome(input, I64)
+	cross_check_signed = |{ given, symbolic: sym, lift, concrete, inputs }| cross_check_with(
+		given,
+		|v| sym(v).eval_signed(),
+		lift,
+		concrete,
+		inputs,
+	)
+
+	## Differentially check a symbolic `Claim` against a compiled `Bool` predicate.
+	cross_check_claim : { given : v -> Claim, symbolic : v -> Claim, lift : input -> v, concrete : input -> Bool, inputs : List(input) } -> CrossCheckOutcome(input, Bool)
+	cross_check_claim = |{ given, symbolic: sym, lift, concrete, inputs }| cross_check_with(
+		given,
+		|v| sym(v).eval(),
+		lift,
+		concrete,
+		inputs,
+	)
+
+	## Per-operator clause attribution from [`diagnose_gave_up`](#Solve.diagnose_gave_up).
+	BlastHotspot : {
+		op_name : Str,
+		width_bits : U8,
+		op_count : U64,
+		clauses_added : U64,
+		share_pct : U64,
+	}
+
+	## Structured diagnosis explaining why a question exhausted its SAT conflict budget.
+	GaveUpDiagnosis : {
+		kind : [NonlinearArithmetic, UnsharedDag, SearchBudget],
+		summary : Str,
+		free_variables : U64,
+		bits : U64,
+		solver_variables : U64,
+		total_clauses : U64,
+		nonlinear_clauses : U64,
+		nonlinear_share_pct : U64,
+		hotspots : List(BlastHotspot),
+		suggestions : List(Str),
+	}
+
+	## Re-elaborate a claim with operator-level clause tracking on the cold path
+	## to diagnose why a `Find` or `Prove` query hit `GaveUp`.
+	diagnose_gave_up : Vars(v), (v -> Claim), [Find, Prove] -> Try(GaveUpDiagnosis, Problem)
+	diagnose_gave_up = |Vars.(vars), claim, question| {
+		declared = vars(symbolic)
+		Claim.(raw) = claim(declared.value)
+		compiled = Engine.compile_report(declared.source.decls, raw, [])?
+		Ok(diagnose_compiled(compiled, question))
+	}
+
 	## Up to `limit` different sets of values that make the claim hold. Fewer
 	## than `limit` means these are all there are.
 	##
@@ -848,15 +1341,53 @@ Solve := [].{
 
 	# -- Suite verification --------------------------------------------------
 
+	## Expected satisfiability outcome for [`FindTarget`](#Solve.FindTarget)
+	## and [`AskTarget`](#Solve.AskTarget).
+	ExpectMode : [Satisfiable, Unsatisfiable, Either]
+
 	## One named query. Combine queries over different variable sets with
 	## `group`. Each query has its own conflict budget and result.
 	ClaimSpec :: (U64 => U8)
 
+	## Type-erased stage or cross-stage connector for [`lemmas_target`](#Solve.lemmas_target).
+	LemmaStep :: (U64 => U8)
+
 	## Named claim, variable declarations and conflict budget for a suite proof.
-	ProofTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
+	ProofTarget(v) := {
+		name : Str,
+		vars : Vars(v),
+		claim : v -> Claim,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+		certify : Bool ?? Bool.False,
+		vacuity : [Check, Ignore] ?? Check,
+	}
+
+	## Named conditional suite proof verifying `given => claim` and
+	## checking that `given` is satisfiable (non-vacuous).
+	ProofWhenTarget(v) := {
+		name : Str,
+		vars : Vars(v),
+		given : v -> Claim,
+		claim : v -> Claim,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+		certify : Bool ?? Bool.False,
+		check_necessity : Bool ?? Bool.False,
+	}
 
 	## Named search for one satisfying assignment, optionally near proposed values.
-	FindTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, budget : U64 ?? default_budget, variable_names : List(Str) ?? [], proposed : List(U64) ?? [] }
+	FindTarget(v) := {
+		name : Str,
+		vars : Vars(v),
+		claim : v -> Claim,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+		proposed : List(U64) ?? [],
+		expect_mode : ExpectMode ?? Either,
+		extra_names : List(Str) ?? [],
+		certify : Bool ?? Bool.False,
+	}
 
 	## Named search for up to `limit` satisfying assignments.
 	EnumerateTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, limit : U64, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
@@ -869,7 +1400,61 @@ Solve := [].{
 		extras : v -> List(Claim),
 		query : Query,
 		variable_names : List(Str) ?? [],
+		expect_mode : ExpectMode ?? Either,
+		extra_names : List(Str) ?? [],
+		certify : Bool ?? Bool.False,
 	}
+
+	## Configuration for [`lemma`](#Solve.lemma).
+	LemmaSpec(v) := {
+		name : Str,
+		vars : Vars(v),
+		assumes : v -> Claim,
+		proves : v -> Claim,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+	}
+
+	## Configuration for [`connector`](#Solve.connector).
+	ConnectorSpec(v) := {
+		name : Str,
+		vars : Vars(v),
+		from : v -> Claim,
+		to : v -> Claim,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+	}
+
+	## Prove `assumes(v).implies(proves(v))` for one stage of a composite proof.
+	lemma : LemmaSpec(v) -> LemmaStep
+	lemma = |spec| {
+		ClaimSpec.(run!) = prove_spec({
+			name: spec.name,
+			vars: spec.vars,
+			claim: |v| (spec.assumes)(v).implies((spec.proves)(v)),
+			budget: spec.budget,
+			variable_names: spec.variable_names,
+		})
+		LemmaStep.(run!)
+	}
+
+	## Prove that Stage A's postcondition (`from`) implies Stage B's precondition (`to`).
+	connector : ConnectorSpec(v) -> LemmaStep
+	connector = |spec| {
+		ClaimSpec.(run!) = prove_spec({
+			name: spec.name,
+			vars: spec.vars,
+			claim: |v| (spec.from)(v).implies((spec.to)(v)),
+			budget: spec.budget,
+			variable_names: spec.variable_names,
+		})
+		LemmaStep.(run!)
+	}
+
+	## Suite target proving all stages and connectors in order, reporting any
+	## failing stage or a composite `Proved` verdict.
+	lemmas_target : Str, List(LemmaStep) -> Target
+	lemmas_target = |name, steps| group(name, steps.map(|LemmaStep.(run!)| ClaimSpec.(run!)))
 
 	## Ask for an assignment under selected assumptions. The `query` uses
 	## the same proposals, extra-claim indices and budget as `ask`.
@@ -878,14 +1463,56 @@ Solve := [].{
 
 	## Add a query with assumptions to a group.
 	ask_spec : AskTarget(v) -> ClaimSpec
-	ask_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, spec.extras, spec.query.within, spec.variable_names, Ask(spec.query.near, spec.query.assuming)))
+	ask_spec = |spec| ClaimSpec.(
+		|index| run_claim!({
+			index,
+			name: spec.name,
+			vars: spec.vars,
+			claim: spec.claim,
+			extras: spec.extras,
+			budget: spec.query.within,
+			variable_names: spec.variable_names,
+			query: Ask(spec.query.near, spec.query.assuming),
+			certify: spec.certify,
+			expect_mode: Expect(spec.expect_mode),
+			vacuity: Ignore,
+			extra_names: spec.extra_names,
+			check_necessity: Bool.False,
+			given_pair: None,
+		}),
+	)
 
-	## Prove a claim when the suite runs. Refutations and crashes are findings.
+	## Prove a claim when the suite runs. Refutations, crashes, and vacuous
+	## non-literal implications are findings.
 	prove_target : ProofTarget(v) -> Target
 	prove_target = |spec| group(spec.name, [prove_spec(spec)])
 
-	## Look for a satisfying assignment when the suite runs. An empty result
-	## means the claim is unsatisfiable within the declared variable ranges.
+	## Prove `given => claim` when the suite runs and check non-vacuity of `given`.
+	prove_when_target : ProofWhenTarget(v) -> Target
+	prove_when_target = |spec| group(spec.name, [prove_when_spec(spec)])
+
+	## Add a conditional non-vacuity proof to a group.
+	prove_when_spec : ProofWhenTarget(v) -> ClaimSpec
+	prove_when_spec = |spec| ClaimSpec.(
+		|index| run_claim!({
+			index,
+			name: spec.name,
+			vars: spec.vars,
+			claim: |v| (spec.given)(v).implies((spec.claim)(v)),
+			extras: |_| [],
+			budget: spec.budget,
+			variable_names: spec.variable_names,
+			query: ProveWhen,
+			certify: spec.certify,
+			expect_mode: None,
+			vacuity: Check,
+			extra_names: [],
+			check_necessity: spec.check_necessity,
+			given_pair: Pair(spec.given, spec.claim),
+		}),
+	)
+
+	## Look for a satisfying assignment when the suite runs.
 	find_target : FindTarget(v) -> Target
 	find_target = |spec| group(spec.name, [find_spec(spec)])
 
@@ -895,16 +1522,67 @@ Solve := [].{
 
 	## Add a proof to a group. `variable_names` are in declaration order.
 	prove_spec : ProofTarget(v) -> ClaimSpec
-	prove_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Prove))
+	prove_spec = |spec| ClaimSpec.(
+		|index| run_claim!({
+			index,
+			name: spec.name,
+			vars: spec.vars,
+			claim: spec.claim,
+			extras: |_| [],
+			budget: spec.budget,
+			variable_names: spec.variable_names,
+			query: Prove,
+			certify: spec.certify,
+			expect_mode: None,
+			vacuity: spec.vacuity,
+			extra_names: [],
+			check_necessity: Bool.False,
+			given_pair: None,
+		}),
+	)
 
 	## Add a search to a group. Passing proposals chooses the closest
 	## satisfying assignment using the same ordering as `find_near`.
 	find_spec : FindTarget(v) -> ClaimSpec
-	find_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Find(spec.proposed)))
+	find_spec = |spec| ClaimSpec.(
+		|index| run_claim!({
+			index,
+			name: spec.name,
+			vars: spec.vars,
+			claim: spec.claim,
+			extras: |_| [],
+			budget: spec.budget,
+			variable_names: spec.variable_names,
+			query: Find(spec.proposed),
+			certify: spec.certify,
+			expect_mode: Expect(spec.expect_mode),
+			vacuity: Ignore,
+			extra_names: spec.extra_names,
+			check_necessity: Bool.False,
+			given_pair: None,
+		}),
+	)
 
 	## Add an enumeration query to a group.
 	enumerate_spec : EnumerateTarget(v) -> ClaimSpec
-	enumerate_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Enumerate(spec.limit)))
+	enumerate_spec = |spec| ClaimSpec.(
+		|index| run_claim!({
+			index,
+			name: spec.name,
+			vars: spec.vars,
+			claim: spec.claim,
+			extras: |_| [],
+			budget: spec.budget,
+			variable_names: spec.variable_names,
+			query: Enumerate(spec.limit),
+			certify: Bool.False,
+			expect_mode: None,
+			vacuity: Ignore,
+			extra_names: [],
+			check_necessity: Bool.False,
+			given_pair: None,
+		}),
+	)
 
 	## Run related queries in order and report them under one suite target.
 	group : Str, List(ClaimSpec) -> Target
@@ -925,6 +1603,179 @@ Solve := [].{
 	## Construct one suite target from a named collection of queries.
 	suite_target : { name : Str, claims : List(ClaimSpec) } -> Target
 	suite_target = |{ name, claims }| group(name, claims)
+
+	## Configuration for [`cross_check_target`](#Solve.cross_check_target).
+	CrossCheckTarget(input, v) := {
+		name : Str,
+		given : v -> Claim,
+		symbolic : v -> Uint,
+		generator : Fuzz.Generator(input),
+		lift : input -> v,
+		concrete : input -> U64,
+		examples : List(Fuzz.Example(input)) ?? [],
+		show : input -> Str,
+		paired_target_name : Str ?? "",
+	}
+
+	## Configuration for [`cross_check_signed_target`](#Solve.cross_check_signed_target).
+	CrossCheckSignedTarget(input, v) := {
+		name : Str,
+		given : v -> Claim,
+		symbolic : v -> Uint,
+		generator : Fuzz.Generator(input),
+		lift : input -> v,
+		concrete : input -> I64,
+		examples : List(Fuzz.Example(input)) ?? [],
+		show : input -> Str,
+		paired_target_name : Str ?? "",
+	}
+
+	## Configuration for [`cross_check_claim_target`](#Solve.cross_check_claim_target).
+	CrossCheckClaimTarget(input, v) := {
+		name : Str,
+		given : v -> Claim,
+		symbolic : v -> Claim,
+		generator : Fuzz.Generator(input),
+		lift : input -> v,
+		concrete : input -> Bool,
+		examples : List(Fuzz.Example(input)) ?? [],
+		show : input -> Str,
+		paired_target_name : Str ?? "",
+	}
+
+	## Build a differential `Fuzz` target checking a symbolic `Uint` against
+	## compiled `U64` code under a shared `given` precondition.
+	cross_check_target : CrossCheckTarget(input, v) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	cross_check_target = |config| {
+		sym = config.symbolic
+		cross_check_target_with({
+			name: config.name,
+			given: config.given,
+			eval_sym: |v| sym(v).eval(),
+			show_out: U64.to_str,
+			generator: config.generator,
+			lift: config.lift,
+			concrete: config.concrete,
+			examples: config.examples,
+			show: config.show,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Build a differential `Fuzz` target checking a symbolic `Uint` against
+	## compiled `I64` code under a shared `given` precondition.
+	cross_check_signed_target : CrossCheckSignedTarget(input, v) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	cross_check_signed_target = |config| {
+		sym = config.symbolic
+		cross_check_target_with({
+			name: config.name,
+			given: config.given,
+			eval_sym: |v| sym(v).eval_signed(),
+			show_out: I64.to_str,
+			generator: config.generator,
+			lift: config.lift,
+			concrete: config.concrete,
+			examples: config.examples,
+			show: config.show,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Build a differential `Fuzz` target checking a symbolic `Claim` against a
+	## compiled `Bool` predicate under a shared `given` precondition.
+	cross_check_claim_target : CrossCheckClaimTarget(input, v) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	cross_check_claim_target = |config| {
+		sym = config.symbolic
+		cross_check_target_with({
+			name: config.name,
+			given: config.given,
+			eval_sym: |v| sym(v).eval(),
+			show_out: |b| if b {
+				"True"
+			} else {
+				"False"
+			},
+			generator: config.generator,
+			lift: config.lift,
+			concrete: config.concrete,
+			examples: config.examples,
+			show: config.show,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Configuration for [`prove_and_check`](#Solve.prove_and_check).
+	ProveAndCheckTarget(input, v) := {
+		name : Str,
+		vars : Vars(v),
+		given : v -> Claim,
+		claim : v -> Claim,
+		symbolic : v -> Uint,
+		generator : Fuzz.Generator(input),
+		lift : input -> v,
+		concrete : input -> U64,
+		examples : List(Fuzz.Example(input)) ?? [],
+		show : input -> Str,
+		seed : [Unseeded, Seeded(v -> input)] ?? Unseeded,
+		budget : U64 ?? default_budget,
+		variable_names : List(Str) ?? [],
+		certify : Bool ?? Bool.False,
+	}
+
+	## Construct a paired conditional proof and differential fuzz cross-check
+	## target linked via `solve_to_fuzz`. When `seed` is `Seeded(lower)`,
+	## lazily mints a starting `Fuzz.Example` witness from `given` and `claim`.
+	prove_and_check : ProveAndCheckTarget(input, v) -> Target
+		where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs)]
+	prove_and_check = |config| {
+		proof_name = "${config.name}-proof"
+		check_name = "${config.name}-check"
+		proof_target = prove_when_target({
+			name: proof_name,
+			vars: config.vars,
+			given: config.given,
+			claim: config.claim,
+			budget: config.budget,
+			variable_names: config.variable_names,
+			certify: config.certify,
+		})
+		examples = match config.seed {
+			Unseeded => config.examples
+			Seeded(lower) => {
+				vars = config.vars
+				given = config.given
+				claim = config.claim
+				budget = config.budget
+				label = config.name
+				seeded = Fuzz.example({
+					name: "${label}-witness",
+					revision: "1",
+					make: || match find_within(vars, |v| given(v).both(claim(v)), budget) {
+						Ok(Found(witness)) => lower(witness)
+						Ok(None) => crash "Solve.prove_and_check: no witness satisfies given and claim for \"${label}\""
+						Ok(GaveUp(eff)) => crash "Solve.prove_and_check: witness search gave up after ${eff.conflicts.to_str()} conflicts for \"${label}\""
+						Err(prob) => crash "Solve.prove_and_check: witness search failed (${Str.inspect(prob)}) for \"${label}\""
+					},
+				})
+				config.examples.append(seeded)
+			}
+		}
+		check_target = cross_check_target({
+			name: check_name,
+			given: config.given,
+			symbolic: config.symbolic,
+			generator: config.generator,
+			lift: config.lift,
+			concrete: config.concrete,
+			examples,
+			show: config.show,
+			paired_target_name: proof_name,
+		})
+		Target.new_suite([proof_target, check_target])
+	}
 
 	# -- Asking the same claim many times ------------------------------------
 
@@ -957,6 +1808,56 @@ Solve := [].{
 		ready = Engine.prepare(compiled, Holding)?
 		Ok(Prepared.({ vars, ready }))
 	}
+
+	## Like [`prepare_with`](#Solve.prepare_with), retaining constraint names
+	## in `Engine.Asked.extra_names` so [`mint_examples`](#Solve.mint_examples)
+	## can emit human-readable UNSAT cores on impossible goal combinations.
+	prepare_named : Vars(v), (v -> Claim), List(NamedRule(v)) -> Try(Prepared(v), Problem)
+	prepare_named = |vars, claim, rules| {
+		names = rules.map(|r| r.name)
+		compiled = compile(vars, claim, |v| rules.map(|r| (r.rule)(v)))?
+		ready = Engine.prepare_named(compiled, Holding, names)?
+		Ok(Prepared.({ vars, ready }))
+	}
+
+	## Specification of one solver-minted `Fuzz.Example` goal seed.
+	GoalSeedSpec(v, a) := {
+		name : Str,
+		revision : Str,
+		assuming : List(U64),
+		near : List(U64) ?? [],
+		within : U64 ?? default_budget,
+		extract : v -> a,
+	}
+
+	## Turn a prepared formula and goal seed specifications into lazy
+	## `Fuzz.Example(a)` values. Solving (and QuickXplain UNSAT core diagnosis on
+	## `None`) runs strictly lazily inside each example's `make` thunk.
+	mint_examples : Try(Prepared(v), Problem), List(GoalSeedSpec(v, a)) -> List(Fuzz.Example(a))
+	mint_examples = |ready_try, specs| specs.map(
+		|spec| Fuzz.example({
+			name: spec.name,
+			revision: spec.revision,
+			make: || match ready_try {
+				Err(problem) => crash "Solve.mint_examples: goal seed \"${spec.name}\" failed to prepare formula: ${Str.inspect(problem)}"
+				Ok(Prepared.(prepared)) => match ask(Prepared.(prepared), { near: spec.near, assuming: spec.assuming, within: spec.within }) {
+					Ok(Found(solved)) => (spec.extract)(solved)
+					Ok(GaveUp(spent)) => crash "Solve.mint_examples: goal seed \"${spec.name}\" gave up after ${spent.conflicts.to_str()} conflicts"
+					Err(problem) => crash "Solve.mint_examples: goal seed \"${spec.name}\" solver error: ${Str.inspect(problem)}"
+					Ok(None) => {
+						sess0 = { sat: prepared.ready.sat, asked: prepared.ready.asked, spent: zero_effort }
+						match extract_session_core(sess0, spec.assuming, U64.min(spec.within, 50_000)) {
+							Ok(SessionCore(indices)) => {
+								core_labels = extra_labels(prepared.ready.asked.extra_names, indices)
+								crash "Solve.mint_examples: goal seed \"${spec.name}\" is unreachable (UNSAT); conflicting constraints: ${Str.inspect(core_labels)}"
+							}
+							_ => crash "Solve.mint_examples: goal seed \"${spec.name}\" is unreachable (UNSAT) under assumptions ${Str.inspect(spec.assuming)}"
+						}
+					}
+				}
+			},
+		}),
+	)
 
 	## One question to a prepared claim, as `ask` takes it: proposals to steer towards as in
 	## `find_near`, the extra claims that must hold as well, by their
@@ -1053,13 +1954,529 @@ compile = |Solve.Vars.(vars), claim, extras| {
 	Engine.compile_with(declared.source.decls, raw, raw_extras)
 }
 
-SuiteQuery : [Prove, Find(List(U64)), Enumerate(U64), Ask(List(U64), List(U64))]
+compiled_stats : Engine.Compiled -> { bits : U64, vars : U64, clauses : U64, definitions : U64 }
+compiled_stats = |compiled| {
+	size = Engine.size(compiled)
+	bits = compiled.decls.fold(
+		0,
+		|acc, decl| acc + match decl.sort {
+			Number(width) => width.to_u64()
+			Flag => 1
+		},
+	)
+	definitions = match compiled.term {
+		Given(defs, _) => defs.len()
+		_ => 0
+	}
+	{ bits, vars: size.solver_variables, clauses: size.clauses, definitions }
+}
 
-run_claim! : U64, Str, Solve.Vars(v), (v -> Solve.Claim), (v -> List(Solve.Claim)), U64, List(Str), SuiteQuery => U8
-run_claim! = |index, name, vars, claim, extras, budget, variable_names, query| {
-	Telemetry.row!(11, [("claim_index", index.to_str())])
-	kind = match query {
+zero_effort : Solve.Effort
+zero_effort = { conflicts: 0, decisions: 0, propagations: 0, restarts: 0 }
+
+add_effort : Solve.Effort, Solve.Effort -> Solve.Effort
+add_effort = |first, second| {
+	conflicts: first.conflicts + second.conflicts,
+	decisions: first.decisions + second.decisions,
+	propagations: first.propagations + second.propagations,
+	restarts: first.restarts + second.restarts,
+}
+
+remaining_conflict_budget : U64, Solve.Effort -> U64
+remaining_conflict_budget = |budget, spent| if budget == Engine.no_limit {
+	Engine.no_limit
+} else if budget > spent.conflicts {
+	budget - spent.conflicts
+} else {
+	0
+}
+
+range_u64 : U64, U64 -> List(U64)
+range_u64 = |start, end| {
+	count = if end > start {
+		end - start
+	} else {
+		0
+	}
+	var $out = List.with_capacity(count)
+	var $i = start
+	while $i < end {
+		$out = $out.append($i)
+		$i = $i + 1
+	}
+	$out
+}
+
+selector_flags : List(U64), List(U64) -> List(Engine.FlagAssumption)
+selector_flags = |selector_ids, active| {
+	var $flags = List.with_capacity(selector_ids.len())
+	var $idx = 0
+	for sid in selector_ids {
+		$flags = $flags.append({ id: sid, polarity: active.contains($idx) })
+		$idx = $idx + 1
+	}
+	$flags
+}
+
+names_at : List(Str), List(U64) -> List(Str)
+names_at = |names, indices| indices.map(|i| names.get(i) ?? "constraint #${i.to_str()}")
+
+names_not_at : List(Str), List(U64) -> List(Str)
+names_not_at = |names, chosen| {
+	var $unused = []
+	var $i = 0
+	for name in names {
+		if !chosen.contains($i) {
+			$unused = $unused.append(name)
+		}
+		$i = $i + 1
+	}
+	$unused
+}
+
+pick_indices : List(a), List(U64) -> List(a)
+pick_indices = |items, indices| {
+	var $picked = List.with_capacity(indices.len())
+	for idx in indices {
+		match items.get(idx) {
+			Ok(item) => {
+				$picked = $picked.append(item)
+			}
+			Err(_) => {}
+		}
+	}
+	$picked
+}
+
+extra_labels : List(Str), List(U64) -> List(Str)
+extra_labels = |extra_names, indices| indices.map(|i| extra_names.get(i) ?? "constraint #${i.to_str()}")
+
+dedup_u64 : List(U64) -> List(U64)
+dedup_u64 = |items| {
+	var $out = List.with_capacity(items.len())
+	for item in items {
+		if !$out.contains(item) {
+			$out = $out.append(item)
+		}
+	}
+	$out
+}
+
+QxSessionResult : [
+	QxCore({ session : Engine.Session, indices : List(U64), calls : U64 }),
+	QxAborted({ session : Engine.Session, calls : U64 }),
+]
+
+qx_session : Engine.Session, (List(U64) -> { assumed : List(U64), flags : List(Engine.FlagAssumption) }), List(U64), List(U64), List(U64), U64, U64 -> Try(QxSessionResult, Solve.Problem)
+qx_session = |sess, to_query, background, delta, candidates, total_budget, calls0| {
+	var $sess = sess
+	var $calls = calls0
+	if !delta.is_empty() {
+		rem = remaining_conflict_budget(total_budget, $sess.spent)
+		if total_budget != Engine.no_limit and rem == 0 {
+			return Ok(QxAborted({ session: $sess, calls: $calls }))
+		}
+		q = to_query(background)
+		(next_sess, ans, _) = Engine.run_session($sess, { proposed: [], assumed: q.assumed, flags: q.flags, budget: rem })?
+		$sess = next_sess
+		$calls = $calls + 1
+		match ans {
+			Nothing => return Ok(QxCore({ session: $sess, indices: [], calls: $calls }))
+			GaveUp(_) => return Ok(QxAborted({ session: $sess, calls: $calls }))
+			Values(_) => {}
+		}
+	}
+	if candidates.len() <= 1 {
+		return Ok(QxCore({ session: $sess, indices: candidates, calls: $calls }))
+	}
+	mid = candidates.len() // 2
+	left = candidates.take_first(mid)
+	right = candidates.drop_first(mid)
+	match qx_session($sess, to_query, background.concat(left), left, right, total_budget, $calls)? {
+		QxAborted(ab) => Ok(QxAborted(ab))
+		QxCore({ session: s1, indices: d2, calls: c1 }) => match qx_session(s1, to_query, background.concat(d2), d2, left, total_budget, c1)? {
+			QxAborted(ab) => Ok(QxAborted(ab))
+			QxCore({ session: s2, indices: d1, calls: c2 }) => Ok(QxCore({ session: s2, indices: d1.concat(d2), calls: c2 }))
+		}
+	}
+}
+
+SessionCoreOutcome : [SessionCore(List(U64)), SessionCoreGaveUp]
+
+extract_session_core : Engine.Session, List(U64), U64 -> Try(SessionCoreOutcome, Solve.Problem)
+extract_session_core = |sess0, assuming, budget| {
+	unique = dedup_u64(assuming)
+	if unique.is_empty() {
+		return Ok(SessionCore([]))
+	}
+	(sess1, base_ans, _) = Engine.run_session(sess0, { proposed: [], assumed: [], flags: [], budget })?
+	match base_ans {
+		Nothing => Ok(SessionCore([]))
+		GaveUp(_) => Ok(SessionCoreGaveUp)
+		Values(_) => match qx_session(sess1, |sub| { assumed: sub, flags: [] }, [], [], unique, budget, 1)? {
+			QxAborted(_) => Ok(SessionCoreGaveUp)
+			QxCore({ indices, .. }) => Ok(SessionCore(indices))
+		}
+	}
+}
+
+cross_check_with : (v -> Solve.Claim), (v -> Try(out, Solve.Problem)), (input -> v), (input -> out), List(input) -> Solve.CrossCheckOutcome(input, out)
+	where [out.is_eq : out, out -> Bool]
+cross_check_with = |given, eval_sym, lift, concrete, inputs| {
+	var $checked = 0.U64
+	var $rejected = 0.U64
+	for input in inputs {
+		lifted = lift(input)
+		match given(lifted).eval() {
+			Ok(Bool.False) => {
+				$rejected = $rejected + 1
+			}
+			Err(problem) => return GivenCrashed({ input, problem })
+			Ok(Bool.True) => {
+				actual = concrete(input)
+				match eval_sym(lifted) {
+					Ok(expected) => if expected != actual {
+						return Disagreed({ input, symbolic: expected, concrete: actual })
+					} else {
+						$checked = $checked + 1
+					}
+					Err(problem) => return SymbolicCrashed({ input, problem })
+				}
+			}
+		}
+	}
+	if $checked == 0 {
+		AllRejected({ rejected: $rejected })
+	} else {
+		Agreed({ checked: $checked, rejected: $rejected })
+	}
+}
+
+CrossCheckTargetInternal(input, v, out) : {
+	name : Str,
+	given : v -> Solve.Claim,
+	eval_sym : v -> Try(out, Solve.Problem),
+	show_out : out -> Str,
+	generator : Fuzz.Generator(input),
+	lift : input -> v,
+	concrete : input -> out,
+	examples : List(Fuzz.Example(input)),
+	show : input -> Str,
+	paired_target_name : Str,
+}
+
+cross_check_target_with : CrossCheckTargetInternal(input, v, out) -> Target
+	where [input.Fuzz.Encodable, input.Fuzz.Parseable(errs), out.is_eq : out, out -> Bool]
+cross_check_target_with = |config| {
+	given = config.given
+	eval_sym = config.eval_sym
+	show_out = config.show_out
+	lift = config.lift
+	concrete = config.concrete
+	show = config.show
+	Fuzz.target_with!({
+		name: config.name,
+		examples: config.examples,
+		generator: config.generator,
+		test!: |input| {
+			lifted = lift(input)
+			match given(lifted).eval() {
+				Ok(Bool.False) => Fuzz.reject
+				Err(problem) => crash "Solve.cross_check_target: precondition crashed (${Str.inspect(problem)}) on ${show(input)}"
+				Ok(Bool.True) => {
+					Star.mark!("precondition satisfied")
+					actual = concrete(input)
+					match eval_sym(lifted) {
+						Ok(expected) => {
+							if expected != actual {
+								crash "Solve.cross_check_target: symbolic (${show_out(expected)}) disagreed with compiled code (${show_out(actual)}) on ${show(input)}"
+							}
+							Star.mark!("symbolic and concrete agreed")
+							Fuzz.keep
+						}
+						Err(problem) => crash "Solve.cross_check_target: symbolic term crashed (${Str.inspect(problem)}) while compiled code returned ${show_out(actual)} on ${show(input)}"
+					}
+				}
+			}
+		},
+		show,
+		paired_target_name: config.paired_target_name,
+	}).with_goals(["precondition satisfied", "symbolic and concrete agreed"])
+}
+
+is_nonlinear_op : Str -> Bool
+is_nonlinear_op = |name| match name {
+	"multiply" | "multiply_wrap" | "multiply_overflows" | "divide" | "remainder" | "signed_multiply_checked" | "signed_multiply_overflows" | "signed_divide" | "signed_remainder" => Bool.True
+	_ => Bool.False
+}
+
+compare_strs : Str, Str -> [Before, Same, After]
+compare_strs = |left, right| {
+	left_bytes = Str.to_utf8(left)
+	right_bytes = Str.to_utf8(right)
+	pairs = List.map2(left_bytes, right_bytes, |l, r| (l, r))
+	byte_order = List.fold_until(
+		pairs,
+		Same,
+		|_, (l, r)| {
+			if l < r {
+				Break(Before)
+			} else if l > r {
+				Break(After)
+			} else {
+				Continue(Same)
+			}
+		},
+	)
+	match byte_order {
+		Same => if left_bytes.len() < right_bytes.len() {
+			Before
+		} else if left_bytes.len() > right_bytes.len() {
+			After
+		} else {
+			Same
+		}
+		other => other
+	}
+}
+
+compare_hotspots : Solve.BlastHotspot, Solve.BlastHotspot -> [Before, Same, After]
+compare_hotspots = |a, b| if a.clauses_added > b.clauses_added {
+	Before
+} else if a.clauses_added < b.clauses_added {
+	After
+} else {
+	match compare_strs(a.op_name, b.op_name) {
+		Before => Before
+		After => After
+		Same => if a.width_bits < b.width_bits {
+			Before
+		} else if a.width_bits > b.width_bits {
+			After
+		} else {
+			Same
+		}
+	}
+}
+
+diagnose_compiled : Engine.Compiled, [Find, Prove] -> Solve.GaveUpDiagnosis
+diagnose_compiled = |compiled, question| {
+	size = Engine.size(compiled)
+	total_clauses = size.clauses
+	var $nonlinear_clauses = 0
+	var $linear_ops = 0
+	var $hotspots = []
+	match compiled.net.profile {
+		Tracked(profile) => {
+			for (op_name, width_bits) in profile.ops.keys() {
+				cost = profile.ops.get((op_name, width_bits)) ?? { count: 0, clauses: 0 }
+				if is_nonlinear_op(op_name) {
+					$nonlinear_clauses = $nonlinear_clauses + cost.clauses
+				} else {
+					$linear_ops = $linear_ops + cost.count
+				}
+				share_pct = if total_clauses > 0 {
+					(cost.clauses * 100) // total_clauses
+				} else {
+					0
+				}
+				$hotspots = $hotspots.append({
+					op_name,
+					width_bits,
+					op_count: cost.count,
+					clauses_added: cost.clauses,
+					share_pct,
+				})
+			}
+		}
+		Untracked => {}
+	}
+	hotspots = List.sort_with($hotspots, compare_hotspots)
+	nonlinear_share_pct = if total_clauses > 0 {
+		($nonlinear_clauses * 100) // total_clauses
+	} else {
+		0
+	}
+	q_label = match question {
+		Find => "Find"
+		Prove => "Prove"
+	}
+	(kind, summary, suggestions) = if nonlinear_share_pct >= 40 {
+		(
+			NonlinearArithmetic,
+			"${q_label} exhausted budget due to nonlinear arithmetic (${nonlinear_share_pct.to_str()}% of ${total_clauses.to_str()} clauses).",
+			[
+				"Narrow integer bit widths (e.g. u64_in or uint) where possible.",
+				"Replace variable multiply/divide/remainder with bit shifts or constants.",
+				"Split multi-stage arithmetic proofs with Solve.lemmas_target.",
+			],
+		)
+	} else if total_clauses > 50_000 and $linear_ops > 50 {
+		(
+			UnsharedDag,
+			"${q_label} exhausted budget on a large unshared DAG (${total_clauses.to_str()} clauses across ${$linear_ops.to_str()} ops).",
+			[
+				"Wrap repeated subterms in .shared() or SolveDsl let-bindings so circuits grow linearly.",
+				"Compile and run heavy proofs with roc test --opt=speed.",
+			],
+		)
+	} else {
+		(
+			SearchBudget,
+			"${q_label} exhausted its conflict budget (${total_clauses.to_str()} clauses, ${size.bits.to_str()} free bits).",
+			[
+				"Increase the conflict budget or run under roc test --opt=speed.",
+				"Tighten declared variable ranges using u8_in..u64_in.",
+			],
+		)
+	}
+	{
+		kind,
+		summary,
+		free_variables: size.free_variables,
+		bits: size.bits,
+		solver_variables: size.solver_variables,
+		total_clauses,
+		nonlinear_clauses: $nonlinear_clauses,
+		nonlinear_share_pct,
+		hotspots,
+		suggestions,
+	}
+}
+
+diagnostic_kind_str : [NonlinearArithmetic, UnsharedDag, SearchBudget] -> Str
+diagnostic_kind_str = |kind| match kind {
+	NonlinearArithmetic => "nonlinear_arithmetic"
+	UnsharedDag => "unshared_dag"
+	SearchBudget => "search_budget"
+}
+
+gave_up_diagnostic_json : Solve.GaveUpDiagnosis -> Str
+gave_up_diagnostic_json = |diag| {
+	top_hotspots = diag.hotspots.take_first(5).map(
+		|h| Telemetry.object([
+			("op_name", Telemetry.string(h.op_name)),
+			("width_bits", h.width_bits.to_str()),
+			("op_count", h.op_count.to_str()),
+			("clauses_added", h.clauses_added.to_str()),
+			("share_pct", h.share_pct.to_str()),
+		]),
+	)
+	Telemetry.object([
+		("kind", Telemetry.string(diagnostic_kind_str(diag.kind))),
+		("summary", Telemetry.string(diag.summary)),
+		("total_clauses", diag.total_clauses.to_str()),
+		("nonlinear_clauses", diag.nonlinear_clauses.to_str()),
+		("nonlinear_share_pct", diag.nonlinear_share_pct.to_str()),
+		("hotspots", Telemetry.array(top_hotspots)),
+		("suggestions", Telemetry.array(diag.suggestions.map(Telemetry.string))),
+	])
+}
+
+SuiteQuery : [Prove, ProveWhen, Find(List(U64)), Enumerate(U64), Ask(List(U64), List(U64))]
+
+WorkerNotePayload : {
+	severity : Str,
+	code : Str,
+	trust_level : Str,
+	message : Str,
+}
+
+ClaimOutcome : {
+	verdict : Str,
+	status : U8,
+	effort : Engine.Effort,
+	solutions : List(List(U64)),
+	certified : Bool,
+	vacuous : Bool,
+	proof_steps : Try(U64, [None]),
+	unsat_core : Try(List(Str), [None]),
+	dropped_hypotheses : Try(List(Str), [None]),
+	diagnostic_json : Str,
+	notes : List(WorkerNotePayload),
+}
+
+ClaimRunConfig(v) : {
+	index : U64,
+	name : Str,
+	vars : Solve.Vars(v),
+	claim : v -> Solve.Claim,
+	extras : v -> List(Solve.Claim),
+	budget : U64,
+	variable_names : List(Str),
+	query : SuiteQuery,
+	certify : Bool,
+	expect_mode : [None, Expect(Solve.ExpectMode)],
+	vacuity : [Check, Ignore],
+	extra_names : List(Str),
+	check_necessity : Bool,
+	given_pair : [None, Pair(v -> Solve.Claim, v -> Solve.Claim)],
+}
+
+expect_mode_str : Solve.ExpectMode -> Str
+expect_mode_str = |mode| match mode {
+	Satisfiable => "Satisfiable"
+	Unsatisfiable => "Unsatisfiable"
+	Either => "Either"
+}
+
+expect_mode_json : [None, Expect(Solve.ExpectMode)] -> Str
+expect_mode_json = |opt| match opt {
+	None => "null"
+	Expect(mode) => Telemetry.string(expect_mode_str(mode))
+}
+
+## Unwrap optional top-level `Given(defs, body)` and collect a chain of
+## top-level `Implies(p1, Implies(p2, ...))` premises.
+unwrap_implies_premises : Term -> { defs : List(Term), premises : List(Term) }
+unwrap_implies_premises = |term| {
+	(defs, body) = match term {
+		Given(d, b) => (d, b)
+		other => ([], other)
+	}
+	{ defs, premises: collect_implies_premises(body) }
+}
+
+collect_implies_premises : Term -> List(Term)
+collect_implies_premises = |term| {
+	var $cur = term
+	var $premises = []
+	var $more = Bool.True
+	while $more {
+		match $cur {
+			Implies(premise, rest) => {
+				$premises = $premises.append(premise)
+				$cur = rest
+			}
+			_ => {
+				$more = Bool.False
+			}
+		}
+	}
+	$premises
+}
+
+is_literal_false : Term, List(Term), U64 -> Bool
+is_literal_false = |term, defs, fuel| match term {
+	Truth(Bool.False) => Bool.True
+	Shared(_, inner) => is_literal_false(inner, defs, fuel)
+	Ref(id) => if fuel == 0 {
+		Bool.False
+	} else {
+		match defs.get(id) {
+			Ok(def) => is_literal_false(def, defs, fuel - 1)
+			Err(_) => Bool.False
+		}
+	}
+	_ => Bool.False
+}
+
+run_claim! : ClaimRunConfig(v) => U8
+run_claim! = |config| {
+	Telemetry.row!(11, [("claim_index", config.index.to_str())])
+	kind = match config.query {
 		Prove => "prove"
+		ProveWhen => "prove_when"
 		Find(values) => if values.is_empty() {
 			"find"
 		} else {
@@ -1068,21 +2485,31 @@ run_claim! = |index, name, vars, claim, extras, budget, variable_names, query| {
 		Enumerate(_) => "enumerate"
 		Ask(_, _) => "ask"
 	}
-	assumptions = match query {
+	assumptions = match config.query {
 		Ask(_, selected) => Telemetry.string(Telemetry.array(selected.map(Telemetry.unsigned)))
 		_ => "null"
 	}
+	exp_json = expect_mode_json(config.expect_mode)
 	base = [
-		("claim_index", index.to_str()),
-		("name", Telemetry.string(name)),
+		("claim_index", config.index.to_str()),
+		("name", Telemetry.string(config.name)),
 		("query_kind", Telemetry.string(kind)),
 		("assumptions_json", assumptions),
-		("conflict_budget", Telemetry.unsigned(budget)),
+		("conflict_budget", Telemetry.unsigned(config.budget)),
+		("expect_mode", exp_json),
 	]
-	Solve.Vars.(declare) = vars
+	Solve.Vars.(declare) = config.vars
 	declared = declare(symbolic)
-	Solve.Claim.(raw) = claim(declared.value)
-	raw_extras = extras(declared.value).map(|Solve.Claim.(term)| term)
+	Solve.Claim.(raw) = (config.claim)(declared.value)
+	raw_extras = (config.extras)(declared.value).map(|Solve.Claim.(term)| term)
+	given_terms = match config.given_pair {
+		None => None
+		Pair(mk_given, mk_concl) => {
+			Solve.Claim.(g) = mk_given(declared.value)
+			Solve.Claim.(c) = mk_concl(declared.value)
+			Terms(g, c)
+		}
+	}
 	match Engine.compile_report(declared.source.decls, raw, raw_extras) {
 		Err(problem) => claim_problem!(base, problem)
 		Ok(compiled) => {
@@ -1093,32 +2520,61 @@ run_claim! = |index, name, vars, claim, extras, budget, variable_names, query| {
 				("solver_variables", size.solver_variables.to_str()),
 				("clauses", size.clauses.to_str()),
 			])
-			proposed = match query {
+			proposed = match config.query {
 				Find(values) => values
 				Ask(values, _) => values
 				_ => []
 			}
-			match claim_answer(compiled, query, budget) {
+			match evaluate_claim_plan(compiled, given_terms, config) {
 				Err(problem) => {
 					status = claim_problem!(fields, problem)
-					report_blast!(index, compiled)
+					report_blast!(config.index, compiled)
 					status
 				}
 				Ok(result) => {
+					for note in result.notes {
+						Telemetry.row!(
+							29,
+							[
+								("severity", Telemetry.string(note.severity)),
+								("code", Telemetry.string(note.code)),
+								("trust_level", Telemetry.string(note.trust_level)),
+								("message", Telemetry.string(note.message)),
+							],
+						)
+					}
+					proof_steps_json = match result.proof_steps {
+						Ok(steps) => Telemetry.unsigned(steps)
+						Err(None) => "null"
+					}
+					core_json = match result.unsat_core {
+						Ok(items) => Telemetry.array(items.map(Telemetry.string))
+						Err(None) => "null"
+					}
+					dropped_json = match result.dropped_hypotheses {
+						Ok(items) => Telemetry.array(items.map(Telemetry.string))
+						Err(None) => "null"
+					}
 					Telemetry.row!(
 						7,
 						fields.concat([
 							("verdict", Telemetry.string(result.verdict)),
+							("certified", Telemetry.boolean(result.certified)),
+							("vacuous", Telemetry.boolean(result.vacuous)),
 							("conflicts", result.effort.conflicts.to_str()),
 							("decisions", result.effort.decisions.to_str()),
 							("propagations", result.effort.propagations.to_str()),
 							("restarts", result.effort.restarts.to_str()),
+							("proof_steps", proof_steps_json),
+							("unsat_core_json", core_json),
+							("dropped_hypotheses_json", dropped_json),
+							("diagnostic_json", result.diagnostic_json),
 						]),
 					)
-					report_blast!(index, compiled)
+					report_blast!(config.index, compiled)
 					var $solution_index = 0
 					for values in result.solutions {
-						report_solution!(index, $solution_index, compiled, values, variable_names, proposed)
+						report_solution!(config.index, $solution_index, compiled, values, config.variable_names, proposed)
 						$solution_index = $solution_index + 1
 					}
 					result.status
@@ -1132,55 +2588,476 @@ claim_problem! : List((Str, Str)), Solve.Problem => U8
 claim_problem! = |fields, problem| {
 	verdict = match problem {
 		Disagreement => "Disagreement"
+		InvalidProof(_) => "InvalidProof"
 		_ => "Problem"
 	}
-	Telemetry.row!(7, fields.concat([("verdict", Telemetry.string(verdict)), ("error_message", Telemetry.string(Str.inspect(problem)))]))
+	Telemetry.row!(
+		7,
+		fields.concat([
+			("verdict", Telemetry.string(verdict)),
+			("certified", "false"),
+			("vacuous", "false"),
+			("proof_steps", "null"),
+			("unsat_core_json", "null"),
+			("dropped_hypotheses_json", "null"),
+			("diagnostic_json", "null"),
+			("error_message", Telemetry.string(Str.inspect(problem))),
+		]),
+	)
 	3
 }
 
-ClaimAnswer : { verdict : Str, status : U8, effort : Engine.Effort, solutions : List(List(U64)) }
-
-claim_answer : Engine.Compiled, SuiteQuery, U64 -> Try(ClaimAnswer, Solve.Problem)
-claim_answer = |compiled, query, budget| match query {
-	Prove => {
-		(answer, effort) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
+evaluate_claim_plan : Engine.Compiled, [None, Terms(Term, Term)], ClaimRunConfig(v) -> Try(ClaimOutcome, Solve.Problem)
+evaluate_claim_plan = |compiled, given_terms, config| match config.query {
+	Prove => eval_prove(compiled, config.name, config.budget, config.certify, config.vacuity)
+	ProveWhen => match given_terms {
+		Terms(given_raw, concl_raw) => eval_prove_when(compiled, given_raw, concl_raw, config.name, config.budget, config.certify, config.check_necessity)
+		None => Err(Malformed)
+	}
+	Find(proposed) => {
+		exp = match config.expect_mode {
+			Expect(m) => m
+			None => Either
+		}
+		eval_find(compiled, config.name, proposed, [], config.budget, config.certify, exp, [])
+	}
+	Ask(proposed, assumed) => {
+		exp = match config.expect_mode {
+			Expect(m) => m
+			None => Either
+		}
+		eval_find(compiled, config.name, proposed, assumed, config.budget, config.certify, exp, config.extra_names)
+	}
+	Enumerate(limit) => {
+		result = Engine.many_within(compiled, Holding, limit, config.budget)?
 		Ok(
-			match answer {
-				Nothing => { verdict: "Proved", status: 0, effort, solutions: [] }
-				GaveUp(_) => { verdict: "GaveUp", status: 1, effort, solutions: [] }
-				Values(values) => {
-					verdict = match Term.holds(compiled.term, values) {
-						Ok(_) => "Refuted"
-						Err(_) => "Crashes"
-					}
-					{ verdict, status: 2, effort, solutions: [values] }
+			match result.stopped {
+				Finished => {
+					verdict: "Listed",
+					status: 0,
+					effort: result.spent,
+					solutions: result.found,
+					certified: Bool.False,
+					vacuous: Bool.False,
+					proof_steps: Err(None),
+					unsat_core: Err(None),
+					dropped_hypotheses: Err(None),
+					diagnostic_json: "null",
+					notes: [],
+				}
+				GaveUp(_) => {
+					verdict: "GaveUp",
+					status: 1,
+					effort: result.spent,
+					solutions: result.found,
+					certified: Bool.False,
+					vacuous: Bool.False,
+					proof_steps: Err(None),
+					unsat_core: Err(None),
+					dropped_hypotheses: Err(None),
+					diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Find)),
+					notes: [],
 				}
 			},
 		)
 	}
-	Find(proposed) => claim_find(compiled, proposed, [], budget)
-	Ask(proposed, assumed) => claim_find(compiled, proposed, assumed, budget)
-	Enumerate(limit) => {
-		result = Engine.many_within(compiled, Holding, limit, budget)?
-		Ok(
-			match result.stopped {
-				Finished => { verdict: "Listed", status: 0, effort: result.spent, solutions: result.found }
-				GaveUp(_) => { verdict: "GaveUp", status: 1, effort: result.spent, solutions: result.found }
-			},
-		)
+}
+
+eval_prove : Engine.Compiled, Str, U64, Bool, [Check, Ignore] -> Try(ClaimOutcome, Solve.Problem)
+eval_prove = |compiled, name, budget, certify, vacuity| {
+	(answer, effort, steps) = if certify {
+		Engine.check_certified(compiled, Failing, [], budget)?
+	} else {
+		(ans, eff) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
+		(ans, eff, 0)
+	}
+	match answer {
+		Values(values) => {
+			verdict = match Term.holds(compiled.term, values) {
+				Ok(_) => "Refuted"
+				Err(_) => "Crashes"
+			}
+			Ok({
+				verdict,
+				status: 2,
+				effort,
+				solutions: [values],
+				certified: Bool.False,
+				vacuous: Bool.False,
+				proof_steps: Err(None),
+				unsat_core: Err(None),
+				dropped_hypotheses: Err(None),
+				diagnostic_json: "null",
+				notes: [],
+			})
+		}
+		GaveUp(_) => Ok({
+			verdict: "GaveUp",
+			status: 1,
+			effort,
+			solutions: [],
+			certified: Bool.False,
+			vacuous: Bool.False,
+			proof_steps: Err(None),
+			unsat_core: Err(None),
+			dropped_hypotheses: Err(None),
+			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Prove)),
+			notes: [],
+		})
+		Nothing => {
+			proof_steps = if certify {
+				Ok(steps)
+			} else {
+				Err(None)
+			}
+			proved_outcome = |tot_eff, notes| {
+				verdict: "Proved",
+				status: 0,
+				effort: tot_eff,
+				solutions: [],
+				certified: certify,
+				vacuous: Bool.False,
+				proof_steps,
+				unsat_core: Err(None),
+				dropped_hypotheses: Err(None),
+				diagnostic_json: "null",
+				notes,
+			}
+			match vacuity {
+				Ignore => Ok(proved_outcome(effort, []))
+				Check => {
+					{ defs, premises } = unwrap_implies_premises(compiled.term)
+					if premises.is_empty() {
+						Ok(proved_outcome(effort, []))
+					} else if premises.any(|p| is_literal_false(p, defs, defs.len() + 1)) {
+						note = {
+							severity: "info",
+							code: "solve_disabled_by_truth_false",
+							trust_level: "full",
+							message: "Skipped vacuity check for '${name}' because an implication premise is literal False.",
+						}
+						Ok(proved_outcome(effort, [note]))
+					} else {
+						rem = remaining_conflict_budget(budget, effort)
+						if budget != Engine.no_limit and rem == 0 {
+							return Ok({
+								verdict: "GaveUp",
+								status: 1,
+								effort,
+								solutions: [],
+								certified: Bool.False,
+								vacuous: Bool.False,
+								proof_steps: Err(None),
+								unsat_core: Err(None),
+								dropped_hypotheses: Err(None),
+								diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Prove)),
+								notes: [],
+							})
+						}
+						premise_term = if defs.is_empty() {
+							All(premises)
+						} else {
+							Given(defs, All(premises))
+						}
+						compiled_pre = Engine.compile(compiled.decls, premise_term)?
+						(pre_ans, pre_eff) = Engine.fresh_detail(compiled_pre, Holding, [], [], rem)?
+						tot_eff = add_effort(effort, pre_eff)
+						match pre_ans {
+							Nothing => Ok({
+								verdict: "Vacuous",
+								status: 2,
+								effort: tot_eff,
+								solutions: [],
+								certified: Bool.False,
+								vacuous: Bool.True,
+								proof_steps: Err(None),
+								unsat_core: Err(None),
+								dropped_hypotheses: Err(None),
+								diagnostic_json: Telemetry.object([
+									("kind", Telemetry.string("vacuous")),
+									("summary", Telemetry.string("Implication premise in '${name}' is unsatisfiable.")),
+								]),
+								notes: [],
+							})
+							GaveUp(_) => Ok({
+								verdict: "GaveUp",
+								status: 1,
+								effort: tot_eff,
+								solutions: [],
+								certified: Bool.False,
+								vacuous: Bool.False,
+								proof_steps: Err(None),
+								unsat_core: Err(None),
+								dropped_hypotheses: Err(None),
+								diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Prove)),
+								notes: [],
+							})
+							Values(_) => Ok(proved_outcome(tot_eff, []))
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
-claim_find : Engine.Compiled, List(U64), List(U64), U64 -> Try(ClaimAnswer, Solve.Problem)
-claim_find = |compiled, proposed, assumed, budget| {
-	(answer, effort) = Engine.fresh_detail(compiled, Holding, proposed, assumed, budget)?
-	Ok(
-		match answer {
-			Nothing => { verdict: "None", status: 0, effort, solutions: [] }
-			GaveUp(_) => { verdict: "GaveUp", status: 1, effort, solutions: [] }
-			Values(values) => { verdict: "Found", status: 0, effort, solutions: [values] }
-		},
-	)
+eval_prove_when : Engine.Compiled, Term, Term, Str, U64, Bool, Bool -> Try(ClaimOutcome, Solve.Problem)
+eval_prove_when = |compiled_impl, given_raw, concl_raw, name, budget, certify, check_necessity| {
+	(answer, effort, steps) = if certify {
+		Engine.check_certified(compiled_impl, Failing, [], budget)?
+	} else {
+		(ans, eff) = Engine.fresh_detail(compiled_impl, Failing, [], [], budget)?
+		(ans, eff, 0)
+	}
+	match answer {
+		Values(values) => {
+			verdict = match Term.holds(compiled_impl.term, values) {
+				Ok(_) => "Refuted"
+				Err(_) => "Crashes"
+			}
+			Ok({
+				verdict,
+				status: 2,
+				effort,
+				solutions: [values],
+				certified: Bool.False,
+				vacuous: Bool.False,
+				proof_steps: Err(None),
+				unsat_core: Err(None),
+				dropped_hypotheses: Err(None),
+				diagnostic_json: "null",
+				notes: [],
+			})
+		}
+		GaveUp(_) => Ok({
+			verdict: "GaveUp",
+			status: 1,
+			effort,
+			solutions: [],
+			certified: Bool.False,
+			vacuous: Bool.False,
+			proof_steps: Err(None),
+			unsat_core: Err(None),
+			dropped_hypotheses: Err(None),
+			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled_impl, Prove)),
+			notes: [],
+		})
+		Nothing => {
+			rem = remaining_conflict_budget(budget, effort)
+			if budget != Engine.no_limit and rem == 0 {
+				return Ok({
+					verdict: "GaveUp",
+					status: 1,
+					effort,
+					solutions: [],
+					certified: Bool.False,
+					vacuous: Bool.False,
+					proof_steps: Err(None),
+					unsat_core: Err(None),
+					dropped_hypotheses: Err(None),
+					diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled_impl, Prove)),
+					notes: [],
+				})
+			}
+			compiled_given = Engine.compile(compiled_impl.decls, given_raw)?
+			(wit_ans, wit_eff) = Engine.fresh_detail(compiled_given, Holding, [], [], rem)?
+			tot_eff = add_effort(effort, wit_eff)
+			match wit_ans {
+				Nothing => Ok({
+					verdict: "Vacuous",
+					status: 2,
+					effort: tot_eff,
+					solutions: [],
+					certified: Bool.False,
+					vacuous: Bool.True,
+					proof_steps: Err(None),
+					unsat_core: Err(None),
+					dropped_hypotheses: Err(None),
+					diagnostic_json: Telemetry.object([
+						("kind", Telemetry.string("vacuous")),
+						("summary", Telemetry.string("Precondition `given` in '${name}' is unsatisfiable.")),
+					]),
+					notes: [],
+				})
+				GaveUp(_) => Ok({
+					verdict: "GaveUp",
+					status: 1,
+					effort: tot_eff,
+					solutions: [],
+					certified: Bool.False,
+					vacuous: Bool.False,
+					proof_steps: Err(None),
+					unsat_core: Err(None),
+					dropped_hypotheses: Err(None),
+					diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled_impl, Prove)),
+					notes: [],
+				})
+				Values(values) => {
+					if Term.holds(compiled_impl.term, values) != Ok(Bool.True) {
+						return Err(Disagreement)
+					}
+					var $notes = []
+					var $dropped = Err(None)
+					if check_necessity {
+						rem_nec = remaining_conflict_budget(budget, tot_eff)
+						if budget == Engine.no_limit or rem_nec > 0 {
+							compiled_concl = Engine.compile(compiled_impl.decls, concl_raw)?
+							(nec_ans, _) = Engine.fresh_detail(compiled_concl, Failing, [], [], rem_nec)?
+							match nec_ans {
+								Nothing => {
+									$notes = $notes.append({
+										severity: "warning",
+										code: "solve_redundant_given",
+										trust_level: "full",
+										message: "Premise in '${name}' may be redundant: claim holds even without given.",
+									})
+									$dropped = Ok(["given"])
+								}
+								_ => {}
+							}
+						}
+					}
+					Ok({
+						verdict: "Proved",
+						status: 0,
+						effort: tot_eff,
+						solutions: [values],
+						certified: certify,
+						vacuous: Bool.False,
+						proof_steps: if certify {
+							Ok(steps)
+						} else {
+							Err(None)
+						},
+						unsat_core: Err(None),
+						dropped_hypotheses: $dropped,
+						diagnostic_json: "null",
+						notes: $notes,
+					})
+				}
+			}
+		}
+	}
+}
+
+eval_find : Engine.Compiled, Str, List(U64), List(U64), U64, Bool, Solve.ExpectMode, List(Str) -> Try(ClaimOutcome, Solve.Problem)
+eval_find = |compiled, name, proposed, assumed, budget, certify, expect_mode, extra_names| {
+	(answer, effort, direct_certified, direct_steps) = if certify and assumed.is_empty() {
+		(ans, eff, steps) = Engine.check_certified(compiled, Holding, proposed, budget)?
+		(ans, eff, Bool.True, steps)
+	} else {
+		(ans, eff) = Engine.fresh_detail(compiled, Holding, proposed, assumed, budget)?
+		(ans, eff, Bool.False, 0)
+	}
+	match answer {
+		GaveUp(_) => Ok({
+			verdict: "GaveUp",
+			status: 1,
+			effort,
+			solutions: [],
+			certified: Bool.False,
+			vacuous: Bool.False,
+			proof_steps: Err(None),
+			unsat_core: Err(None),
+			dropped_hypotheses: Err(None),
+			diagnostic_json: gave_up_diagnostic_json(diagnose_compiled(compiled, Find)),
+			notes: [],
+		})
+		Values(values) => {
+			(status, diag) = match expect_mode {
+				Unsatisfiable => (
+					2,
+					Telemetry.object([
+						("kind", Telemetry.string("satisfiable_expected_unsat")),
+						("summary", Telemetry.string("Expected '${name}' to be unsatisfiable, but found a satisfying assignment.")),
+					]),
+				)
+				Satisfiable | Either => (0, "null")
+			}
+			Ok({
+				verdict: "Found",
+				status,
+				effort,
+				solutions: [values],
+				certified: Bool.False,
+				vacuous: Bool.False,
+				proof_steps: Err(None),
+				unsat_core: Err(None),
+				dropped_hypotheses: Err(None),
+				diagnostic_json: diag,
+				notes: [],
+			})
+		}
+		Nothing => {
+			var $notes = []
+			(status, diag) = match expect_mode {
+				Satisfiable => (
+					2,
+					Telemetry.object([
+						("kind", Telemetry.string("unsatisfiable_expected_sat")),
+						("summary", Telemetry.string("Expected '${name}' to be satisfiable, but no assignment satisfies all constraints.")),
+					]),
+				)
+				Unsatisfiable => (0, "null")
+				Either => {
+					$notes = $notes.append({
+						severity: "info",
+						code: "solve_unsat",
+						trust_level: "full",
+						message: "No assignment satisfies '${name}' within the declared variable bounds.",
+					})
+					(0, "null")
+				}
+			}
+			var $certified = Bool.False
+			var $proof_steps = Err(None)
+			if certify {
+				if direct_certified {
+					$certified = Bool.True
+					$proof_steps = Ok(direct_steps)
+				} else {
+					(replay_ans, _, replay_steps) = Engine.check_certified_assuming(compiled, Holding, proposed, assumed, budget)?
+					match replay_ans {
+						Nothing => {
+							$certified = Bool.True
+							$proof_steps = Ok(replay_steps)
+						}
+						Values(_) => return Err(Disagreement)
+						GaveUp(_) => {
+							$notes = $notes.append({
+								severity: "caveat",
+								code: "solve_certify_budget_exceeded",
+								trust_level: "caveat",
+								message: "DRUP certification replay for '${name}' exceeded conflict budget (${budget.to_str()}); UNSAT verdict is uncertified.",
+							})
+						}
+					}
+				}
+			}
+			unsat_core = if assumed.is_empty() {
+				Err(None)
+			} else {
+				sess0 = Engine.start_session(compiled, Holding, extra_names)?
+				match extract_session_core(sess0, assumed, U64.min(budget, 50_000)) {
+					Ok(SessionCore(indices)) => Ok(extra_labels(extra_names, indices))
+					_ => Err(None)
+				}
+			}
+			Ok({
+				verdict: "None",
+				status,
+				effort,
+				solutions: [],
+				certified: $certified,
+				vacuous: Bool.False,
+				proof_steps: $proof_steps,
+				unsat_core,
+				dropped_hypotheses: Err(None),
+				diagnostic_json: diag,
+				notes: $notes,
+			})
+		}
+	}
 }
 
 report_blast! : U64, Engine.Compiled => {}
@@ -1323,3 +3200,98 @@ expect Solve.prove(
 		v.lo.lte(v.hi).implies(Solve.all([v.lo.lte(mid), mid.lte(v.hi)]))
 	},
 ) == Ok(Proved)
+
+# Auto-`Implies` vacuity check unwraps `Given` (`.shared()`), catches non-literal
+# vacuous premises, respects `Ignore`, and skips literal `Truth(Bool.False)` with note.
+expect {
+	decls = [{ sort: Number(8), lo: 0, hi: 255 }]
+	x = Var(0, 8)
+	s = Term.shared(Arith(PlusWrap, x, Const(1, 8)))
+	vac_shared = Given([s], Implies(Compare(Lt, s, Const(5, 8)), Implies(Compare(Lt, Const(10, 8), s), Truth(Bool.False))))
+	vac_plain = Implies(All([Compare(Lt, x, Const(5, 8)), Compare(Lt, Const(10, 8), x)]), Truth(Bool.False))
+	toggle_false = Given([s], Implies(Compare(Lt, Const(0, 8), s), Implies(Truth(Bool.False), Compare(Eq, x, Const(99, 8)))))
+	ok_shared = match Engine.compile_report(decls, vac_shared, []) {
+		Ok(c) => eval_prove(c, "vac-shared", 10_000, Bool.False, Check)
+		Err(e) => Err(e)
+	}
+	ok_ignored = match Engine.compile_report(decls, vac_plain, []) {
+		Ok(c) => eval_prove(c, "vac-ignored", 10_000, Bool.False, Ignore)
+		Err(e) => Err(e)
+	}
+	ok_toggle = match Engine.compile_report(decls, toggle_false, []) {
+		Ok(c) => eval_prove(c, "toggle", 10_000, Bool.False, Check)
+		Err(e) => Err(e)
+	}
+	match (ok_shared, ok_ignored, ok_toggle) {
+		(Ok(r1), Ok(r2), Ok(r3)) =>
+			r1.verdict == "Vacuous" and r1.vacuous and r1.status == 2
+				and r2.verdict == "Proved" and !r2.vacuous and r2.status == 0
+				and r3.verdict == "Proved" and !r3.vacuous and r3.status == 0 and r3.notes.map(|n| n.code) == ["solve_disabled_by_truth_false"]
+		_ => Bool.False
+	}
+}
+
+# `eval_prove_when`: certified Proved records non-vacuity witness and proof_steps;
+# `check_necessity: True` emits `solve_redundant_given` when `given` is not needed.
+expect {
+	decls = [{ sort: Number(8), lo: 0, hi: 255 }]
+	x = Var(0, 8)
+	given_t = Compare(Lt, x, Const(10, 8))
+	concl_t = Compare(Eq, Arith(PlusWrap, x, Const(1, 8)), Arith(PlusWrap, Const(1, 8), x))
+	impl_t = Implies(given_t, concl_t)
+	match Engine.compile_report(decls, impl_t, []) {
+		Ok(c) => match eval_prove_when(c, given_t, concl_t, "pw-cert", 10_000, Bool.True, Bool.True) {
+			Ok(r) =>
+				r.verdict == "Proved"
+					and r.status == 0
+					and r.certified
+					and !r.vacuous
+					and r.solutions.len() == 1
+					and (r.proof_steps.map_ok(|s| s > 0) ?? Bool.False)
+					and r.notes.map(|n| n.code) == ["solve_redundant_given"]
+			Err(_) => Bool.False
+		}
+		Err(_) => Bool.False
+	}
+}
+
+# `eval_find` handles `expect_mode` (`Satisfiable`, `Unsatisfiable`, `Either`),
+# QuickXplain `unsat_core`, DRUP `certify`, and `GaveUp` `diagnostic_json`.
+expect {
+	decls = [{ sort: Number(8), lo: 0, hi: 255 }]
+	x = Var(0, 8)
+	base = Compare(Lt, x, Const(100, 8))
+	e0 = Compare(Eq, x, Const(5, 8))
+	e1 = Compare(Lt, Const(10, 8), x)
+	e2 = Compare(Lt, x, Const(50, 8))
+	match Engine.compile_report(decls, base, [e0, e1, e2]) {
+		Ok(c) => {
+			sat_fail = eval_find(c, "exp-unsat", [], [0], 10_000, Bool.False, Unsatisfiable, ["x==5", "x>10", "x<50"])
+			unsat_fail = eval_find(c, "exp-sat", [], [0, 1, 2], 10_000, Bool.True, Satisfiable, ["x==5", "x>10", "x<50"])
+			either_ok = eval_find(c, "exp-either", [], [0, 1, 2], 10_000, Bool.True, Either, ["x==5", "x>10", "x<50"])
+			match (sat_fail, unsat_fail, either_ok) {
+				(Ok(r1), Ok(r2), Ok(r3)) =>
+					r1.verdict == "Found" and r1.status == 2
+						and r2.verdict == "None" and r2.status == 2 and r2.certified and r2.unsat_core == Ok(["x==5", "x>10"])
+						and r3.verdict == "None" and r3.status == 0 and r3.certified and r3.notes.map(|n| n.code) == ["solve_unsat"]
+				_ => Bool.False
+			}
+		}
+		Err(_) => Bool.False
+	}
+}
+
+expect {
+	# `GaveUp` in `eval_find` populates `diagnostic_json` with structured diagnosis.
+	decls = [{ sort: Number(6), lo: 0, hi: 63 }, { sort: Number(6), lo: 0, hi: 63 }]
+	a = Var(0, 6)
+	b = Var(1, 6)
+	hard = Not(Compare(Eq, Arith(TimesWrap, a, b), Arith(TimesWrap, b, a)))
+	match Engine.compile_report(decls, hard, []) {
+		Ok(c) => match eval_find(c, "gave-up-diag", [], [], 10, Bool.False, Either, []) {
+			Ok(r) => r.verdict == "GaveUp" and r.status == 1 and Str.contains(r.diagnostic_json, "nonlinear_arithmetic")
+			Err(_) => Bool.False
+		}
+		Err(_) => Bool.False
+	}
+}

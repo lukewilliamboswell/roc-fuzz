@@ -322,6 +322,141 @@ Blast := [].{
 			Ok((out, defined)) => Ok((net, out, defined))
 			Err(_) => Err(Malformed)
 		}
+		Select(items, idx) => if items.is_empty() {
+			Err(Malformed)
+		} else {
+			(net1, idx_wires, idx_def) = word(net, scope, idx)?
+			(net2, item_pairs, _) = uniform_words(net1, scope, items)?
+			(net3, in_b) = Circuit.in_bounds(net2, idx_wires, items.len())
+			(net4, picked_word, picked_def) = Circuit.mux_table(net3, idx_wires, item_pairs)
+			(net5, d1) = Circuit.and_gate(net4, in_b, picked_def)
+			(net6, defined) = Circuit.and_gate(net5, idx_def, d1)
+			Ok((net6, Word(picked_word), defined))
+		}
+		SelectOr(items, idx, fallback) => {
+			(net1, idx_wires, idx_def) = word(net, scope, idx)?
+			(net2, fb_wires, fb_def) = word(net1, scope, fallback)?
+			if items.is_empty() {
+				(net3, defined) = Circuit.and_gate(net2, idx_def, fb_def)
+				Ok((net3, Word(fb_wires), defined))
+			} else {
+				(net3, item_pairs, item_width) = uniform_words(net2, scope, items)?
+				fb_width = fb_wires.len().to_u8_wrap()
+				if item_width != fb_width {
+					Err(WidthMismatch({ left: item_width, right: fb_width }))
+				} else {
+					(net4, in_b) = Circuit.in_bounds(net3, idx_wires, items.len())
+					(net5, picked_word, picked_def) = Circuit.mux_table(net4, idx_wires, item_pairs)
+					(net6, out_word) = Circuit.choose(net5, in_b, picked_word, fb_wires)
+					(net7, branch_def) = Circuit.mux(net6, in_b, picked_def, fb_def)
+					(net8, defined) = Circuit.and_gate(net7, idx_def, branch_def)
+					Ok((net8, Word(out_word), defined))
+				}
+			}
+		}
+		Update(items, idx, val, slot) => if items.is_empty() or slot >= items.len() {
+			Err(Malformed)
+		} else {
+			(net1, idx_wires, idx_def) = word(net, scope, idx)?
+			(net2, val_wires, val_def) = word(net1, scope, val)?
+			item_term = items.get(slot) ?? Lit(0)
+			(net3, item_wires, item_def) = word(net2, scope, item_term)?
+			if item_wires.len() != val_wires.len() {
+				Err(WidthMismatch({ left: item_wires.len().to_u8_wrap(), right: val_wires.len().to_u8_wrap() }))
+			} else {
+				(net4, in_b) = Circuit.in_bounds(net3, idx_wires, items.len())
+				(net5, eq_slot) = if idx_wires.len() < 64 and slot >= (1.U64).shl_wrap(idx_wires.len().to_u8_wrap()) {
+					(net4, Circuit.no)
+				} else if items.len() == 1 {
+					(net4, in_b)
+				} else {
+					k = U64.min(idx_wires.len(), Circuit.bits_needed(items.len() - 1))
+					(net_eq, low_eq) = Circuit.equal(net4, idx_wires.take_first(k), Circuit.constant(slot, k))
+					Circuit.and_gate(net_eq, in_b, low_eq)
+				}
+				(net6, out_wires) = Circuit.choose(net5, eq_slot, val_wires, item_wires)
+				(net7, val_ok) = Circuit.or_gate(net6, -in_b, val_def)
+				(net8, slot_ok) = Circuit.or_gate(net7, eq_slot, item_def)
+				(net9, defined) = Circuit.and_all(net8, [idx_def, val_ok, slot_ok])
+				Ok((net9, Word(out_wires), defined))
+			}
+		}
+		ShiftBy(dir, a, count) => {
+			(net1, xs, x_def) = word(net, scope, a)?
+			(net2, cs, c_def) = word(net1, scope, count)?
+			(net3, out) = Circuit.shift_by(net2, xs, dir, cs)
+			(net4, defined) = Circuit.and_gate(net3, x_def, c_def)
+			Ok((net4, Word(out), defined))
+		}
+		Bits(a, lo, hi) => if lo >= hi {
+			Err(BadWidth(0))
+		} else {
+			(net1, xs, defined) = word(net, scope, a)?
+			if hi.to_u64() > xs.len() {
+				Err(BadWidth(hi))
+			} else {
+				Ok((net1, Word(xs.drop_first(lo.to_u64()).take_first((hi - lo).to_u64())), defined))
+			}
+		}
+		Concat(hi, lo) => {
+			(net1, hi_wires, hi_def) = word(net, scope, hi)?
+			(net2, lo_wires, lo_def) = word(net1, scope, lo)?
+			total = hi_wires.len() + lo_wires.len()
+			if total > 64 {
+				Err(BadWidth(total.to_u8_wrap()))
+			} else {
+				(net3, both) = Circuit.and_gate(net2, hi_def, lo_def)
+				Ok((net3, Word(lo_wires.concat(hi_wires)), both))
+			}
+		}
+		BitCount(op, a) => {
+			(net1, xs, defined) = word(net, scope, a)?
+			(net2, out) = match op {
+				Clz => Circuit.clz(net1, xs)
+				Ctz => Circuit.ctz(net1, xs)
+				Popcount => Circuit.popcount(net1, xs)
+			}
+			Ok((net2, Word(out), defined))
+		}
+		SignedDiv(op, a, b) => {
+			(net1, xs, ys, both) = words(net, scope, a, b)?
+			(net2, q, r, valid) = Circuit.divide_signed(net1, xs, ys)
+			(net3, defined) = Circuit.and_gate(net2, both, valid)
+			out = match op {
+				Div => q
+				Rem => r
+			}
+			Ok((net3, Word(out), defined))
+		}
+	}
+
+	## Expose the SAT literal for a `Flag(id)` variable from blasted `inputs`.
+	flag_wire : List(List(I32)), U64 -> Try(I32, Term.Fault)
+	flag_wire = |inputs, id| match inputs.get(id) {
+		Ok([wire]) => Ok(wire)
+		Ok(_) => Err(Malformed)
+		Err(_) => Err(Unbound(id))
+	}
+
+	uniform_words : Circuit.Net, Scope, List(Term) -> Try((Circuit.Net, List((Circuit.Word, I32)), U8), Term.Fault)
+	uniform_words = |net, scope, items| {
+		var $net = net
+		var $out = List.with_capacity(items.len())
+		var $has_width = Bool.False
+		var $width = 0.U8
+		for item in items {
+			(next, wires, defined) = word($net, scope, item)?
+			$net = next
+			w = wires.len().to_u8_wrap()
+			if !$has_width {
+				$has_width = Bool.True
+				$width = w
+			} else if w != $width {
+				return Err(WidthMismatch({ left: $width, right: w }))
+			}
+			$out = $out.append((wires, defined))
+		}
+		Ok(($net, $out, $width))
 	}
 
 	## The wrapped result of a signed operation, and whether the true result
@@ -385,4 +520,43 @@ Blast := [].{
 		}
 		Ok(($net, $values, $defineds))
 	}
+}
+
+# Zero-clause `Bits` and `Concat`.
+expect {
+	net0 = Circuit.new({})
+	(net1, x) = Circuit.input(net0, 8)
+	(net2, y) = Circuit.input(net1, 16)
+	before = net2.count
+	slice = Blast.blast(net2, { inputs: [x, y], frame: [] }, Bits(Var(1, 16), 4, 12))
+	joined = Blast.blast(net2, { inputs: [x, y], frame: [] }, Concat(Var(0, 8), Var(1, 16)))
+	match (slice, joined) {
+		(Ok((ns, Word(sw), ds)), Ok((nj, Word(jw), dj))) =>
+			ns.count == before and sw == y.drop_first(4).take_first(8) and ds == Circuit.yes
+				and nj.count == before and jw == y.concat(x) and dj == Circuit.yes
+		_ => Bool.False
+	}
+}
+
+# Narrow index `uint(2)` on a 4-element table is unconditionally in bounds,
+# and unselected crashing elements do not fault.
+expect {
+	net0 = Circuit.new({})
+	(net1, idx2) = Circuit.input(net0, 2)
+	crash_div = Arith(Div, Const(1, 8), Const(0, 8))
+	sel_ok = Blast.blast(net1, { inputs: [idx2], frame: [] }, Select([Const(10, 8), Const(20, 8), Const(30, 8), Const(40, 8)], Var(0, 2)))
+	sel_const = Blast.blast(net1, { inputs: [idx2], frame: [] }, Select([Const(10, 8), crash_div], Const(0, 2)))
+	sel_oob = Blast.blast(net1, { inputs: [idx2], frame: [] }, Select([Const(10, 8), Const(20, 8)], Const(2, 2)))
+	match (sel_ok, sel_const, sel_oob) {
+		(Ok((_, _, def_ok)), Ok((_, Word(w_c), def_c)), Ok((_, _, def_oob))) =>
+			def_ok == Circuit.yes and Circuit.known(w_c) == Ok(10) and def_c == Circuit.yes and def_oob == Circuit.no
+		_ => Bool.False
+	}
+}
+
+# `flag_wire` returns the exact wire of a `Flag` input.
+expect {
+	net0 = Circuit.new({})
+	(_net1, f) = Circuit.fresh(net0)
+	Blast.flag_wire([[f]], 0) == Ok(f) and Blast.flag_wire([[f]], 1) == Err(Unbound(1))
 }

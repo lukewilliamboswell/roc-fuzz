@@ -24,10 +24,36 @@ const max_json_len = 32 * 1024 * 1024;
 const max_breadcrumb_len = 64 * 1024;
 const model_histogram_bins = 64 + 18 * 8;
 
-pub const Example = struct { name: []const u8, revision: []const u8, bytes: []const u8 };
+pub const Example = struct { name: []const u8, revision: []const u8, bytes: []const u8, shown_sha256: []const u8 = "" };
 pub const Capture = enum { normal, detailed };
+pub const RejectReason = enum(u8) {
+    none = 0,
+    decode_malformed = 1,
+    property_reject = 2,
+    decode_budget = 3,
+    decode_version = 4,
+
+    pub fn fromStatus(status: u8) RejectReason {
+        return switch (status) {
+            0 => .none,
+            1 => .decode_malformed,
+            2 => .property_reject,
+            3 => .decode_budget,
+            4 => .decode_version,
+            else => .property_reject,
+        };
+    }
+
+    pub fn isDecodeFailure(self: RejectReason) bool {
+        return switch (self) {
+            .decode_malformed, .decode_budget, .decode_version => true,
+            .none, .property_reject => false,
+        };
+    }
+};
 pub const WorkerResult = struct {
     accepted: bool,
+    reject_reason: RejectReason = .none,
     metric_valid: bool,
     trace_rules_passed: bool,
     capture_complete: bool,
@@ -44,12 +70,14 @@ pub const Adapter = struct {
     run_one: *const fn (Allocator, []const u8, Capture) anyerror!WorkerResult,
     show: *const fn (Allocator, []const u8) anyerror![]const u8,
     original_snapshot: ?*const fn (Allocator, []align(64) const u8) anyerror![]const u8 = null,
+    paired_target: ?*const fn (Allocator) anyerror![]const u8 = null,
 };
 
 const WorkerWire = struct {
     format: []const u8,
     metric_version: []const u8,
     accepted: bool,
+    reject_reason: RejectReason = .none,
     metric_valid: bool,
     trace_rules_passed: bool,
     capture_complete: bool,
@@ -104,7 +132,55 @@ pub const Health = extern struct {
     /// The exploration worker's goal tally, indexed like the inventory.
     goal_count: u64 = 0,
     goals: [max_goals]GoalRecord = @splat(.{}),
+    /// Per-rule `Outside` rejection counters for `Model.step_target` (rule indices 0..63).
+    model_outside_rules: [64]u64 = @splat(0),
+    /// Unmatched `Star.mark!` / region names observed during exploration, for goal typo checks.
+    unmatched_mark_count: u64 = 0,
+    unmatched_mark_lengths: [64]u8 = @splat(0),
+    unmatched_marks: [64][max_goal_name_bytes]u8 = undefined,
 };
+
+pub const ModelSnapshot = struct {
+    phase: u8,
+    depth: u32,
+    state: []const u8,
+    event: []const u8,
+    trace: []const u8,
+
+    pub fn phaseName(self: ModelSnapshot) []const u8 {
+        return switch (self.phase) {
+            0 => "init",
+            1 => "enabled",
+            2 => "step",
+            3 => "rule",
+            4 => "walk_step",
+            else => "unknown",
+        };
+    }
+};
+
+/// Parse a binary `"MSNP"` pre-step crash snapshot written via `suite_wire` /
+/// in-process tag 28 into the `Health` breadcrumb region.
+pub fn parseModelSnapshot(bytes: []const u8) ?ModelSnapshot {
+    if (bytes.len < 21 or !std.mem.eql(u8, bytes[0..4], "MSNP")) return null;
+    const phase = bytes[4];
+    const depth = std.mem.readInt(u32, bytes[5..9], .little);
+    const state_len = std.mem.readInt(u32, bytes[9..13], .little);
+    const event_len = std.mem.readInt(u32, bytes[13..17], .little);
+    const trace_len = std.mem.readInt(u32, bytes[17..21], .little);
+    const total = @as(u64, 21) + state_len + event_len + trace_len;
+    if (total > bytes.len) return null;
+    const state_end = 21 + @as(usize, state_len);
+    const event_end = state_end + @as(usize, event_len);
+    const trace_end = event_end + @as(usize, trace_len);
+    return .{
+        .phase = phase,
+        .depth = depth,
+        .state = bytes[21..state_end],
+        .event = bytes[state_end..event_end],
+        .trace = bytes[event_end..trace_end],
+    };
+}
 
 /// What one exploration process knows about one goal. `inputs` is written
 /// last, so a record a killed writer left half made reads as not reached.
@@ -120,6 +196,32 @@ var worker_regions: ?*fuzz_regions.Reservoir = null;
 var region_prng = std.Random.DefaultPrng.init(0xb4e3_72c9_da62_80f6);
 var worker_leaks = true;
 var goal_directory: ?[]const u8 = null;
+var unmatched_cache: [64][max_goal_name_bytes]u8 = undefined;
+var unmatched_cache_lens: [64]u8 = @splat(0);
+var unmatched_cache_count: usize = 0;
+
+/// Record an unmatched `Star.mark!` / region name into shared `Health` once per
+/// distinct label per worker, so goal typo diagnostics incur zero hot-loop cost
+/// for repeats.
+pub fn healthUnmatchedMark(label: []const u8) void {
+    const health = worker_health orelse return;
+    if (label.len == 0 or label.len > max_goal_name_bytes) return;
+    if (unmatched_cache_count >= 64) return;
+    for (0..unmatched_cache_count) |i| {
+        if (unmatched_cache_lens[i] == label.len and std.mem.eql(u8, unmatched_cache[i][0..unmatched_cache_lens[i]], label)) return;
+    }
+    const idx = unmatched_cache_count;
+    @memcpy(unmatched_cache[idx][0..label.len], label);
+    unmatched_cache_lens[idx] = @intCast(label.len);
+    unmatched_cache_count = idx + 1;
+    const shared_count = @atomicLoad(u64, &health.unmatched_mark_count, .acquire);
+    if (shared_count < 64) {
+        const slot: usize = @intCast(shared_count);
+        @memcpy(health.unmatched_marks[slot][0..label.len], label);
+        health.unmatched_mark_lengths[slot] = @intCast(label.len);
+        @atomicStore(u64, &health.unmatched_mark_count, shared_count + 1, .release);
+    }
+}
 
 /// Where the exploration worker keeps the first input that reaches each goal.
 pub fn setGoalDirectory(path: []const u8) void {
@@ -522,15 +624,20 @@ pub fn replaceEntry(allocator: Allocator, prior: ?Baseline, target: []const u8, 
 
 const HealthMode = enum { attach, ordinary, with_regions };
 const ExplorationHealth = extern struct { health: Health, regions: fuzz_regions.Reservoir };
-const HealthMapping = struct {
+pub const HealthMapping = struct {
     health: *Health,
     regions: ?*fuzz_regions.Reservoir,
 
-    fn unmap(self: HealthMapping) void {
+    pub fn unmap(self: HealthMapping) void {
         const size: usize = if (self.regions != null) @sizeOf(ExplorationHealth) else @sizeOf(Health);
         _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
     }
 };
+
+/// Create and map a shared `Health` file owned by the supervisor process.
+pub fn createHealth(allocator: Allocator, path: []const u8) !HealthMapping {
+    return mapHealth(allocator, path, .ordinary);
+}
 
 fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMapping {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
@@ -618,7 +725,7 @@ pub fn healthFinish(accepted: bool) void {
 
 pub fn healthFinishStatus(status: u8) void {
     const health = worker_health orelse return;
-    if (status == 1) _ = @atomicRmw(u64, &health.decode_rejected, .Add, 1, .monotonic);
+    if (RejectReason.fromStatus(status).isDecodeFailure()) _ = @atomicRmw(u64, &health.decode_rejected, .Add, 1, .monotonic);
     _ = @atomicRmw(u64, if (status == 0) &health.accepted else &health.rejected, .Add, 1, .release);
 }
 
@@ -633,7 +740,10 @@ pub fn healthModel(tag: u8, steps: u32) void {
     };
     health.model_mode = mode;
     if (tag == 27) {
-        health.model_outside += 1;
+        _ = @atomicRmw(u64, &health.model_outside, .Add, 1, .monotonic);
+        if (steps < health.model_outside_rules.len) {
+            _ = @atomicRmw(u64, &health.model_outside_rules[steps], .Add, 1, .monotonic);
+        }
         return;
     }
     health.model_max_steps = @max(health.model_max_steps, steps);
@@ -738,6 +848,7 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
         const markers = .{
             .{ "[roc-star invalid observation]", "invalid_observation" },
             .{ "[roc-star observation failure]", "invalid_observation" },
+            .{ "[roc-star trace violation]", "trace_violation" },
             .{ "[roc-star budget exceeded]", "performance_budget" },
             .{ "[roc crashed]", "roc_crash" },
             .{ "[roc expect failed]", "assertion" },
@@ -793,6 +904,8 @@ pub fn setTargetArgument(argument: []const u8) void {
     target_argument = argument;
 }
 
+extern "c" var environ: [*:null]const ?[*:0]const u8;
+
 fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64) !ChildResult {
     return runChildObserved(allocator, argv, log_path, deadline_ms, null);
 }
@@ -810,6 +923,10 @@ const CoverageProgress = struct {
     len: usize = 0,
     cov_edges: ?u64 = null,
     cov_features: ?u64 = null,
+    prev_edges: ?u64 = null,
+    prev_features: ?u64 = null,
+    last_new_edge_ms: ?u64 = null,
+    elapsed_ms: u64 = 0,
     corpus_units: ?u64 = null,
     corpus_bytes: ?u64 = null,
     exec_per_sec: ?u64 = null,
@@ -818,9 +935,9 @@ const CoverageProgress = struct {
     tick_index: u64 = 0,
 
     fn emit(self: *CoverageProgress, fd: c_int, elapsed_ms: u64, final: bool) void {
-        if (!suite_wire.active()) return;
         if (!final and self.last_tick != null and elapsed_ms - self.last_tick.? < 1000) return;
         self.last_tick = elapsed_ms;
+        self.elapsed_ms = elapsed_ms;
         var chunk: [4096]u8 = undefined;
         // Read at most 64 KiB at each tick, leaving long logs for later ticks.
         for (0..16) |_| {
@@ -837,6 +954,12 @@ const CoverageProgress = struct {
                 }
             }
         }
+        const edges_grew = if (self.cov_edges) |edges| (self.prev_edges == null and edges > 0) or (self.prev_edges != null and edges > self.prev_edges.?) else false;
+        const features_grew = if (self.cov_features) |ft| (self.prev_features == null and ft > 0) or (self.prev_features != null and ft > self.prev_features.?) else false;
+        if (edges_grew or features_grew) self.last_new_edge_ms = elapsed_ms;
+        if (self.cov_edges != null) self.prev_edges = self.cov_edges;
+        if (self.cov_features != null) self.prev_features = self.cov_features;
+        if (!suite_wire.active()) return;
         const rejected = @atomicLoad(u64, &self.health.rejected, .acquire);
         const decode_rejected = @min(rejected, @atomicLoad(u64, &self.health.decode_rejected, .acquire));
         var reached: u64 = 0;
@@ -917,7 +1040,23 @@ const CoverageProgress = struct {
     }
 };
 
+fn childEnviron(allocator: Allocator, key: []const u8, value: []const u8) !std.process.Environ.Map {
+    var map = std.process.Environ.Map.init(allocator);
+    var i: usize = 0;
+    while (environ[i]) |entry| : (i += 1) {
+        const kv = std.mem.span(entry);
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        try map.put(kv[0..eq], kv[eq + 1 ..]);
+    }
+    try map.put(key, value);
+    return map;
+}
+
 fn runChildObserved(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64, progress: ?*CoverageProgress) !ChildResult {
+    return runChildObservedEnv(allocator, argv, log_path, deadline_ms, progress, null);
+}
+
+fn runChildObservedEnv(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64, progress: ?*CoverageProgress, environ_map: ?*const std.process.Environ.Map) !ChildResult {
     const log_z = try allocator.dupeSentinel(u8, log_path, 0);
     defer allocator.free(log_z);
     const log = std.c.fopen(log_z.ptr, "a+b") orelse return error.CannotCreateLog;
@@ -933,7 +1072,14 @@ fn runChildObserved(allocator: Allocator, argv: []const []const u8, log_path: []
     }
     const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
     const enclosed_by_suite = suite_wire.active();
-    var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = if (enclosed_by_suite) null else 0 });
+    var child = try std.process.spawn(io(), .{
+        .argv = child_argv,
+        .stdin = .ignore,
+        .stdout = .{ .file = output },
+        .stderr = .{ .file = output },
+        .environ_map = environ_map,
+        .pgid = if (enclosed_by_suite) null else 0,
+    });
     const process_group = child.id.?;
     defer {
         if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
@@ -1114,6 +1260,161 @@ const Report = struct {
     configuration: Configuration = .{},
     goals: GoalsReport = .{},
 };
+
+const ShownMismatch = struct {
+    example: []const u8 = "",
+    expected_sha256: []const u8,
+    actual_sha256: []const u8,
+    shown_text: ?[]const u8 = null,
+    show_failed: bool = false,
+};
+
+const ExampleDiagnostics = struct {
+    reject_reason: RejectReason = .none,
+    shown_mismatch: ?ShownMismatch = null,
+    walk_snapshot: ?ModelSnapshot = null,
+    raw_breadcrumbs: ?[]const u8 = null,
+};
+
+const ExplorationDiagnostics = struct {
+    decode_rejected: u64 = 0,
+    property_rejected: u64 = 0,
+    model_mode: u64 = 0,
+    model_outside: u64 = 0,
+    model_outside_rules: [64]u64 = @splat(0),
+    last_new_edge_ms: ?u64 = null,
+    elapsed_ms: u64 = 0,
+    unmatched_marks: []const []const u8 = &.{},
+    walk_snapshot: ?ModelSnapshot = null,
+    raw_breadcrumbs: ?[]const u8 = null,
+};
+
+const ReportDiagnostics = struct {
+    examples: []const ExampleDiagnostics = &.{},
+    exploration: ExplorationDiagnostics = .{},
+};
+
+fn levenshtein(a: []const u8, b: []const u8) usize {
+    if (a.len == 0) return b.len;
+    if (b.len == 0) return a.len;
+    if (a.len > max_goal_name_bytes or b.len > max_goal_name_bytes) return @max(a.len, b.len);
+    var row: [max_goal_name_bytes + 1]usize = undefined;
+    for (0..b.len + 1) |j| row[j] = j;
+    for (a, 0..) |ac, i| {
+        var prev_diag = row[0];
+        row[0] = i + 1;
+        for (b, 0..) |bc, j| {
+            const old = row[j + 1];
+            const cost: usize = if (std.ascii.toLower(ac) == std.ascii.toLower(bc)) 0 else 1;
+            row[j + 1] = @min(@min(row[j + 1] + 1, row[j] + 1), prev_diag + cost);
+            prev_diag = old;
+        }
+    }
+    return row[b.len];
+}
+
+const TypoSuggestion = struct { candidate: []const u8, distance: usize };
+
+fn suggestGoalTypo(goal: []const u8, candidates: []const []const u8) ?TypoSuggestion {
+    if (goal.len == 0 or candidates.len == 0) return null;
+    const max_dist: usize = @min(3, @max(@as(usize, 1), goal.len / 3 + 1));
+    var best: ?TypoSuggestion = null;
+    for (candidates) |candidate| {
+        if (candidate.len == 0 or std.mem.eql(u8, goal, candidate)) continue;
+        const d = levenshtein(goal, candidate);
+        if (d <= max_dist and d < goal.len) {
+            if (best == null or d < best.?.distance) best = .{ .candidate = candidate, .distance = d };
+        }
+    }
+    return best;
+}
+
+fn appendUniqueCandidate(allocator: Allocator, list: *std.ArrayList([]const u8), name: []const u8) void {
+    if (name.len == 0 or std.mem.eql(u8, name, "$property")) return;
+    for (list.items) |existing| if (std.mem.eql(u8, existing, name)) return;
+    list.append(allocator, name) catch {};
+}
+
+fn collectCandidatesFromTraceValue(allocator: Allocator, value: std.json.Value, list: *std.ArrayList([]const u8)) void {
+    if (value != .object) return;
+    if (value.object.get("events")) |events| if (events == .array) {
+        for (events.array.items) |ev| if (ev == .object) {
+            if (ev.object.get("name")) |n| if (n == .string) appendUniqueCandidate(allocator, list, n.string);
+        };
+    };
+    if (value.object.get("regions")) |regions| if (regions == .array) {
+        for (regions.array.items) |reg| if (reg == .object) {
+            if (reg.object.get("name")) |n| if (n == .string) appendUniqueCandidate(allocator, list, n.string);
+        };
+    };
+}
+
+fn collectGoalCandidates(allocator: Allocator, report: Report, diag: ReportDiagnostics) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    for (diag.exploration.unmatched_marks) |mark| appendUniqueCandidate(allocator, &list, mark);
+    for (report.examples) |ex| {
+        if (ex.observations) |obs| if (obs == .array) {
+            for (obs.array.items) |reg| if (reg == .object) {
+                if (reg.object.get("name")) |n| if (n == .string) appendUniqueCandidate(allocator, &list, n.string);
+            };
+        };
+        if (ex.diagnostics) |d| collectCandidatesFromTraceValue(allocator, d, &list);
+    }
+    if (report.exploration.original_trace) |trace_path| {
+        if (readFile(allocator, trace_path, max_json_len)) |bytes| {
+            if (std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{ .allocate = .alloc_always })) |val| {
+                collectCandidatesFromTraceValue(allocator, val, &list);
+            } else |_| {}
+        } else |_| {}
+    }
+    return list.items;
+}
+
+fn checkShownDrift(allocator: Allocator, executable: []const u8, example: Example, input_path: []const u8, report_dir: []const u8, index: usize, log_path: []const u8, timeout_ms: u64) ?ShownMismatch {
+    if (example.shown_sha256.len == 0) return null;
+    const shown_path = std.fmt.allocPrint(allocator, "{s}/example-{d}-shown.txt", .{ report_dir, index }) catch return null;
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, shown_path, "show" };
+    const result = runChild(allocator, &argv, log_path, timeout_ms) catch {
+        return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
+    };
+    if (!result.passed()) {
+        return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
+    }
+    const shown = readFile(allocator, shown_path, max_json_len) catch {
+        return .{ .example = example.name, .expected_sha256 = example.shown_sha256, .actual_sha256 = "", .show_failed = true };
+    };
+    const actual_sha = hash(allocator, shown) catch return null;
+    if (std.ascii.eqlIgnoreCase(actual_sha, example.shown_sha256)) return null;
+    return .{
+        .example = example.name,
+        .expected_sha256 = example.shown_sha256,
+        .actual_sha256 = actual_sha,
+        .shown_text = shown,
+    };
+}
+
+fn runWalkDiagnosticReplay(allocator: Allocator, executable: []const u8, input_path: []const u8, report_dir: []const u8, prefix: []const u8, timeout_ms: u64) ?ModelSnapshot {
+    const shared_path = std.fmt.allocPrint(allocator, "{s}/{s}-walk-diag.shared", .{ report_dir, prefix }) catch return null;
+    const result_path = std.fmt.allocPrint(allocator, "{s}/{s}-walk-diag.json", .{ report_dir, prefix }) catch return null;
+    const log_path = std.fmt.allocPrint(allocator, "{s}/{s}-walk-diag.log", .{ report_dir, prefix }) catch return null;
+    const mapping = mapHealth(allocator, shared_path, .ordinary) catch return null;
+    defer mapping.unmap();
+    var env = childEnviron(allocator, "ROC_STAR_WALK_DIAGNOSTIC", "1") catch return null;
+    defer env.deinit();
+    const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", "normal", "no-leaks", shared_path };
+    _ = runChildObservedEnv(allocator, &argv, log_path, timeout_ms, null, &env) catch return null;
+    const health = mapping.health;
+    if (health.breadcrumb_length == 0 or health.breadcrumb_sequence % 2 != 0) return null;
+    const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
+    const snap = parseModelSnapshot(health.breadcrumb[0..count]) orelse return null;
+    return .{
+        .phase = snap.phase,
+        .depth = snap.depth,
+        .state = allocator.dupe(u8, snap.state) catch return null,
+        .event = allocator.dupe(u8, snap.event) catch return null,
+        .trace = allocator.dupe(u8, snap.trace) catch return null,
+    };
+}
 
 const Configuration = struct {
     invocation_deadline_ms: u64 = 10_000,
@@ -1356,6 +1657,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         .format = worker_format,
         .metric_version = metric_version,
         .accepted = result.accepted,
+        .reject_reason = result.reject_reason,
         .metric_valid = result.metric_valid,
         .trace_rules_passed = result.trace_rules_passed,
         .capture_complete = result.capture_complete,
@@ -1448,7 +1750,7 @@ fn wireValid(wire: WorkerWire) bool {
 
 /// `goals_declared` receives the size of the inventory the worker saw, when
 /// it returned a result.
-fn runExample(allocator: Allocator, executable: []const u8, example: Example, index: usize, report_dir: []const u8, log_path: []const u8, options: Options, adapter: Adapter, goals_declared: ?*u64) !ExampleReport {
+fn runExample(allocator: Allocator, executable: []const u8, example: Example, index: usize, report_dir: []const u8, log_path: []const u8, options: Options, adapter: Adapter, goals_declared: ?*u64, diag_out: ?*ExampleDiagnostics) !ExampleReport {
     const input_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}.bin", .{ report_dir, index });
     const result_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}.json", .{ report_dir, index });
     try writeFile(allocator, input_path, example.bytes);
@@ -1463,28 +1765,53 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .duration_ms = if (suite_wire.active()) monotonicMilliseconds() - started else null, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
+    var diag: ExampleDiagnostics = .{};
     if (health.observation_initialized != 0) if (adapter.original_snapshot) |snapshot| {
         const snapshot_json = try snapshot(allocator, &health.observation_storage);
         const trace_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}-original-trace.json", .{ report_dir, index });
         try atomicWrite(allocator, trace_path, snapshot_json);
         report.diagnostics = (try std.json.parseFromSlice(std.json.Value, allocator, snapshot_json, .{})).value;
     };
-    if (suite_wire.active() and health.breadcrumb_length != 0 and health.breadcrumb_sequence % 2 == 0) {
+    if (health.breadcrumb_length != 0 and health.breadcrumb_sequence % 2 == 0) {
         const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
-        report.breadcrumbs = std.json.parseFromSliceLeaky(std.json.Value, allocator, health.breadcrumb[0..count], .{ .allocate = .alloc_always }) catch null;
+        const raw = health.breadcrumb[0..count];
+        if (parseModelSnapshot(raw)) |snap| {
+            diag.walk_snapshot = .{
+                .phase = snap.phase,
+                .depth = snap.depth,
+                .state = try allocator.dupe(u8, snap.state),
+                .event = try allocator.dupe(u8, snap.event),
+                .trace = try allocator.dupe(u8, snap.trace),
+            };
+        } else {
+            diag.raw_breadcrumbs = try allocator.dupe(u8, raw);
+            if (suite_wire.active()) {
+                report.breadcrumbs = std.json.parseFromSliceLeaky(std.json.Value, allocator, raw, .{ .allocate = .alloc_always }) catch null;
+            }
+        }
     }
-    if (!termination.passed()) return report;
+    if (!termination.passed()) {
+        if (health.model_mode == 1 and diag.walk_snapshot == null) {
+            const prefix = try std.fmt.allocPrint(allocator, "example-{d}", .{index});
+            diag.walk_snapshot = runWalkDiagnosticReplay(allocator, executable, input_path, report_dir, prefix, options.timeout_ms);
+        }
+        if (diag_out) |out| out.* = diag;
+        return report;
+    }
     const bytes = readFile(allocator, result_path, max_json_len) catch {
         report.outcome = "incomplete_observations";
         report.finding_kind = "invalid_observation";
+        if (diag_out) |out| out.* = diag;
         return report;
     };
     const parsed = std.json.parseFromSlice(WorkerWire, allocator, bytes, .{ .allocate = .alloc_always }) catch {
         report.outcome = "invalid_observations";
         report.finding_kind = "invalid_observation";
+        if (diag_out) |out| out.* = diag;
         return report;
     };
     const wire = parsed.value;
+    diag.reject_reason = wire.reject_reason;
     report.metric_valid = wire.metric_valid;
     report.trace_rules_passed = wire.trace_rules_passed;
     report.capture_complete = wire.capture_complete;
@@ -1495,6 +1822,10 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     if (goals_declared) |declared| declared.* = wire.goals_declared;
     report.outcome = if (!wire.accepted) "rejected" else if (!wire.metric_valid) "invalid_metrics" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "incomplete_observations" else "passed";
     report.finding_kind = if (!wire.accepted) null else if (!wire.metric_valid) "invalid_observation" else if (!wire.trace_rules_passed) "trace_violation" else if (!wireValid(wire)) "invalid_observation" else null;
+    if (example.shown_sha256.len != 0 and !diag.reject_reason.isDecodeFailure()) {
+        diag.shown_mismatch = checkShownDrift(allocator, executable, example, input_path, report_dir, index, log_path, options.timeout_ms);
+    }
+    if (diag_out) |out| out.* = diag;
     return report;
 }
 
@@ -1520,7 +1851,7 @@ fn containsDigest(digests: []const [32]u8, digest: [32]u8) bool {
     return false;
 }
 
-fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const u8, log_path: []const u8, options: Options, examples: []const Example, tally: GoalTally, adapter: Adapter) !ExplorationReport {
+fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const u8, log_path: []const u8, options: Options, examples: []const Example, tally: GoalTally, adapter: Adapter, diag_out: ?*ExplorationDiagnostics) !ExplorationReport {
     try std.Io.Dir.createDirPath(.cwd(), io(), options.corpus);
     // Source-authored examples are real seeds. Their declarations are checked
     // independently, so a corpus merge may drop these copies without losing tests.
@@ -1610,11 +1941,56 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         report.original_input_complete = health.input_sequence % 2 == 0 and health.input_captured == health.input_length;
     }
     if (health.breadcrumb_length != 0) {
-        const breadcrumb_path = try std.fs.path.join(allocator, &.{ report_dir, "original-breadcrumbs.json" });
         const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
-        try writeFile(allocator, breadcrumb_path, health.breadcrumb[0..count]);
-        report.breadcrumbs = breadcrumb_path;
-        report.breadcrumb_complete = health.breadcrumb_sequence % 2 == 0 and health.breadcrumb_truncated == 0;
+        const raw = health.breadcrumb[0..count];
+        if (health.breadcrumb_sequence % 2 == 0) {
+            if (parseModelSnapshot(raw)) |snap| {
+                const msnp_path = try std.fs.path.join(allocator, &.{ report_dir, "walk-snapshot.msnp" });
+                try writeFile(allocator, msnp_path, raw);
+                if (diag_out) |out| {
+                    out.walk_snapshot = .{
+                        .phase = snap.phase,
+                        .depth = snap.depth,
+                        .state = try allocator.dupe(u8, snap.state),
+                        .event = try allocator.dupe(u8, snap.event),
+                        .trace = try allocator.dupe(u8, snap.trace),
+                    };
+                }
+            } else {
+                const breadcrumb_path = try std.fs.path.join(allocator, &.{ report_dir, "original-breadcrumbs.json" });
+                try writeFile(allocator, breadcrumb_path, raw);
+                report.breadcrumbs = breadcrumb_path;
+                report.breadcrumb_complete = health.breadcrumb_truncated == 0;
+                if (diag_out) |out| out.raw_breadcrumbs = try allocator.dupe(u8, raw);
+            }
+        } else {
+            const breadcrumb_path = try std.fs.path.join(allocator, &.{ report_dir, "original-breadcrumbs.json" });
+            try writeFile(allocator, breadcrumb_path, raw);
+            report.breadcrumbs = breadcrumb_path;
+            report.breadcrumb_complete = false;
+        }
+    }
+    if (diag_out) |out| {
+        const decode_rej = @min(report.rejected, @atomicLoad(u64, &health.decode_rejected, .acquire));
+        out.decode_rejected = decode_rej;
+        out.property_rejected = report.rejected - decode_rej;
+        out.model_mode = health.model_mode;
+        out.model_outside = health.model_outside;
+        out.model_outside_rules = health.model_outside_rules;
+        out.last_new_edge_ms = progress.last_new_edge_ms;
+        out.elapsed_ms = progress.elapsed_ms;
+        const unmatched_total: usize = @intCast(@min(64, @atomicLoad(u64, &health.unmatched_mark_count, .acquire)));
+        if (unmatched_total > 0) {
+            const list = try allocator.alloc([]const u8, unmatched_total);
+            for (0..unmatched_total) |idx| {
+                const len: usize = @min(health.unmatched_mark_lengths[idx], max_goal_name_bytes);
+                list[idx] = try allocator.dupe(u8, health.unmatched_marks[idx][0..len]);
+            }
+            out.unmatched_marks = list;
+        }
+        if (!termination.passed() and out.model_mode == 1 and out.walk_snapshot == null and report.original_input != null and report.original_input_complete) {
+            out.walk_snapshot = runWalkDiagnosticReplay(allocator, executable, report.original_input.?, report_dir, "exploration", options.timeout_ms);
+        }
     }
     report.worst_case_summary = try worstCaseSummary(allocator, try performanceOptions(allocator));
     return report;
@@ -1623,11 +1999,28 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
 /// How many unreached goals the console names; the report names them all.
 const printed_goal_limit = 8;
 
-fn printResult(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+fn printResult(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     var message: std.ArrayList(u8) = .empty;
     try message.print(allocator, "{s}: {s}; baseline {s}; examples {d}; exploration {s} (attempted {d}, accepted {d}, rejected {d})", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
     if (report.goals.declared != 0) try message.print(allocator, "; {s} {d} of {d} goals", .{ if (commandIs(report.goals.status, "not_graded")) "this input reached" else "reached", report.goals.reached, report.goals.declared });
     try message.append(allocator, '\n');
+    for (diag.examples) |ex| {
+        if (ex.shown_mismatch) |drift| {
+            if (drift.show_failed) {
+                try message.print(allocator, "Warning: saved example '{s}' has shown_sha256={s} but show failed (saved_example_drift)\n", .{ drift.example, drift.expected_sha256 });
+            } else {
+                const exp_prefix = drift.expected_sha256[0..@min(drift.expected_sha256.len, 12)];
+                const act_prefix = drift.actual_sha256[0..@min(drift.actual_sha256.len, 12)];
+                try message.print(allocator, "Warning: saved example '{s}' rendered differently than its recorded shown_sha256 (saved_example_drift: expected {s}, got {s})\n", .{ drift.example, exp_prefix, act_prefix });
+            }
+        }
+        if (ex.reject_reason.isDecodeFailure()) {
+            try message.print(allocator, "Note: rejected example failed binary decode ({s})\n", .{@tagName(ex.reject_reason)});
+        }
+    }
+    if (highRejectionRate(report.exploration)) {
+        try message.print(allocator, "Caveat: exploration rejected {d} of {d} inputs ({d} decode, {d} property)\n", .{ report.exploration.rejected, report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
+    }
     if (report.goals.unreached.len != 0) try message.print(allocator, "Never reached ({d}):\n", .{report.goals.unreached.len});
     for (report.goals.unreached, 0..) |goal, index| {
         if (index == printed_goal_limit) {
@@ -1683,14 +2076,27 @@ fn goalSummary(allocator: Allocator, goals: GoalsReport) ![]const u8 {
     return text.toOwnedSlice(allocator);
 }
 
-fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     const path = try std.fs.path.join(allocator, &.{ report_dir, "report.json" });
     try atomicWrite(allocator, path, try json(allocator, report));
     const summary_path = try std.fs.path.join(allocator, &.{ report_dir, "summary.md" });
     var baseline: std.ArrayList(u8) = .empty;
     try baselineConsole(allocator, report, &baseline);
     const baseline_section = if (baseline.items.len == 0) "" else try std.fmt.allocPrint(allocator, "\n## Allocation baseline\n\n```\n{s}```\n", .{baseline.items});
-    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, baseline_section, try goalSummary(allocator, report.goals) });
+    var diag_section: std.ArrayList(u8) = .empty;
+    if (diag.exploration.decode_rejected != 0 or diag.exploration.property_rejected != 0 or diag.exploration.model_outside != 0) {
+        try diag_section.print(allocator, "\nRejection breakdown: decode={d}, property={d}, model_outside={d}.\n", .{ diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
+    }
+    for (diag.examples) |ex| {
+        if (ex.shown_mismatch) |drift| {
+            if (drift.show_failed) {
+                try diag_section.print(allocator, "\nWarning (`saved_example_drift`): `{s}` has `shown_sha256` `{s}`, but `show` failed.\n", .{ drift.example, drift.expected_sha256 });
+            } else {
+                try diag_section.print(allocator, "\nWarning (`saved_example_drift`): `{s}` rendered sha256 `{s}` != recorded `{s}`.\n", .{ drift.example, drift.actual_sha256, drift.expected_sha256 });
+            }
+        }
+    }
+    const summary = try std.fmt.allocPrint(allocator, "# roc-star: {s}\n\nOutcome: **{s}**. Baseline: **{s}**.\n\nDeclared examples: {d}. Exploration: **{s}**.\n\nAttempted: {d}; accepted: {d}; rejected: {d}.\n{s}{s}{s}", .{ report.target, report.outcome, report.baseline_status, report.examples.len, report.exploration.status, report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, diag_section.items, baseline_section, try goalSummary(allocator, report.goals) });
     try atomicWrite(allocator, summary_path, summary);
 }
 
@@ -1760,7 +2166,74 @@ fn emitSuiteFrontier(allocator: Allocator, path: []const u8, preview: *SuiteWitn
     }
 }
 
+fn highRejectionRate(exploration_report: ExplorationReport) bool {
+    const exploring = !commandIs(exploration_report.status, "not_requested") and !commandIs(exploration_report.status, "skipped");
+    return exploring and exploration_report.accepted > 0 and exploration_report.attempted > 0 and exploration_report.rejected * 100 > exploration_report.attempted * 90;
+}
+
+const OutsideHotspot = struct { rule_index: usize, count: u64 };
+
+fn topOutsideRule(diag: ExplorationDiagnostics) ?OutsideHotspot {
+    var best_idx: usize = 0;
+    var best_count: u64 = 0;
+    for (diag.model_outside_rules, 0..) |count, i| {
+        if (count > best_count) {
+            best_count = count;
+            best_idx = i;
+        }
+    }
+    if (best_count == 0) return null;
+    return .{ .rule_index = best_idx, .count = best_count };
+}
+
+fn explorationPlateau(report: Report, diag: ExplorationDiagnostics) bool {
+    if (report.goals.unreached.len == 0 or diag.elapsed_ms == 0) return false;
+    const exploring = !commandIs(report.exploration.status, "not_requested") and !commandIs(report.exploration.status, "skipped");
+    if (!exploring) return false;
+    const idle_ms = if (diag.last_new_edge_ms) |last| diag.elapsed_ms -| last else diag.elapsed_ms;
+    return idle_ms * 2 > diag.elapsed_ms;
+}
+
+fn emitSuiteDiagnosticNotes(allocator: Allocator, report: Report, diag: ReportDiagnostics) void {
+    for (diag.examples, 0..) |ex, idx| {
+        const name = if (idx < report.examples.len) report.examples[idx].name else "example";
+        if (ex.shown_mismatch) |drift| {
+            const msg = if (drift.show_failed)
+                std.fmt.allocPrint(allocator, "Saved example '{s}' has shown_sha256 {s}, but show failed.", .{ name, drift.expected_sha256 }) catch continue
+            else
+                std.fmt.allocPrint(allocator, "Saved example '{s}' rendered digest {s} mismatches recorded shown_sha256 {s}.", .{ name, drift.actual_sha256, drift.expected_sha256 }) catch continue;
+            suite_wire.emit(.worker_note, .{ .severity = "caveat", .code = "saved_example_drift", .trust_level = "caveat", .message = msg, .details = .{ .example = name, .expected_sha256 = drift.expected_sha256, .actual_sha256 = drift.actual_sha256 } });
+        }
+        if (ex.reject_reason.isDecodeFailure()) {
+            const msg = std.fmt.allocPrint(allocator, "Saved example '{s}' failed binary decoding ({s}).", .{ name, @tagName(ex.reject_reason) }) catch continue;
+            suite_wire.emit(.worker_note, .{ .severity = "error", .code = "saved_example_decode_failed", .trust_level = "full", .message = msg, .details = .{ .example = name, .reject_reason = @tagName(ex.reject_reason) } });
+        }
+    }
+    if (highRejectionRate(report.exploration)) {
+        const msg = std.fmt.allocPrint(allocator, "Exploration rejected {d} of {d} inputs ({d} decode, {d} property).", .{ report.exploration.rejected, report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected }) catch return;
+        suite_wire.emit(.worker_note, .{ .severity = "caveat", .code = "high_rejection_rate", .trust_level = "caveat", .message = msg, .details = .{ .attempted = report.exploration.attempted, .accepted = report.exploration.accepted, .decode_rejected = diag.exploration.decode_rejected, .property_rejected = diag.exploration.property_rejected, .model_outside = diag.exploration.model_outside } });
+    }
+    if (diag.exploration.model_mode == 3 and report.exploration.attempted > 0 and diag.exploration.model_outside * 2 > report.exploration.attempted) {
+        if (topOutsideRule(diag.exploration)) |hot| {
+            const msg = std.fmt.allocPrint(allocator, "Model step_target rejected {d} of {d} inputs outside invariant domain (always rule #{d}: {d}).", .{ diag.exploration.model_outside, report.exploration.attempted, hot.rule_index, hot.count }) catch return;
+            suite_wire.emit(.worker_note, .{ .severity = "caveat", .code = "model_outside_storm", .trust_level = "caveat", .message = msg, .details = .{ .top_rule_index = hot.rule_index, .top_rule_count = hot.count, .outside_rejects = diag.exploration.model_outside } });
+        }
+    }
+    if (explorationPlateau(report, diag.exploration)) {
+        const msg = std.fmt.allocPrint(allocator, "Coverage plateaued ({d} ms elapsed; last new edge at {d} ms) with {d} unreached goal(s).", .{ diag.exploration.elapsed_ms, diag.exploration.last_new_edge_ms orelse 0, report.goals.unreached.len }) catch return;
+        suite_wire.emit(.worker_note, .{ .severity = "info", .code = "coverage_plateau", .trust_level = "full", .message = msg });
+    }
+    if (diag.exploration.walk_snapshot) |snap| {
+        const msg = std.fmt.allocPrint(allocator, "Recovered MSNP walk crash snapshot at phase={s}, depth={d}, event={s}.", .{ snap.phaseName(), snap.depth, snap.event }) catch return;
+        suite_wire.emit(.worker_note, .{ .severity = "error", .code = "walk_crash_recovered", .trust_level = "full", .message = msg, .details = .{ .phase = snap.phaseName(), .depth = snap.depth, .state = snap.state, .event = snap.event, .trace = snap.trace } });
+    }
+}
+
 fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+    return saveReportWith(allocator, report, report_dir, .{});
+}
+
+fn saveReportWith(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
     if (suite_wire.active()) {
         var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
         for (report.examples) |example| _ = preview.emit(allocator, example.input_path) catch null;
@@ -1782,6 +2255,8 @@ fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !voi
             try evidence.put(allocator, key, data);
         }
         try report_json.object.put(allocator, "suite_finding_evidence", .{ .object = evidence });
+        if (current_paired_target.len > 0) try report_json.object.put(allocator, "paired_target_name", .{ .string = current_paired_target });
+        emitSuiteDiagnosticNotes(allocator, report, diag);
         suite_wire.emit(.fuzz_report, report_json);
         const status: u8 = if (commandIs(report.outcome, "passed"))
             (if (commandIs(report.baseline_status, "improved")) 5 else 0)
@@ -1793,13 +2268,13 @@ fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !voi
             2;
         suite_wire.emit(.verdict, status);
     }
-    try writeReportFiles(allocator, report, report_dir);
-    if (!commandIs(report.command, "measure")) try printConsole(allocator, report, report_dir);
+    try writeReportFiles(allocator, report, report_dir, diag);
+    if (!commandIs(report.command, "measure")) try printConsole(allocator, report, report_dir, diag);
 }
 
-fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8) !void {
-    if (agent.enabled) return printAgentReport(allocator, report, report_dir);
-    return printResult(allocator, report, report_dir);
+fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
+    if (agent.enabled) return printAgentReport(allocator, report, report_dir, diag);
+    return printResult(allocator, report, report_dir, diag);
 }
 
 // ---------------------------------------------------------------------------
@@ -1810,6 +2285,7 @@ fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8) !v
 var supervisor_executable: []const u8 = "";
 var invocation: []const []const u8 = &.{};
 var current_target: []const u8 = "";
+var current_paired_target: []const u8 = "";
 /// The baseline options of this invocation, which an `accept` it suggests
 /// must repeat.
 var baseline_option: ?[]const u8 = null;
@@ -1965,11 +2441,11 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     if (got <= 0) return .{};
     const text = bytes[0..@intCast(got)];
     const markers = [_][]const u8{
-        "[roc crashed]",                   "[roc expect failed]",
-        "[roc-star budget exceeded]",      "[roc-star leak]",
-        "[roc-star invalid observation]",  "[roc-star observation failure]",
-        "roc-star: ",                      "ERROR: libFuzzer",
-        "ALARM: working on the last Unit",
+        "[roc crashed]",                  "[roc expect failed]",
+        "[roc-star budget exceeded]",     "[roc-star leak]",
+        "[roc-star trace violation]",     "[roc-star invalid observation]",
+        "[roc-star observation failure]", "roc-star: ",
+        "ERROR: libFuzzer",               "ALARM: working on the last Unit",
     };
     var messages: std.ArrayList([]const u8) = .empty;
     var witness: ?[]const u8 = null;
@@ -2151,7 +2627,81 @@ fn agentBaseline(doc: *agent.Doc, allocator: Allocator, report: Report, first: u
     return number;
 }
 
-fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+fn agentTraceRules(doc: *agent.Doc, trace_val: ?std.json.Value) void {
+    const trace = trace_val orelse return;
+    if (trace != .object) return;
+    const regions = if (trace.object.get("regions")) |r| (if (r == .array) r.array.items else &.{}) else &.{};
+    if (trace.object.get("rules")) |rules| if (rules == .array) {
+        var printed: usize = 0;
+        for (rules.array.items) |rule| {
+            if (rule != .object) continue;
+            const passed = rule.object.get("passed") orelse continue;
+            if (passed == .bool and passed.bool) continue;
+            const kind = if (rule.object.get("kind")) |k| (if (k == .string) k.string else "?") else "?";
+            const a = if (rule.object.get("a")) |v| (if (v == .string) v.string else "") else "";
+            const b = if (rule.object.get("b")) |v| (if (v == .string) v.string else "") else "";
+            const expected = unsignedField(rule, "expected");
+            const obs_a = unsignedField(rule, "observed_a") orelse 0;
+            const obs_b = unsignedField(rule, "observed_b") orelse 0;
+            var scope_name: []const u8 = "$property";
+            if (unsignedField(rule, "scope_id")) |sid| {
+                if (sid > 0 and sid <= regions.len and regions[@intCast(sid - 1)] == .object) {
+                    if (regions[@intCast(sid - 1)].object.get("name")) |n| if (n == .string) {
+                        scope_name = n.string;
+                    };
+                }
+            }
+            if (expected) |exp| {
+                doc.p("- failed trace rule ({s}) in `{s}`: `{s}` expected {d}, observed {d}\n", .{ kind, scope_name, a, exp, obs_a });
+            } else if (b.len > 0) {
+                doc.p("- failed trace rule ({s}) in `{s}`: `{s}` ({d}) before `{s}` ({d})\n", .{ kind, scope_name, a, obs_a, b, obs_b });
+            } else {
+                doc.p("- failed trace rule ({s}) in `{s}`: `{s}` observed {d}\n", .{ kind, scope_name, a, obs_a });
+            }
+            printed += 1;
+            if (printed >= 6) break;
+        }
+    };
+    if (trace.object.get("events")) |events| if (events == .array and events.array.items.len > 0) {
+        const items = events.array.items;
+        const limit = @min(items.len, 12);
+        doc.raw("- trace events: ");
+        for (items[0..limit], 0..) |ev, i| {
+            if (ev != .object) continue;
+            const ek = if (ev.object.get("kind")) |k| (if (k == .string) k.string else "") else "";
+            const en = if (ev.object.get("name")) |n| (if (n == .string) n.string else "") else "";
+            doc.p("{s}{s}:{s}", .{ if (i == 0) "" else " -> ", ek, en });
+        }
+        if (items.len > limit) doc.p(" ... ({d} more)", .{items.len - limit});
+        doc.raw("\n");
+    };
+}
+
+fn agentBreadcrumbsText(doc: *agent.Doc, text: []const u8, complete: bool) void {
+    if (text.len == 0) return;
+    doc.p("- breadcrumbs{s}:\n", .{if (complete) "" else " (truncated/incomplete)"});
+    doc.block("    ", text, 8, 240);
+}
+
+fn agentWalkSnapshot(doc: *agent.Doc, snap: ModelSnapshot) void {
+    doc.p("- walk crash snapshot (phase `{s}`, depth {d}):\n", .{ snap.phaseName(), snap.depth });
+    if (snap.event.len > 0) doc.p("  - crashing event: `{s}`\n", .{snap.event});
+    if (snap.state.len > 0) {
+        doc.raw("  - last state:\n");
+        doc.block("    ", snap.state, 6, 240);
+    }
+    if (snap.trace.len > 0) {
+        doc.raw("  - step prefix trace:\n");
+        doc.block("    ", snap.trace, 16, 240);
+    }
+}
+
+fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) !void {
+    const rendered = try formatAgentReport(allocator, report, report_dir, diag);
+    writeFd(1, rendered);
+}
+
+fn formatAgentReport(allocator: Allocator, report: Report, report_dir: []const u8, diag: ReportDiagnostics) ![]const u8 {
     var doc = agent.Doc.init(allocator);
     const target = report.target;
     const exit = outcomeExit(report.outcome);
@@ -2163,6 +2713,13 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
     var failed_examples: std.ArrayList(usize) = .empty;
     for (report.examples, 0..) |example, i| if (!commandIs(example.outcome, "passed")) try failed_examples.append(allocator, i);
     const exploration_finding = commandIs(report.exploration.status, "finding");
+
+    var drift_count: usize = 0;
+    for (diag.examples) |ex| if (ex.shown_mismatch != null) {
+        drift_count += 1;
+    };
+    const high_reject = highRejectionRate(report.exploration);
+    const outside_storm = diag.exploration.model_mode == 3 and report.exploration.attempted > 0 and diag.exploration.model_outside * 2 > report.exploration.attempted;
 
     doc.p("# roc-star {s}: {s}\n", .{ report.command, target });
     doc.p("verdict: {s} (exit {d})", .{ report.outcome, exit });
@@ -2200,9 +2757,38 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         doc.p(": {s}", .{message});
     }
     doc.raw("\n");
+    if (drift_count > 0 or high_reject or outside_storm or !report.exploration.breadcrumb_complete) {
+        doc.raw("trust: caveat (");
+        var first_cav = true;
+        if (drift_count > 0) {
+            doc.raw("saved_example_drift");
+            first_cav = false;
+        }
+        if (high_reject) {
+            doc.p("{s}high_rejection_rate", .{if (first_cav) "" else ","});
+            first_cav = false;
+        }
+        if (outside_storm) {
+            doc.p("{s}model_outside_storm", .{if (first_cav) "" else ","});
+            first_cav = false;
+        }
+        if (!report.exploration.breadcrumb_complete) doc.p("{s}incomplete_breadcrumbs", .{if (first_cav) "" else ","});
+        doc.raw(")\n");
+    } else if (commandIs(report.outcome, "infrastructure_error")) {
+        doc.raw("trust: degraded (infrastructure_error)\n");
+    } else {
+        doc.raw("trust: full\n");
+    }
+
     if (!single_input) {
         doc.p("campaign: {d} example{s}; baseline {s}; exploration {s}", .{ report.examples.len, if (report.examples.len == 1) "" else "s", report.baseline_status, report.exploration.status });
-        if (exploring) doc.p(" ({d} inputs: {d} kept, {d} rejected)", .{ report.exploration.attempted, report.exploration.accepted, report.exploration.rejected });
+        if (exploring) {
+            if (diag.exploration.model_outside > 0) {
+                doc.p(" ({d} inputs: {d} kept, {d} rejected [decode {d}, property {d}, model_outside {d}])", .{ report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
+            } else {
+                doc.p(" ({d} inputs: {d} kept, {d} rejected [decode {d}, property {d}])", .{ report.exploration.attempted, report.exploration.accepted, report.exploration.rejected, diag.exploration.decode_rejected, diag.exploration.property_rejected });
+            }
+        }
         if (report.goals.declared != 0) doc.p("; goals reached {d} of {d}", .{ report.goals.reached, report.goals.declared });
         doc.raw("\n");
     } else if (report.goals.declared != 0) {
@@ -2214,19 +2800,55 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
     var number: usize = 0;
     for (failed_examples.items) |index| {
         const example = report.examples[index];
+        const ex_diag = if (index < diag.examples.len) diag.examples[index] else ExampleDiagnostics{};
         number += 1;
+        const is_decode = ex_diag.reject_reason.isDecodeFailure();
         if (single_input) {
-            doc.p("### {d}. input: {s}", .{ number, example.outcome });
-        } else doc.p("### {d}. example {s}: {s}", .{ number, example.name, example.outcome });
+            if (is_decode) {
+                doc.p("### {d}. [artifact_or_environment_drift] input: decode_failed ({s})", .{ number, @tagName(ex_diag.reject_reason) });
+            } else doc.p("### {d}. input: {s}", .{ number, example.outcome });
+        } else {
+            if (is_decode) {
+                doc.p("### {d}. [artifact_or_environment_drift] example {s}: decode_failed ({s})", .{ number, example.name, @tagName(ex_diag.reject_reason) });
+            } else doc.p("### {d}. example {s}: {s}", .{ number, example.name, example.outcome });
+        }
         if (example.finding_kind) |kind| doc.p(" ({s})", .{kind});
         doc.raw("\n");
         agentMessages(&doc, logFacts(allocator, log_path, example.log));
-        if (commandIs(example.outcome, "rejected")) doc.raw("- the target rejected the input (`Fuzz.reject` or a nonzero outcome): an example must be kept\n");
+        if (is_decode) {
+            doc.p("- binary decode failed ({s}) before running the property; re-encode or regenerate the saved witness (`{s}`)\n", .{ @tagName(ex_diag.reject_reason), agentCommand(allocator, target, &.{ "retain", example.input_path, "--name=regression", "--output=.roc-star/retained" }) });
+        } else if (commandIs(example.outcome, "rejected")) {
+            doc.raw("- the target rejected the input (`Fuzz.reject` or a nonzero outcome): an example must be kept\n");
+        }
+        if (example.trace_rules_passed == false or (example.finding_kind != null and commandIs(example.finding_kind.?, "trace_violation"))) {
+            agentTraceRules(&doc, example.diagnostics);
+        }
+        if (ex_diag.walk_snapshot) |snap| {
+            agentWalkSnapshot(&doc, snap);
+        } else if (ex_diag.raw_breadcrumbs) |raw| {
+            agentBreadcrumbsText(&doc, raw, true);
+        }
         // A replay's input is the file it was given; the re-run repeats it.
         const input_path = if (single_input) example.name else example.input_path;
         if (number <= 3) agentInput(&doc, allocator, "input", input_path) else doc.p("- input: `{s}`\n", .{input_path});
         if (!single_input) doc.p("- reproduce: `{s}`\n", .{agentCommand(allocator, target, concat(allocator, &.{ "replay", example.input_path }, concat(allocator, budgetArguments(allocator), &.{agent.flag})))});
         if (example.finding_kind != null and commandIs(example.finding_kind.?, "performance_budget")) doc.p("- find where the cost is: `{s}`\n", .{agentCommand(allocator, target, &.{ "profile", input_path, agent.flag })});
+    }
+    for (diag.examples) |ex_diag| {
+        if (ex_diag.shown_mismatch) |drift| {
+            number += 1;
+            doc.p("### {d}. [artifact_or_environment_drift] saved example drift (`saved_example_drift`): {s}\n", .{ number, drift.example });
+            if (drift.show_failed) {
+                doc.p("- expected `shown_sha256` `{s}`, but `show` failed for `{s}`\n", .{ drift.expected_sha256, drift.example });
+            } else {
+                doc.p("- rendered `show` output SHA-256 `{s}` does not match declared `shown_sha256` `{s}` (possible silent generator/decoder layout drift)\n", .{ drift.actual_sha256, drift.expected_sha256 });
+                if (drift.shown_text) |txt| {
+                    doc.raw("- current rendered value:\n");
+                    doc.block("    ", txt, 8, 240);
+                }
+            }
+            doc.raw("- verify the decoded representative and update `shown_sha256` or migrate the saved witness\n");
+        }
     }
     if (exploration_finding) {
         number += 1;
@@ -2235,6 +2857,27 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         const span = report.exploration.log orelse LogSpan{};
         const facts = logFacts(allocator, log_path, span);
         agentMessages(&doc, facts);
+        if (commandIs(kind, "trace_violation")) {
+            if (report.exploration.original_trace) |trace_path| {
+                if (readFile(allocator, trace_path, max_json_len)) |trace_bytes| {
+                    if (std.json.parseFromSliceLeaky(std.json.Value, allocator, trace_bytes, .{ .allocate = .alloc_always })) |trace_val| {
+                        agentTraceRules(&doc, trace_val);
+                    } else |_| {}
+                } else |_| {}
+            }
+        }
+        if (diag.exploration.walk_snapshot) |snap| {
+            agentWalkSnapshot(&doc, snap);
+        } else if (diag.exploration.raw_breadcrumbs) |raw| {
+            agentBreadcrumbsText(&doc, raw, report.exploration.breadcrumb_complete);
+        } else if (report.exploration.breadcrumbs) |b_path| {
+            if (readFile(allocator, b_path, max_json_len)) |raw| {
+                agentBreadcrumbsText(&doc, raw, report.exploration.breadcrumb_complete);
+            } else |_| {}
+        }
+        if (diag.exploration.model_mode == 3) {
+            doc.raw("- `Model.step_target` failure disambiguation: confirm whether this violating pre-state is reachable from `init` via the paired `Model.explore_target`/`walk_target`; if reachable fix `step`, otherwise strengthen `Model.always` (or verify with `Model.prove_inductive`)\n");
+        }
         const witness = facts.witness orelse report.exploration.original_input;
         if (witness) |path| {
             agentInput(&doc, allocator, "witness", path);
@@ -2255,13 +2898,35 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         number += 1;
         doc.p("### {d}. goals never reached ({d} of {d})\n", .{ number, report.goals.unreached.len, report.goals.declared });
         doc.p("- unreached: {s}\n", .{joinNames(allocator, report.goals.unreached, 20)});
-        if (!report.goals.required) doc.raw("- not required here: they do not change the outcome\n");
-        doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
+        const candidates = collectGoalCandidates(allocator, report, diag);
+        for (report.goals.unreached) |unreached| {
+            if (suggestGoalTypo(unreached, candidates)) |typo| {
+                doc.p("- possible typo for `{s}`: observed unmatched mark/region `{s}` (edit distance {d})\n", .{ unreached, typo.candidate, typo.distance });
+            }
+        }
+        if (explorationPlateau(report, diag.exploration)) {
+            doc.p("- coverage plateau: no new edges/features after {d} ms of {d} ms elapsed; increasing `--time=300` is unlikely to help — shape the generator, mint seeds with `Solve.mint_examples`, or add targeted `Fuzz.example` cases\n", .{ diag.exploration.last_new_edge_ms orelse 0, diag.exploration.elapsed_ms });
+        } else if (!report.goals.required) {
+            doc.raw("- not required here: they do not change the outcome\n");
+            doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
+        } else {
+            doc.p("- to reach them: explore longer (`{s}`), or add an example whose input reaches each one\n", .{agentCommand(allocator, target, &.{ "run", "--time=300", agent.flag })});
+        }
     }
     if (commandIs(report.outcome, "inconclusive") and exploring and report.exploration.accepted == 0) {
         number += 1;
         doc.p("### {d}. no input was kept\n", .{number});
-        doc.p("- exploration ran {d} inputs and the target rejected all of them; check what the generator produces and what the test rejects\n", .{report.exploration.attempted});
+        if (diag.exploration.model_mode == 3 and diag.exploration.model_outside > 0) {
+            if (topOutsideRule(diag.exploration)) |hot| {
+                doc.p("- `Model.step_target` rejected all {d} inputs (`decode` {d}, `property` {d}, `model_outside` {d}); top rejecting `always` rule #{d} rejected {d} attempts — use a constructive generator or `Solve.mint_examples`\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside, hot.rule_index, hot.count });
+            } else {
+                doc.p("- exploration ran {d} inputs and rejected all of them (`decode` {d}, `property` {d}, `model_outside` {d})\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
+            }
+        } else if (diag.exploration.decode_rejected > diag.exploration.property_rejected) {
+            doc.p("- exploration ran {d} inputs and rejected all of them mostly during decoding (`decode` {d}, `property` {d}); check `Binary` format/generator framing\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
+        } else {
+            doc.p("- exploration ran {d} inputs and rejected all of them (`decode` {d}, `property` {d}); check what the generator produces and what the test rejects\n", .{ report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected });
+        }
     }
     if (commandIs(report.outcome, "infrastructure_error")) {
         number += 1;
@@ -2288,6 +2953,16 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
         doc.raw("- the target declares no examples\n");
         limits += 1;
     }
+    if (high_reject) {
+        doc.p("- high rejection rate (`high_rejection_rate`): {d} of {d} exploration inputs were rejected (`decode` {d}, `property` {d}, `model_outside` {d})\n", .{ report.exploration.rejected, report.exploration.attempted, diag.exploration.decode_rejected, diag.exploration.property_rejected, diag.exploration.model_outside });
+        limits += 1;
+    }
+    if (outside_storm) {
+        if (topOutsideRule(diag.exploration)) |hot| {
+            doc.p("- `Model.step_target` `Outside` rejection storm: `always` rule #{d} rejected {d} of {d} `Outside` attempts\n", .{ hot.rule_index, hot.count, diag.exploration.model_outside });
+            limits += 1;
+        }
+    }
     if (!report.exploration.breadcrumb_complete) {
         doc.raw("- the breadcrumbs of the failing run are incomplete\n");
         limits += 1;
@@ -2305,7 +2980,7 @@ fn printAgentReport(allocator: Allocator, report: Report, report_dir: []const u8
     }
     doc.p("- re-run: `{s}`\n", .{rerunCommand(allocator, target)});
     doc.p("- full report: `{s}/report.json` (format {s}); campaign log: `{s}`\n", .{ report_dir, report_format, log_path });
-    doc.emit();
+    return doc.buf.items;
 }
 
 fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter) !u8 {
@@ -2348,28 +3023,33 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
     const tally = try GoalTally.init(allocator, prepared.goals);
     const goals_required = !options.allow_unreached_goals and !commandIs(options.command, "accept");
     report.goals = try tally.report(allocator, goals_required);
+    var report_diag: ReportDiagnostics = .{};
     const checking = !commandIs(options.command, "explore");
     if (checking) {
         var example_reports: std.ArrayList(ExampleReport) = .empty;
+        var example_diags: std.ArrayList(ExampleDiagnostics) = .empty;
         var accepted: std.ArrayList(BaselineExample) = .empty;
         var valid = true;
         for (examples, 0..) |example, index| {
-            const result = try runExample(allocator, executable, example, index, report_dir, log_path, options, adapter, null);
+            var ex_diag: ExampleDiagnostics = .{};
+            const result = try runExample(allocator, executable, example, index, report_dir, log_path, options, adapter, null, &ex_diag);
             if (suite_wire.active()) {
                 emitSuiteWitness(allocator, result.input_path);
                 suite_wire.emit(.fuzz_example, result);
             }
             try example_reports.append(allocator, result);
+            try example_diags.append(allocator, ex_diag);
             tally.example(result, example.bytes.len);
             if (!commandIs(result.outcome, "passed")) valid = false else try accepted.append(allocator, .{ .name = example.name, .revision = example.revision, .input_sha256 = result.input_sha256, .observations = result.observations.? });
         }
         report.examples = try example_reports.toOwnedSlice(allocator);
+        report_diag.examples = try example_diags.toOwnedSlice(allocator);
         report.goals = try tally.report(allocator, goals_required);
         if (!valid) {
             report.outcome = "finding";
             report.baseline_status = "not_checked";
             report.exploration = .{ .status = "skipped", .skipped_reason = "example_checks_failed" };
-            try saveReport(allocator, report, report_dir);
+            try saveReportWith(allocator, report, report_dir, report_diag);
             return 1;
         }
         const current = BaselineEntry{ .host_target = hostTarget(), .profile = options.profile, .metric_version = metric_version, .examples = accepted.items };
@@ -2377,7 +3057,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             report.outcome = "infrastructure_error";
             report.baseline_status = "not_checked";
             report.error_message = "CannotAcceptEmptyExampleInventory";
-            try saveReport(allocator, report, report_dir);
+            try saveReportWith(allocator, report, report_dir, report_diag);
             return 2;
         }
         const prior = baselineLoad(allocator, baseline_path, target) catch |err| {
@@ -2385,7 +3065,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             report.baseline_status = "invalid";
             report.error_message = @errorName(err);
             report.exploration = .{ .status = "skipped", .skipped_reason = "baseline_unreadable" };
-            try saveReport(allocator, report, report_dir);
+            try saveReportWith(allocator, report, report_dir, report_diag);
             return 2;
         };
         var accepted_entry: ?BaselineEntry = null;
@@ -2405,7 +3085,7 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             report.outcome = "finding";
             report.baseline_status = "exceeded";
             report.baseline_comparison.next_command = acceptCommand(allocator, target, true, false);
-            try saveReport(allocator, report, report_dir);
+            try saveReportWith(allocator, report, report_dir, report_diag);
             return 1;
         }
         if (commandIs(options.command, "accept")) {
@@ -2414,25 +3094,25 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
             report.baseline_status = "accepted";
             // Complete every fallible evidence write before committing the
             // baseline. There are no required filesystem writes after commit.
-            writeReportFiles(allocator, report, report_dir) catch |err| {
+            writeReportFiles(allocator, report, report_dir, report_diag) catch |err| {
                 report.outcome = "infrastructure_error";
                 report.baseline_status = "write_failed";
                 report.error_message = @errorName(err);
                 const failed_report_path = try std.fs.path.join(allocator, &.{ report_dir, "report.json" });
                 atomicWrite(allocator, failed_report_path, try json(allocator, report)) catch {};
-                printConsole(allocator, report, report_dir) catch {};
+                printConsole(allocator, report, report_dir, report_diag) catch {};
                 return 2;
             };
             atomicWrite(allocator, baseline_path, updated_bytes) catch |err| {
                 report.outcome = "infrastructure_error";
                 report.baseline_status = "write_failed";
                 report.error_message = @errorName(err);
-                try saveReport(allocator, report, report_dir);
+                try saveReportWith(allocator, report, report_dir, report_diag);
                 return 2;
             };
             // A console allocation failure cannot turn a committed acceptance
             // into a failed transaction. All durable outputs already exist.
-            printConsole(allocator, report, report_dir) catch {};
+            printConsole(allocator, report, report_dir, report_diag) catch {};
             return 0;
         } else if (accepted_entry == null) {
             report.baseline_status = "unbaselined";
@@ -2447,20 +3127,20 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
                 const exceeded = comparison.exceeded.len != 0;
                 report.outcome = if (exceeded) "finding" else "baseline_changed";
                 report.exploration = .{ .status = "skipped", .skipped_reason = if (exceeded) "baseline_exceeded" else "baseline_changed" };
-                try saveReport(allocator, report, report_dir);
+                try saveReportWith(allocator, report, report_dir, report_diag);
                 return 1;
             }
         }
     }
     if (commandIs(options.command, "run") or commandIs(options.command, "explore")) {
-        report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter);
+        report.exploration = try exploration(allocator, executable, report_dir, log_path, options, examples, tally, adapter, &report_diag.exploration);
         report.goals = try tally.report(allocator, goals_required);
         if (!commandIs(report.exploration.status, "passed")) report.outcome = if (commandIs(report.exploration.status, "inconclusive")) "inconclusive" else "finding";
     }
     // No rule broke, and the campaign did not exercise what the target says a
     // campaign must. That is missing evidence, never a finding.
     if (commandIs(report.outcome, "passed") and report.goals.required and commandIs(report.goals.status, "unreached")) report.outcome = "inconclusive";
-    try saveReport(allocator, report, report_dir);
+    try saveReportWith(allocator, report, report_dir, report_diag);
     if (options.suite_shrink) emitSuiteShrink(allocator, executable, report_dir, report.exploration) catch {};
     return if (commandIs(report.outcome, "passed")) 0 else 1;
 }
@@ -2560,7 +3240,8 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
         return 0;
     }
     var goals_declared: u64 = 0;
-    const result = try runExample(allocator, executable, example, 0, report_dir, log_path, options, adapter, &goals_declared);
+    var ex_diag: ExampleDiagnostics = .{};
+    const result = try runExample(allocator, executable, example, 0, report_dir, log_path, options, adapter, &goals_declared, &ex_diag);
     if (commandIs(options.command, "measure")) {
         if (result.observations) |observations| {
             writeFd(1, try json(allocator, observations));
@@ -2574,6 +3255,8 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
     const passed = commandIs(result.outcome, "passed");
     const reports = try allocator.alloc(ExampleReport, 1);
     reports[0] = result;
+    const example_diags = try allocator.alloc(ExampleDiagnostics, 1);
+    example_diags[0] = ex_diag;
     const report = Report{
         .target = target,
         .host_target = hostTarget(),
@@ -2591,7 +3274,7 @@ fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const
             .reached = if (result.goals_reached) |reached| reached.len else 0,
         },
     };
-    try saveReport(allocator, report, report_dir);
+    try saveReportWith(allocator, report, report_dir, .{ .examples = example_diags });
     return if (passed) 0 else 1;
 }
 
@@ -2638,6 +3321,7 @@ fn retain(allocator: Allocator, argc: usize, argv: [*][*:0]u8, executable: []con
     const log_path = try std.fs.path.join(allocator, &.{ report_dir, "run.log" });
     const child_arguments = [_][]const u8{ executable, "__quality-worker", path, shown_path, "show" };
     const rendering = try runChild(allocator, &child_arguments, log_path, 10_000);
+    const shown_text = if (rendering.passed()) try readFile(allocator, shown_path, max_json_len) else null;
     writeFd(1, "Fuzz.saved({\n    name: ");
     writeFd(1, try json(allocator, retained_name));
     writeFd(1, ",\n    revision: \"1\",\n    bytes: [");
@@ -2645,8 +3329,14 @@ fn retain(allocator: Allocator, argc: usize, argv: [*][*:0]u8, executable: []con
         if (index != 0) writeFd(1, ", ");
         writeFd(1, try std.fmt.allocPrint(allocator, "{d}", .{byte}));
     }
-    writeFd(1, "],\n})\n\nDecoded representative:\n");
-    if (rendering.passed()) writeFd(1, try readFile(allocator, shown_path, max_json_len)) else writeFd(1, "unavailable: rendering failed or exceeded its deadline; original bytes are retained");
+    if (shown_text) |txt| {
+        writeFd(1, "],\n    shown_sha256: ");
+        writeFd(1, try json(allocator, try hash(allocator, txt)));
+        writeFd(1, ",\n})\n\nDecoded representative:\n");
+        writeFd(1, txt);
+    } else {
+        writeFd(1, "],\n})\n\nDecoded representative:\nunavailable: rendering failed or exceeded its deadline; original bytes are retained");
+    }
     writeFd(1, "\nOriginal witness: ");
     writeFd(1, path);
     writeFd(1, "\n");
@@ -2901,6 +3591,7 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| failError(err);
     supervisor_executable = executable;
     current_target = target_name;
+    current_paired_target = if (adapter.paired_target) |get_paired| get_paired(allocator) catch "" else "";
     {
         const args = allocator.alloc([]const u8, argc -| 1) catch |err| failError(err);
         for (args, 1..) |*arg, i| arg.* = std.mem.span(argv[i]);
@@ -3162,4 +3853,204 @@ test "only the extended health file carries a shared region reservoir" {
     defer suite_worker.unmap();
     suite_worker.regions.?.accepted_inputs = 17;
     try std.testing.expectEqual(@as(u64, 17), suite.regions.?.accepted_inputs);
+}
+
+test "decode rejection statuses increment decode_rejected without conflating property_reject" {
+    var health: Health = .{};
+    worker_health = &health;
+    defer worker_health = null;
+
+    healthFinishStatus(0);
+    healthFinishStatus(1);
+    healthFinishStatus(2);
+    healthFinishStatus(3);
+    healthFinishStatus(4);
+
+    try std.testing.expectEqual(@as(u64, 1), health.accepted);
+    try std.testing.expectEqual(@as(u64, 4), health.rejected);
+    try std.testing.expectEqual(@as(u64, 3), health.decode_rejected);
+    try std.testing.expectEqual(RejectReason.decode_malformed, RejectReason.fromStatus(1));
+    try std.testing.expectEqual(RejectReason.property_reject, RejectReason.fromStatus(2));
+    try std.testing.expectEqual(RejectReason.decode_budget, RejectReason.fromStatus(3));
+    try std.testing.expectEqual(RejectReason.decode_version, RejectReason.fromStatus(4));
+}
+
+test "classifyFinding distinguishes trace violation from invalid observation" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const log_path = try std.fs.path.join(allocator, &.{ root, "run.log" });
+    defer allocator.free(log_path);
+
+    const trace_msg = "[roc-star trace violation] trace rule failed\n";
+    try writeFile(allocator, log_path, trace_msg);
+    const trace_kind = try classifyFinding(allocator, log_path, .{ .offset = 0, .length = trace_msg.len }, .{ .exit_code = 77 });
+    try std.testing.expectEqualStrings("trace_violation", trace_kind.?);
+
+    const obs_msg = "[roc-star observation failure] invalid metrics or unfinished region\n";
+    try writeFile(allocator, log_path, obs_msg);
+    const obs_kind = try classifyFinding(allocator, log_path, .{ .offset = 0, .length = obs_msg.len }, .{ .exit_code = 77 });
+    try std.testing.expectEqualStrings("invalid_observation", obs_kind.?);
+}
+
+test "parseModelSnapshot validates header, bounds, and phases" {
+    var buf: [256]u8 = undefined;
+    const state = "{\"count\":2}";
+    const event = "StepA";
+    const trace = "Init\nStepA";
+    @memcpy(buf[0..4], "MSNP");
+    buf[4] = 4; // walk_step
+    std.mem.writeInt(u32, buf[5..9], 7, .little);
+    std.mem.writeInt(u32, buf[9..13], state.len, .little);
+    std.mem.writeInt(u32, buf[13..17], event.len, .little);
+    std.mem.writeInt(u32, buf[17..21], trace.len, .little);
+    var pos: usize = 21;
+    @memcpy(buf[pos .. pos + state.len], state);
+    pos += state.len;
+    @memcpy(buf[pos .. pos + event.len], event);
+    pos += event.len;
+    @memcpy(buf[pos .. pos + trace.len], trace);
+    pos += trace.len;
+
+    const snap = parseModelSnapshot(buf[0..pos]).?;
+    try std.testing.expectEqual(@as(u8, 4), snap.phase);
+    try std.testing.expectEqualStrings("walk_step", snap.phaseName());
+    try std.testing.expectEqual(@as(u32, 7), snap.depth);
+    try std.testing.expectEqualStrings(state, snap.state);
+    try std.testing.expectEqualStrings(event, snap.event);
+    try std.testing.expectEqualStrings(trace, snap.trace);
+
+    // Reject bad magic, truncated buffer, or oversized length.
+    var bad: [256]u8 = buf;
+    bad[0] = 'X';
+    try std.testing.expect(parseModelSnapshot(bad[0..pos]) == null);
+    try std.testing.expect(parseModelSnapshot(buf[0..20]) == null);
+    try std.testing.expect(parseModelSnapshot(buf[0 .. pos - 1]) == null);
+    var huge: [21]u8 = buf[0..21].*;
+    std.mem.writeInt(u32, huge[9..13], 8193, .little);
+    try std.testing.expect(parseModelSnapshot(&huge) == null);
+}
+
+test "per-rule model_outside tally and unmatched goal typo detection" {
+    var health: Health = .{};
+    worker_health = &health;
+    defer worker_health = null;
+
+    healthModel(24, 3);
+    healthModel(27, 2);
+    healthModel(27, 2);
+    healthModel(27, 63);
+    healthModel(27, 64); // clamped/ignored outside 0..63 safely
+    try std.testing.expectEqual(@as(u64, 3), health.model_mode);
+    try std.testing.expectEqual(@as(u64, 2), health.model_outside_rules[2]);
+    try std.testing.expectEqual(@as(u64, 1), health.model_outside_rules[63]);
+
+    healthUnmatchedMark("parse");
+    healthUnmatchedMark("parse"); // deduped
+    healthUnmatchedMark("far_away");
+    try std.testing.expectEqual(@as(u64, 2), health.unmatched_mark_count);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ex_diag: ExplorationDiagnostics = .{
+        .unmatched_marks = try a.dupe([]const u8, &.{ "parse", "far_away" }),
+    };
+    const cands = collectGoalCandidates(a, .{ .target = "t", .host_target = "h", .profile = "p", .command = "run", .outcome = "inconclusive", .baseline_path = "b" }, .{ .exploration = ex_diag });
+    const typo = suggestGoalTypo("parsed", cands).?;
+    try std.testing.expectEqualStrings("parse", typo.candidate);
+    try std.testing.expectEqual(@as(usize, 1), typo.distance);
+    try std.testing.expect(suggestGoalTypo("completely_unrelated_goal", cands) == null);
+}
+
+test "formatAgentReport renders decode_failed, drift, breadcrumbs, 3-way rejects, outside rule, and plateau" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const report_dir = try std.fs.path.join(a, &.{ root, "rep" });
+    try std.Io.Dir.createDirPath(.cwd(), io(), report_dir);
+    try writeFile(a, try std.fs.path.join(a, &.{ report_dir, "run.log" }), "");
+    try writeFile(a, try std.fs.path.join(a, &.{ report_dir, "ex0.bin" }), "abc");
+
+    const trace_json = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"regions":[{"id":1,"name":"$property"}],"rules":[{"scope_id":1,"kind":"Forbidden","a":"panic","observed_a":1,"passed":false}],"events":[{"kind":"mark","name":"panic"}]}
+    , .{ .allocate = .alloc_always });
+    const report = Report{
+        .target = "prop",
+        .host_target = "arm64mac",
+        .profile = "default",
+        .command = "run",
+        .outcome = "finding",
+        .baseline_path = "b.json",
+        .baseline_status = "matched",
+        .examples = &.{.{
+            .name = "bad_ver",
+            .revision = "1",
+            .input_path = try std.fs.path.join(a, &.{ report_dir, "ex0.bin" }),
+            .input_sha256 = "0000",
+            .outcome = "rejected",
+            .termination = .{ .exit_code = 1 },
+            .finding_kind = "trace_violation",
+            .trace_rules_passed = false,
+            .diagnostics = trace_json,
+        }},
+        .exploration = .{
+            .status = "passed",
+            .attempted = 100,
+            .accepted = 5,
+            .rejected = 95,
+        },
+        .goals = .{
+            .status = "unreached",
+            .required = true,
+            .declared = 1,
+            .reached = 0,
+            .unreached = &.{"parsed"},
+        },
+    };
+    var diag: ReportDiagnostics = .{
+        .examples = try a.dupe(ExampleDiagnostics, &.{.{
+            .reject_reason = .decode_version,
+            .shown_mismatch = .{
+                .example = "bad_ver",
+                .expected_sha256 = "aaaa",
+                .actual_sha256 = "bbbb",
+                .shown_text = "Shown(42)",
+            },
+            .walk_snapshot = .{
+                .phase = 4,
+                .depth = 3,
+                .state = "{ x: 3 }",
+                .event = "Inc",
+                .trace = "Inc\nInc\nInc",
+            },
+        }}),
+        .exploration = .{
+            .decode_rejected = 10,
+            .property_rejected = 25,
+            .model_outside = 60,
+            .model_mode = 3,
+            .elapsed_ms = 1000,
+            .last_new_edge_ms = 200,
+            .unmatched_marks = try a.dupe([]const u8, &.{"parse"}),
+        },
+    };
+    diag.exploration.model_outside_rules[4] = 48;
+
+    const md = try formatAgentReport(a, report, report_dir, diag);
+    try std.testing.expect(std.mem.indexOf(u8, md, "saved_example_drift") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "high_rejection_rate") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "model_outside_storm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "decode_failed (decode_version)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "decode 10, property 25, model_outside 60") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "walk crash snapshot (phase `walk_step`, depth 3)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "failed trace rule (Forbidden)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "possible typo for `parsed`: observed unmatched mark/region `parse`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "coverage plateau: no new edges/features after 200 ms of 1000 ms elapsed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, md, "always` rule #4 rejected 48 of 60") != null);
 }

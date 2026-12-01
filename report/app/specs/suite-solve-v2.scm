@@ -1,0 +1,17 @@
+(test "Solve renders DRUP certification, vacuity badge, UNSAT core, dropped hypotheses, and diagnostics"
+  (setup (initial-location "/#/solve/6?token=abcd"))
+  (steps
+    (stub-http "solve v2" :url "/api/solve/6" :status 200 :body "{\"target\":[{\"target_id\":6,\"name\":\"ProtocolSpec\",\"kind\":\"solve\",\"status\":\"finding\"}],\"claims\":[{\"claim_id\":1,\"name\":\"vacuous_rule\",\"verdict\":\"Vacuous\",\"vacuous\":1,\"expect_mode\":\"Satisfiable\",\"certified\":1,\"proof_steps\":42,\"clauses\":200,\"conflicts\":10,\"conflict_budget\":1000,\"unsat_core_json\":\"[\\\"lo <= hi\\\",\\\"lo >= 100\\\",\\\"hi <= 50\\\"]\",\"dropped_hypotheses_json\":\"[\\\"extra_flag\\\"]\",\"diagnostic_json\":\"{\\\"kind\\\":\\\"vacuous\\\"}\"}],\"variables\":[],\"eval_nodes\":[],\"blast_ops\":[]}")
+    (run-effect 1)
+    (expect-text (test-id "suite-target-title") "ProtocolSpec")
+    (expect-text (test-id "solve-verdict") "vacuous_rule · Vacuous")
+    (expect-text (test-id "solve-certified-badge") "✓ DRUP-certified · 42 steps")
+    (expect-text (test-id "solve-vacuous-badge") "! Vacuous premise")
+    (expect-text (test-id "solve-expect-badge") "Expect: Satisfiable")
+    (expect-visible (text "Minimal unsatisfiable core (UNSAT core)"))
+    (expect-visible (text "lo <= hi"))
+    (expect-visible (text "lo >= 100"))
+    (expect-visible (text "Unused / dropped hypotheses"))
+    (expect-visible (text "extra_flag"))
+    (expect-visible (text "Solver diagnostics"))
+  ))

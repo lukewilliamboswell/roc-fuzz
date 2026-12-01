@@ -429,26 +429,65 @@ Using `step_target` comes with two costs that reward iteration:
   constraints, use xref:solve.adoc#prove-facts-about-integer-arithmetic[`Solve`]
   to repair proposals into valid states.
 
+== Liveness, fairness, and larger state spaces
+
+* *Liveness and fairness rules:* Add `Model.eventually(name, pred)` and
+  `Model.leads_to(name, trigger, response)` alongside `Model.weakly_fair` and
+  `Model.strongly_fair` assumptions. When a liveness rule fails, `Model.explore`
+  returns `Unfulfilled({ rule, stem, cycle })` — either a finite halting trace
+  or a repeating fair lasso counterexample whose loop-back step is recorded in
+  the suite report.
+* *Scalability controls:* Use `Model.canonical_bag` and `Model.renumber_ids` in
+  `options.key` for symmetry reduction, `options.max_states` to bound explored
+  states cleanly, `options.independent` for sleep-set partial-order reduction
+  (automatically disabled with a suite note when step rules, temporal rules, or
+  fingerprint dedup are active), and `options.dedup: Fingerprint128(Model.blake3_fingerprint)`
+  for compact 128-bit state deduplication.
+
+== Prove unbounded properties symbolically with `Solve`
+
+For machines whose state consists of fixed-width bitvectors, express transitions
+as a `Model.SymbolicMachine` and prove properties across all bit-width values
+without enumerating states:
+
+* `Model.prove_inductive` / `prove_inductive_target` checks 1-step induction
+  (`init => I` and `I & step => I'`).
+* `Model.bmc` / `bmc_target` searches symbolically for counterexamples up to a
+  chosen depth `k` (returning bounded status `passed_bounded` when none exist).
+* `Model.prove_k_inductive` / `prove_k_inductive_target` strengthens induction
+  automatically up to `max_k` steps, and `Model.find_goal` solves for a concrete
+  trace reaching a named `sometimes` goal.
+
+== Test specification strength with mutants
+
+`Model.check_mutants` and `Model.mutants_target` verify that your baseline model
+holds and then run each seeded defect mutant against the same rules. Any mutant
+that survives points to an untested branch or missing invariant; suite runs
+execute each mutant in an isolated subprocess and record the mutation score
+alongside the paired specification target.
+
 == Know the limits
 
-* *A search covers only the small world you list.* Exhausting six keys says
-  nothing about a seventh key, or about a fork at a bit where those six never
-  diverge. Pair the search with a fuzz target to cover the wider space.
-* *A search keeps every visited state in memory* and skips any state equal to
-  one already seen. Keep the small world compact, and make sure `==` and any
-  search `key` distinguish everything that `step` and `rules` inspect.
+* *A finite search covers only the small world you list.* Exhausting six keys
+  says nothing about a seventh key. Pair `explore` with `walk_target` /
+  `step_target` for fuzzing, or with `Model.prove_k_inductive` for symbolic
+  proofs across full bit widths.
+* *A search keeps every visited state in memory* unless `max_states` or
+  `Fingerprint128` dedup is configured. Make sure `==` and any search `key`
+  distinguish everything that `step` and `rules` inspect.
 * *Goals grade a campaign; they do not steer it.* The first input to reach a
-  goal counts as new coverage so the corpus retains a witness, but nothing
-  guides exploration toward a goal no input has reached yet.
-* *Only a search checks `always_reachable`*, and doing so stores the outgoing
-  transitions of every visited state in memory. Fuzz targets do not check
-  `always_reachable`.
-* *Roc code cannot catch a crash.* A crash or integer overflow inside the code
-  under test aborts a search, and `roc test` reports the failed `expect` with
-  the crash message and no trace. Under a fuzzer, the runner saves the crashing
-  input: an `apply_target`'s `show` prints the decoded event path without
-  running it (so the last event of the minimized input is the one that
-  crashed), whereas a `walk_target`'s `show` must execute the walk to decode
-  the bytes and therefore crashes as well.
+  goal counts as new coverage so the corpus retains a witness; use
+  `Model.find_goal` or `Solve.mint_examples` when you want solver-minted seeds
+  for a hard-to-reach state.
+* *Only `explore` checks `always_reachable`, `eventually`, `leads_to`,
+  `weakly_fair`, and `strongly_fair`*, and doing so stores the outgoing
+  transitions of visited states. Fuzz targets and symbolic engines reject or
+  skip temporal rules accordingly.
+* *Crash recovery:* In plain `roc test`, a crash inside `step` aborts with the
+  crash message alone. Under `TARGET suite`, `explore_target` writes pre-step
+  binary snapshots into shared memory so the supervisor recovers the crashing
+  state, event, and `Model.replay` trace as a `Crashed` finding; under fuzzing,
+  `walk_target` replays crashing inputs in diagnostic mode post-crash to recover
+  the failing prefix without adding hot-loop overhead.
 
 The link:api/Model/index.html[`Model` API reference] documents every function.
