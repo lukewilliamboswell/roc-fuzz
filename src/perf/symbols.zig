@@ -935,12 +935,13 @@ pub fn classifySymbol(name: []const u8) Kind {
 /// closure on one of their lines. The test below keeps the lists in step
 /// with platform/main.roc.
 pub const platform_main_functions = [_][]const u8{
-    "build_for_host",         "target_count_for_host", "selected",         "name_for_host",
-    "example_count_for_host", "example_for_host",      "goals_for_host",   "run_for_host!",
-    "show_for_host",          "kind_for_host",         "budgets_for_host", "plan_for_host",
-    "bench_floor_for_host!",
+    "build_for_host",         "target_count_for_host",   "selected",               "name_for_host",
+    "example_count_for_host", "example_for_host",        "goals_for_host",         "run_for_host!",
+    "show_for_host",          "kind_for_host",           "mutant_count_for_host",  "mutant_name_for_host",
+    "mutant_target_for_host", "mutant_seconds_for_host", "paired_target_for_host", "budgets_for_host",
+    "plan_for_host",          "bench_floor_for_host!",
 };
-pub const platform_main_lines = [_]u32{ 70, 73, 76, 79, 82, 85, 88, 91, 94, 97, 100, 103, 106 };
+pub const platform_main_lines = [_]u32{ 78, 81, 84, 87, 90, 93, 96, 99, 102, 105, 108, 111, 114, 117, 120, 123, 126, 129 };
 
 /// The kind of a frame of `module` named `name`; see `platform_main_functions`.
 pub fn kindForFrame(module: []const u8, name: []const u8) Kind {
@@ -982,7 +983,7 @@ test "platform main functions match platform/main.roc" {
     }
     try std.testing.expectEqual(platform_main_functions.len, found);
     try std.testing.expectEqual(platform_main_lines.len, found);
-    try std.testing.expect(isPlatformMain("main:91#2"));
+    try std.testing.expect(isPlatformMain("main:99#2"));
     try std.testing.expect(!isPlatformMain("main:18#1"));
     try std.testing.expect(!isPlatformMain("push"));
     try std.testing.expectEqual(Kind.roc, kindForFrame("main", "push"));
