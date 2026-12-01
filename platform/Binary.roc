@@ -3,6 +3,9 @@
 ## types opt in with both declarations. This encodes logical values, not storage.
 Binary := [].{
 
+	## Errors returned while identifying or decoding a binary input.
+	DecodeError : [MalformedInput, BudgetExceeded, UnsupportedVersion(U8)]
+
 	## Parser cursor. Decoding permits at most 4,096 value nodes and 128 total
 	## containers, conservatively bounding recursion as well as aggregate work.
 	State := { bytes : List(U8), nodes : U64, containers : U64 }
@@ -468,7 +471,7 @@ Binary := [].{
 	}
 
 	## Decode a version-one encoded-value input, enforcing all input budgets.
-	decode : List(U8) -> Try(a, [MalformedInput, BudgetExceeded, ..errs]) where [a.Parseable(errs)]
+	decode : List(U8) -> Try(a, DecodeError) where [a.Parseable(errs)]
 	decode = |input| {
 		Shape : a
 		parse_shape = Shape.parser_for(Format.Default)
@@ -477,9 +480,15 @@ Binary := [].{
 		}
 		match input {
 			[82, 70, 90, 1, 1, .. as bytes] => {
-				read = parse_shape(State.{ bytes, nodes: 4096, containers: 128 })?
+				read = parse_shape(State.{ bytes, nodes: 4096, containers: 128 }).map_err(
+					|err| match err {
+						BudgetExceeded => BudgetExceeded
+						_ => MalformedInput
+					},
+				)?
 				if (read.rest.bytes.is_empty()) Ok(read.value) else Err(MalformedInput)
 			}
+			[82, 70, 90, version, ..] if version != 1 => Err(UnsupportedVersion(version))
 			_ => Err(MalformedInput)
 		}
 	}
@@ -490,11 +499,12 @@ Binary := [].{
 
 	## Identify generated entropy and encoded values. Bare bytes are entropy;
 	## a reserved format prefix with an unsupported version or form is rejected.
-	form : List(U8) -> Try([Entropy(List(U8)), Encoded], [MalformedInput])
+	form : List(U8) -> Try([Entropy(List(U8)), Encoded], [MalformedInput, UnsupportedVersion(U8)])
 	form = |input|
 		match input {
 			[82, 70, 90, 1, 0, .. as bytes] => Ok(Entropy(bytes))
 			[82, 70, 90, 1, 1, ..] => Ok(Encoded)
+			[82, 70, 90, version, ..] if version != 1 => Err(UnsupportedVersion(version))
 			[82, 70, 90, ..] => Err(MalformedInput)
 			_ => Ok(Entropy(input))
 		}
@@ -709,8 +719,13 @@ expect {
 	decoded == Err(MalformedInput)
 }
 
-expect Binary.form([82, 70, 90, 2, 1]) == Err(MalformedInput)
+expect Binary.form([82, 70, 90, 2, 1]) == Err(UnsupportedVersion(2))
 expect Binary.form([82, 70, 90, 1, 2]) == Err(MalformedInput)
+expect {
+	decoded : Try(U8, _)
+	decoded = Binary.decode([82, 70, 90, 2, 1])
+	decoded == Err(UnsupportedVersion(2))
+}
 expect Binary.form([3, 2, 1]) == Ok(Entropy([3, 2, 1]))
 expect Binary.form(Binary.entropy([3, 2, 1])) == Ok(Entropy([3, 2, 1]))
 

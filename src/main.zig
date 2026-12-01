@@ -52,6 +52,9 @@ var host_initialized = false;
 /// more for each call; see `heldTarget`. Everything allocated while it is
 /// built is bookkeeping, so no input and no observation sees it.
 var held_target: ?*abi.Target = null;
+/// Retains the top-level target box across `--mutant=SLOT` substitution so its
+/// closures remain valid and allocation counters stay untouched.
+var root_held_target: ?*abi.Target = null;
 var building_target = false;
 var selected_target: u64 = 0;
 var selected_name: [1025]u8 = undefined;
@@ -450,13 +453,20 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
         quality.breadcrumbAppend(encoded.items());
         return;
     }
+    if (tag_number == 28) {
+        quality.breadcrumb(encoded.items());
+        return;
+    }
     const compact_tag = tag_number & 0xff;
     if (compact_tag >= 24 and compact_tag <= 27) {
         quality.healthModel(@intCast(compact_tag), tag_number >> 8);
         return;
     }
-    if (tag_number < 1 or tag_number > 11) selectionError("invalid Roc suite telemetry tag");
-    suite_wire.emitRaw(@fromBackingInt(@intCast(tag_number)), encoded.items());
+    if ((tag_number >= 1 and tag_number <= 11) or tag_number == 29) {
+        suite_wire.emitRaw(@fromBackingInt(@intCast(tag_number)), encoded.items());
+        return;
+    }
+    selectionError("invalid Roc suite telemetry tag");
 }
 
 comptime {
@@ -607,6 +617,7 @@ fn prepareExamples(allocator: std.mem.Allocator) ![]const quality.Example {
             .name = try allocator.dupe(u8, prepared.name.asSlice()),
             .revision = try allocator.dupe(u8, prepared.revision.asSlice()),
             .bytes = try allocator.dupe(u8, prepared.bytes.items()),
+            .shown_sha256 = try allocator.dupe(u8, prepared.shown_sha256.asSlice()),
         };
     }
     return examples;
@@ -736,6 +747,7 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
     for (reached, 0..) |*name, index| name.* = goal_tracker.name(goal_tracker.reached()[index]);
     return .{
         .accepted = status == 0,
+        .reject_reason = quality.RejectReason.fromStatus(status),
         .metric_valid = engine.complete() and (status != 0 or engine.region_count > 0),
         .trace_rules_passed = engine.trace_rules_passed,
         .capture_complete = engine.capture_complete,
@@ -794,11 +806,17 @@ fn dispatchProfile(argc: *c_int, argv: *[*][*:0]u8) void {
     });
 }
 
+fn pairedTargetName(allocator: std.mem.Allocator) ![]const u8 {
+    const paired = abi.roc_star_paired_target(heldTarget(), selected_target);
+    defer paired.decref(&roc_host);
+    return allocator.dupe(u8, paired.asSlice());
+}
+
 /// The bench kind of a suite member, from its `kind` field; null for a
 /// property.
 fn benchKind(index: u64) ?bench_command.Kind {
     return switch (abi.roc_star_kind(heldTarget(), index)) {
-        .property, .model_explore, .solve => null,
+        .property, .model_explore, .model_mutants, .fuzz_mutants, .solve => null,
         .workload => .workload,
         .scenario => .scenario,
     };
@@ -807,7 +825,9 @@ fn benchKind(index: u64) ?bench_command.Kind {
 fn suiteKind(index: u64) suite.Kind {
     return switch (abi.roc_star_kind(heldTarget(), index)) {
         .property => .fuzz,
+        .fuzz_mutants => .fuzz_mutants,
         .model_explore => .model_explore,
+        .model_mutants => .model_mutants,
         .solve => .solve,
         .workload => .bench_workload,
         .scenario => .bench_scenario,
@@ -840,10 +860,28 @@ fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
     const suite_worker = argc >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "__suite_verify");
     const kind = suiteKind(selected_target);
     if (kind != .solve and kind != .model_explore) {
-        if (suite_worker) selectionError("expected a Model or Solve target");
+        if (suite_worker) selectionError(if (kind == .model_mutants or kind == .fuzz_mutants) "mutant targets require --mutant=SLOT" else "expected a Model or Solve target");
         return;
     }
     if (!suite_worker or !suite_wire.active()) selectionError("use TARGET suite --target=NAME to run a Model or Solve target");
+    var health_path: ?[]const u8 = null;
+    for (2..@as(usize, @intCast(argc))) |i| {
+        const arg = std.mem.span(argv[i]);
+        if (std.mem.startsWith(u8, arg, "--health=")) {
+            if (arg.len > 9) health_path = arg[9..];
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            health_path = arg;
+        }
+    }
+    if (health_path == null) {
+        if (getenv("ROC_STAR_HEALTH_PATH")) |env_path| {
+            const path = std.mem.span(env_path);
+            if (path.len > 0) health_path = path;
+        }
+    }
+    if (health_path) |path| {
+        quality.attachHealth(path) catch selectionError("cannot attach verification health");
+    }
     standalone_worker = true;
     const status = abi.roc_star_run(heldTarget(), selected_target, makeInput(&.{}));
     suite_wire.emit(.verdict, status);
@@ -989,6 +1027,7 @@ fn dispatchQuality(argc: *c_int, argv: *[*][*:0]u8) void {
         .show = &showInput,
         .run_one = &runOne,
         .original_snapshot = &originalSnapshot,
+        .paired_target = &pairedTargetName,
     });
     if (argc.* >= 3 and std.mem.eql(u8, std.mem.span(argv.*[1]), "__quality-explore")) {
         bindSharedEngine();
@@ -1219,6 +1258,8 @@ fn listTargets(count: u64) void {
             .bench_workload => writeOut("\tbench workload"),
             .bench_scenario => writeOut("\tbench scenario"),
             .model_explore => writeOut("\tmodel explore"),
+            .model_mutants => writeOut("\tmodel mutants"),
+            .fuzz_mutants => writeOut("\tfuzz mutants"),
             .solve => writeOut("\tsolve"),
             else => {},
         }
@@ -1318,6 +1359,51 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
     if (setenv("ROC_STAR_SELECTED_TARGET", @ptrCast(&selected_name), 1) != 0) selectionError("cannot pass target selection to workers");
 }
 
+fn selectMutant(argc: *c_int, argv: *[*][*:0]u8) void {
+    var requested: ?u64 = null;
+    var input: usize = 1;
+    var output: usize = 1;
+    const original_count: usize = @intCast(argc.*);
+    while (input < original_count) : (input += 1) {
+        const argument = std.mem.span(argv.*[input]);
+        if (std.mem.eql(u8, argument, "--mutant") or std.mem.startsWith(u8, argument, "--mutant=")) {
+            if (requested != null) selectionError("select at most one --mutant slot");
+            const raw = if (std.mem.eql(u8, argument, "--mutant")) blk: {
+                input += 1;
+                if (input >= original_count) selectionError("--mutant needs a slot index");
+                break :blk std.mem.span(argv.*[input]);
+            } else argument[9..];
+            if (raw.len == 0) selectionError("--mutant needs a slot index");
+            requested = std.fmt.parseUnsigned(u64, raw, 10) catch selectionError("--mutant slot must be an unsigned integer");
+        } else {
+            argv.*[output] = argv.*[input];
+            output += 1;
+        }
+    }
+    argc.* = @intCast(output);
+    if (requested == null) {
+        if (getenv("ROC_STAR_SELECTED_MUTANT")) |inherited| {
+            const raw = std.mem.span(inherited);
+            if (raw.len > 0) {
+                requested = std.fmt.parseUnsigned(u64, raw, 10) catch selectionError("invalid inherited mutant slot");
+            }
+        }
+    }
+    const slot = requested orelse return;
+    const kind = suiteKind(selected_target);
+    if (kind != .model_mutants and kind != .fuzz_mutants) selectionError("--mutant applies only to mutant targets");
+    const count = abi.roc_star_mutant_count(heldTarget(), selected_target);
+    if (slot > count) selectionError("mutant slot is outside the declared inventory");
+    var env_buf: [32]u8 = undefined;
+    const env_val = std.fmt.bufPrintSentinel(&env_buf, "{d}", .{slot}, 0) catch selectionError("mutant slot is too large");
+    if (setenv("ROC_STAR_SELECTED_MUTANT", env_val.ptr, 1) != 0) selectionError("cannot pass mutant selection to workers");
+    if (root_held_target == null) root_held_target = held_target;
+    building_target = true;
+    held_target = abi.roc_star_mutant_target(heldTarget(), selected_target, slot);
+    building_target = false;
+    selected_target = 0;
+}
+
 pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c) c_int {
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     agent.configure(argc, argv);
@@ -1326,19 +1412,11 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     initHost();
     dispatchBench(argc, argv);
     selectTarget(argc, argv);
+    selectMutant(argc, argv);
     dispatchVerification(argc.*, argv.*);
     skipBenchTargets(argc.*, argv.*);
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
     perf.configure(argc, argv);
-    dispatchProfile(argc, argv);
-    if (perf.enabled or (argc.* >= 2 and std.mem.eql(u8, std.mem.span(argv.*[1]), "cost"))) {
-        loadGoals();
-        perf.costCommand(argc.*, argv.*);
-        perf.prepareKeepCost(argc.*, argv.*);
-        // Agent output has no progress lines: the search reports into the log.
-        if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
-    }
-    quality.setPerformanceArguments(perf.forwardedArguments());
     // `TARGET run --help` and the like: the commands share one help.
     const raw_command = argc.* >= 2 and (std.mem.eql(u8, std.mem.span(argv.*[1]), "raw") or std.mem.startsWith(u8, std.mem.span(argv.*[1]), "__"));
     if (!raw_command) for (2..@as(usize, @intCast(argc.*))) |i| {
@@ -1348,6 +1426,19 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
             std.c._exit(0);
         }
     };
+    const active_kind = suiteKind(selected_target);
+    if (active_kind == .model_mutants or active_kind == .fuzz_mutants) {
+        selectionError("use TARGET suite --target=NAME (or --mutant=SLOT) to run a mutant target");
+    }
+    dispatchProfile(argc, argv);
+    if (perf.enabled or (argc.* >= 2 and std.mem.eql(u8, std.mem.span(argv.*[1]), "cost"))) {
+        loadGoals();
+        perf.costCommand(argc.*, argv.*);
+        perf.prepareKeepCost(argc.*, argv.*);
+        // Agent output has no progress lines: the search reports into the log.
+        if (!agent.enabled and (argc.* < 2 or std.mem.eql(u8, std.mem.span(argv.*[1]), "explore") or std.mem.eql(u8, std.mem.span(argv.*[1]), "run"))) perf.shareProgress();
+    }
+    quality.setPerformanceArguments(perf.forwardedArguments());
     dispatchQuality(argc, argv);
     translateFriendlyArgs(argc, argv);
     // Only a process that libFuzzer will drive reaches this point.
@@ -1379,8 +1470,12 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
         reportLeak(physical_live_allocs -| live_before);
     }
     quality.healthFinishStatus(status);
-    if (!engine.complete() or !engine.trace_rules_passed or (status == 0 and engine.region_count == 0)) {
-        writeErr("[roc-star observation failure] invalid metrics, unfinished region or trace rule violation\n");
+    if (!engine.complete() or (status == 0 and engine.region_count == 0)) {
+        writeErr("[roc-star observation failure] invalid metrics or unfinished region\n");
+        finishRocFailure();
+    }
+    if (!engine.trace_rules_passed) {
+        writeErr("[roc-star trace violation] trace rule failed\n");
         finishRocFailure();
     }
     // A budget is judged, and a cost high-water mark recorded, only for a

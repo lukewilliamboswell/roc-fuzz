@@ -58,7 +58,7 @@ expect {
 	made = walked.example(0)
 	made.name == "up to three and down" and made.revision == "2" and walked.show(made.bytes) == Str.inspect(Model.walk(counter, [0, 0, 0, 0]))
 }
-expect walked.example(1) == { name: "retained", revision: "1", bytes: [0, 1] }
+expect walked.example(1) == { name: "retained", revision: "1", bytes: [0, 1], shown_sha256: "" }
 expect Model.walk(counter, [0, 0, 0, 0]).reached == ["reaches three", "comes down from three"]
 
 # A path example holds the bytes its maker returns.

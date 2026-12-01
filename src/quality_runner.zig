@@ -24,10 +24,36 @@ const max_json_len = 32 * 1024 * 1024;
 const max_breadcrumb_len = 64 * 1024;
 const model_histogram_bins = 64 + 18 * 8;
 
-pub const Example = struct { name: []const u8, revision: []const u8, bytes: []const u8 };
+pub const Example = struct { name: []const u8, revision: []const u8, bytes: []const u8, shown_sha256: []const u8 = "" };
 pub const Capture = enum { normal, detailed };
+pub const RejectReason = enum(u8) {
+    none = 0,
+    decode_malformed = 1,
+    property_reject = 2,
+    decode_budget = 3,
+    decode_version = 4,
+
+    pub fn fromStatus(status: u8) RejectReason {
+        return switch (status) {
+            0 => .none,
+            1 => .decode_malformed,
+            2 => .property_reject,
+            3 => .decode_budget,
+            4 => .decode_version,
+            else => .property_reject,
+        };
+    }
+
+    pub fn isDecodeFailure(self: RejectReason) bool {
+        return switch (self) {
+            .decode_malformed, .decode_budget, .decode_version => true,
+            .none, .property_reject => false,
+        };
+    }
+};
 pub const WorkerResult = struct {
     accepted: bool,
+    reject_reason: RejectReason = .none,
     metric_valid: bool,
     trace_rules_passed: bool,
     capture_complete: bool,
@@ -44,12 +70,14 @@ pub const Adapter = struct {
     run_one: *const fn (Allocator, []const u8, Capture) anyerror!WorkerResult,
     show: *const fn (Allocator, []const u8) anyerror![]const u8,
     original_snapshot: ?*const fn (Allocator, []align(64) const u8) anyerror![]const u8 = null,
+    paired_target: ?*const fn (Allocator) anyerror![]const u8 = null,
 };
 
 const WorkerWire = struct {
     format: []const u8,
     metric_version: []const u8,
     accepted: bool,
+    reject_reason: RejectReason = .none,
     metric_valid: bool,
     trace_rules_passed: bool,
     capture_complete: bool,
@@ -618,7 +646,7 @@ pub fn healthFinish(accepted: bool) void {
 
 pub fn healthFinishStatus(status: u8) void {
     const health = worker_health orelse return;
-    if (status == 1) _ = @atomicRmw(u64, &health.decode_rejected, .Add, 1, .monotonic);
+    if (RejectReason.fromStatus(status).isDecodeFailure()) _ = @atomicRmw(u64, &health.decode_rejected, .Add, 1, .monotonic);
     _ = @atomicRmw(u64, if (status == 0) &health.accepted else &health.rejected, .Add, 1, .release);
 }
 
@@ -738,6 +766,7 @@ fn classifyFinding(allocator: Allocator, path: []const u8, span: LogSpan, termin
         const markers = .{
             .{ "[roc-star invalid observation]", "invalid_observation" },
             .{ "[roc-star observation failure]", "invalid_observation" },
+            .{ "[roc-star trace violation]", "trace_violation" },
             .{ "[roc-star budget exceeded]", "performance_budget" },
             .{ "[roc crashed]", "roc_crash" },
             .{ "[roc expect failed]", "assertion" },
@@ -1356,6 +1385,7 @@ fn worker(allocator: Allocator, argc: usize, argv: [*][*:0]u8, adapter: Adapter)
         .format = worker_format,
         .metric_version = metric_version,
         .accepted = result.accepted,
+        .reject_reason = result.reject_reason,
         .metric_valid = result.metric_valid,
         .trace_rules_passed = result.trace_rules_passed,
         .capture_complete = result.capture_complete,
@@ -1782,6 +1812,7 @@ fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !voi
             try evidence.put(allocator, key, data);
         }
         try report_json.object.put(allocator, "suite_finding_evidence", .{ .object = evidence });
+        if (current_paired_target.len > 0) try report_json.object.put(allocator, "paired_target_name", .{ .string = current_paired_target });
         suite_wire.emit(.fuzz_report, report_json);
         const status: u8 = if (commandIs(report.outcome, "passed"))
             (if (commandIs(report.baseline_status, "improved")) 5 else 0)
@@ -1810,6 +1841,7 @@ fn printConsole(allocator: Allocator, report: Report, report_dir: []const u8) !v
 var supervisor_executable: []const u8 = "";
 var invocation: []const []const u8 = &.{};
 var current_target: []const u8 = "";
+var current_paired_target: []const u8 = "";
 /// The baseline options of this invocation, which an `accept` it suggests
 /// must repeat.
 var baseline_option: ?[]const u8 = null;
@@ -1965,11 +1997,11 @@ fn logFacts(allocator: Allocator, path: []const u8, span: LogSpan) LogFacts {
     if (got <= 0) return .{};
     const text = bytes[0..@intCast(got)];
     const markers = [_][]const u8{
-        "[roc crashed]",                   "[roc expect failed]",
-        "[roc-star budget exceeded]",      "[roc-star leak]",
-        "[roc-star invalid observation]",  "[roc-star observation failure]",
-        "roc-star: ",                      "ERROR: libFuzzer",
-        "ALARM: working on the last Unit",
+        "[roc crashed]",                  "[roc expect failed]",
+        "[roc-star budget exceeded]",     "[roc-star leak]",
+        "[roc-star trace violation]",     "[roc-star invalid observation]",
+        "[roc-star observation failure]", "roc-star: ",
+        "ERROR: libFuzzer",               "ALARM: working on the last Unit",
     };
     var messages: std.ArrayList([]const u8) = .empty;
     var witness: ?[]const u8 = null;
@@ -2901,6 +2933,7 @@ pub fn dispatch(argc: usize, argv: [*][*:0]u8, target_name: []const u8, adapter:
     const executable = std.process.executablePathAlloc(io(), allocator) catch |err| failError(err);
     supervisor_executable = executable;
     current_target = target_name;
+    current_paired_target = if (adapter.paired_target) |get_paired| get_paired(allocator) catch "" else "";
     {
         const args = allocator.alloc([]const u8, argc -| 1) catch |err| failError(err);
         for (args, 1..) |*arg, i| arg.* = std.mem.span(argv[i]);
@@ -3162,4 +3195,44 @@ test "only the extended health file carries a shared region reservoir" {
     defer suite_worker.unmap();
     suite_worker.regions.?.accepted_inputs = 17;
     try std.testing.expectEqual(@as(u64, 17), suite.regions.?.accepted_inputs);
+}
+
+test "decode rejection statuses increment decode_rejected without conflating property_reject" {
+    var health: Health = .{};
+    worker_health = &health;
+    defer worker_health = null;
+
+    healthFinishStatus(0);
+    healthFinishStatus(1);
+    healthFinishStatus(2);
+    healthFinishStatus(3);
+    healthFinishStatus(4);
+
+    try std.testing.expectEqual(@as(u64, 1), health.accepted);
+    try std.testing.expectEqual(@as(u64, 4), health.rejected);
+    try std.testing.expectEqual(@as(u64, 3), health.decode_rejected);
+    try std.testing.expectEqual(RejectReason.decode_malformed, RejectReason.fromStatus(1));
+    try std.testing.expectEqual(RejectReason.property_reject, RejectReason.fromStatus(2));
+    try std.testing.expectEqual(RejectReason.decode_budget, RejectReason.fromStatus(3));
+    try std.testing.expectEqual(RejectReason.decode_version, RejectReason.fromStatus(4));
+}
+
+test "classifyFinding distinguishes trace violation from invalid observation" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const log_path = try std.fs.path.join(allocator, &.{ root, "run.log" });
+    defer allocator.free(log_path);
+
+    const trace_msg = "[roc-star trace violation] trace rule failed\n";
+    try writeFile(allocator, log_path, trace_msg);
+    const trace_kind = try classifyFinding(allocator, log_path, .{ .offset = 0, .length = trace_msg.len }, .{ .exit_code = 77 });
+    try std.testing.expectEqualStrings("trace_violation", trace_kind.?);
+
+    const obs_msg = "[roc-star observation failure] invalid metrics or unfinished region\n";
+    try writeFile(allocator, log_path, obs_msg);
+    const obs_kind = try classifyFinding(allocator, log_path, .{ .offset = 0, .length = obs_msg.len }, .{ .exit_code = 77 });
+    try std.testing.expectEqualStrings("invalid_observation", obs_kind.?);
 }

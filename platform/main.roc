@@ -22,7 +22,12 @@ platform "roc-star"
 		"roc_star_example_count": example_count_for_host,
 		"roc_star_goals": goals_for_host,
 		"roc_star_kind": kind_for_host,
+		"roc_star_mutant_count": mutant_count_for_host,
+		"roc_star_mutant_name": mutant_name_for_host,
+		"roc_star_mutant_seconds": mutant_seconds_for_host,
+		"roc_star_mutant_target": mutant_target_for_host,
 		"roc_star_name": name_for_host,
+		"roc_star_paired_target": paired_target_for_host,
 		"roc_star_plan": plan_for_host,
 		"roc_star_run": run_for_host!,
 		"roc_star_show": show_for_host,
@@ -84,7 +89,7 @@ name_for_host = |built, index| selected(built, index).name()
 example_count_for_host : Box(Target), U64 -> U64
 example_count_for_host = |built, index| selected(built, index).example_count()
 
-example_for_host : Box(Target), U64, U64 -> { name : Str, revision : Str, bytes : List(U8) }
+example_for_host : Box(Target), U64, U64 -> { name : Str, revision : Str, bytes : List(U8), shown_sha256 : Str }
 example_for_host = |built, member, index| selected(built, member).example(index)
 
 goals_for_host : Box(Target), U64 -> List(Str)
@@ -98,6 +103,21 @@ show_for_host = |built, index, input| selected(built, index).show(input)
 
 kind_for_host : Box(Target), U64 -> Target.Kind
 kind_for_host = |built, index| selected(built, index).kind()
+
+mutant_count_for_host : Box(Target), U64 -> U64
+mutant_count_for_host = |built, index| selected(built, index).mutant_count()
+
+mutant_name_for_host : Box(Target), U64, U64 -> Str
+mutant_name_for_host = |built, index, slot| selected(built, index).mutant_name(slot)
+
+mutant_target_for_host : Box(Target), U64, U64 -> Box(Target)
+mutant_target_for_host = |built, index, slot| Box.box(selected(built, index).mutant_target(slot))
+
+mutant_seconds_for_host : Box(Target), U64 -> U64
+mutant_seconds_for_host = |built, index| selected(built, index).mutant_seconds()
+
+paired_target_for_host : Box(Target), U64 -> Str
+paired_target_for_host = |built, index| selected(built, index).paired_target()
 
 budgets_for_host : Box(Target), U64 -> List(Target.Budget)
 budgets_for_host = |built, index| selected(built, index).budgets()
