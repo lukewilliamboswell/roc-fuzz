@@ -1,94 +1,121 @@
+[#design-effective-targets]
 = Design effective targets
 
-The first tutorial generated a list of `U8` values. Application behavior also accepts
-records, lists, strings, or domain types. Build a generator that produces values
-close to the operation's useful input domain, then keep the property focused on
-one behavior.
+The first tutorial generated a list of `U8` values. Real applications work with
+records, parsers, domain rules, stateful modules, and performance-sensitive
+algorithms—and most of a real codebase is I/O or wiring around a handful of
+pure, logic-heavy sub-systems.
 
-== Start from the operation
+Testing with roc-star is not all-or-nothing. Slice out the pure sub-systems
+that carry real complexity, choose the target kind that matches your question,
+and evolve each target as you learn more about the domain: before writing an
+implementation (to nail down its contract), during development (to flush out
+edge cases), and after shipping (to lock in regressions and resource bounds).
 
-Choose a function that is fast, deterministic, and easy to call in memory. Write
-the property in one sentence before choosing a generator. If the sentence needs
-several unrelated “and” clauses, make separate targets. Common property shapes
-include:
+[#start-from-the-operation]
+== Start from the sub-system and its correctness oracle
 
-* *Round trip:* decoding an encoded value returns the original value.
-* *Inverse:* an operation followed by its inverse returns the starting value.
-* *Idempotence:* normalizing twice gives the same result as normalizing once.
-* *Invariant:* an operation preserves ordering, length, membership, or another
-rule of the data structure.
-* *Differential:* two independent implementations produce the same result.
-* *Robustness:* arbitrary input may return success or an ordinary error, but
-must not crash or hang.
+A *correctness oracle* is a rule written in code that decides whether an
+output is right for *any* input, without a precomputed table of expected
+answers. Calling a function without an oracle only catches crashes, hangs,
+and memory leaks; it silently passes ordinary wrong answers—returning `41`
+instead of `42`, dropping an element, or misparsing a negative number.
 
-A practical first set might include one target per parser, encoder/decoder
-pair or important business invariant. There is no need to fuzz every function.
-A component whose bugs appear only in sequences of calls is better described as
-a xref:modelling.adoc#describe-the-machine[state machine].
+Choose an operation that is fast, deterministic, and runs in memory—such as a
+parser, encoder/decoder pair, planner, formatter, or business-rule function.
+Write the oracle in one plain sentence before thinking about generators. If
+that sentence needs several unrelated "and" clauses, split it into separate
+targets.
 
-A generator explores only the cases the property can observe. Calling an
-operation without checking its result finds crashes and resource failures, but
-cannot find an ordinary wrong answer.
+Common oracle shapes include:
 
-== Share an executable across properties
+Round trip:: Encoding a value and decoding it back returns the original value.
+  Use this for serializers, parsers, codecs, and text/binary formats.
+Inverse:: Applying an operation followed by its reverse restores the starting
+  value. Use this for split/join, compress/decompress, or reversible transforms.
+Idempotence:: Running an operation twice gives the same result as running it
+  once. Use this for formatters, canonicalizers, deduplicators, and path
+  normalizers.
+Invariant:: A structural or domain rule still holds after the operation—such as
+  sort order, preserved length, conserved totals, membership, or valid bounds.
+  Use this for data structures, schedulers, pricing rules, and filters.
+Differential (reference oracle):: A fast or optimized implementation agrees
+  with a simple, obviously correct reference implementation on every input.
+  Use this when rewriting a slow algorithm, adding caching, or verifying an
+  optimization.
+Robustness:: Arbitrary or malformed input may return `Ok` or an expected `Err`,
+  but must never crash, hang, or leak memory. Use this for untrusted-input
+  parsers—paired with xref:observations.adoc#campaign-goals[campaign goals] so
+  you also verify that valid inputs are reached.
 
-Keep properties independent while compiling their shared library code once.
-Pass existing target values to `Star.suite` instead of combining their assertions
-or adding a selector byte to their input:
+There is no need to fuzz every function in an application. Focus on the
+sub-systems where edge cases hide, and match the tool to the question:
 
-[source,roc]
-----
-target = Star.suite([json_roundtrip, json_limits, xml_events])
-----
+* Use a *fuzz property* (`Fuzz`) for stateless transformations, parsers,
+  encoders, and invariants over structured inputs.
+* Use a xref:modelling.adoc#describe-the-machine[state machine (`Model`)] when
+  bugs only appear across sequences of operations on evolving state.
+* Use a xref:solve.adoc#declare-free-variables-and-a-claim[Solve claim (`Solve`)]
+  when you want a mathematical proof over every possible fixed-width integer
+  value (bounds, wrap-around, bit manipulation) rather than sampled search.
 
-Members may use different input types and generators. Names must be nonempty
-and unique across the suite; nested suites flatten into the same inventory.
-Build one executable and select a property at runtime:
+You can combine all of these—plus performance benchmarks—for the same
+sub-system in one executable using <<combine-tools-with-suite,`Star.suite`>>.
 
-[source,sh]
-----
-roc build --fuzz formats.roc --output=formats
-./formats --list-targets
-./formats --target=json-roundtrip check
-./formats --target=xml-events explore corpus/xml-events --time=60
-----
+== Seeds and generators instead of golden tables
 
-`roc build` uses LLVM by default, as required for coverage instrumentation.
-Omit `--fuzz` for an ordinary build with the same compiler settings. Keep the
-compiler version and build mode consistent when comparing allocation measurements.
-Dev builds (`--opt=dev`, without `--fuzz`) also support ordinary checks, replay
-and measurements. Existing single-target applications retain their commands and
-need no selector.
+Traditional test suites often grow into hundred-row tables of hand-written
+golden input/output pairs. Those tables only check the exact cases you thought
+to write down, and every time a rule or format changes you have to update
+dozens of brittle expected outputs.
 
-The runnable `examples/multipleTargets/main.roc` groups collection and text
-properties from separate modules. `examples/numberFormats.roc` groups signed
-and unsigned decimal round trips. Both applications are exercised by the target
-inventory, including checks, replay, measurements and exploration.
+In roc-star, a small handful of purposeful `Fuzz.example` *seeds* paired with a
+biased typed generator and a real correctness oracle covers dramatically more
+ground—and ages far better. A *seed* is a known starting input that places the
+fuzzer immediately inside interesting code paths. The *corpus* is the directory
+of interesting inputs the fuzzer collects and mutates over time. Coverage-guided
+exploration mutates your few seeds, keeps every mutation that reaches a new
+branch, and discovers edge-case combinations you never anticipated. When a
+domain rule changes, you update one oracle instead of a hundred hardcoded rows.
 
-Each selected property retains its own declared examples, corpus encoding,
-allocation baseline and report identity. Selection follows supervised workers,
-replay, minimization and raw libFuzzer worker processes. Keep separate corpus
-directories for properties whose inputs have different meanings.
+Keep one design rule clear when combining generators and seeds:
+
+* *Generators and seeds control bias.* They steer exploration toward realistic,
+  useful shapes so the campaign spends its time inside real application logic.
+* *Property preconditions or validated input types define validity.* Source
+  examples (`Fuzz.example`) are encoded as binary values; mutated encoded seeds
+  bypass the generator and pass straight through the binary decoder. Any
+  invariant enforced *only* inside the generator can be broken by a mutated
+  seed, so check required preconditions in the property itself (or in a
+  validated domain constructor).
 
 == Generate useful values
 
-roc-star provides generators for numeric values, strings, bytes, and collections.
-Use a bounded generator when the full type includes values that are irrelevant
-or too expensive for this target:
+A generator is a deterministic function that turns raw fuzzer bytes into a
+typed Roc value. roc-star provides generators for numbers, strings, bytes, and
+collections. Use a bounded generator whenever the full type includes values
+that are irrelevant or too expensive for the operation under test:
 
 [source,roc]
 ----
 port = Fuzz.u8_in(1, 255)
 name = Fuzz.str
 payload = Fuzz.list(Fuzz.u8, 1024)
+ratio = Fuzz.f64_in(0.0, 1.0)
 ----
 
-`Fuzz.list(item_generator, maximum_length)` generates a list whose elements come
-from `item_generator`. The maximum is a test-design bound, so choose a size that
-reaches meaningful behavior without making each case slow.
+* `Fuzz.u8_in(low, high)` and `Fuzz.u64_in(low, high)` restrict integers to an
+  inclusive range.
+* `Fuzz.f64` (and `Fuzz.f32`) automatically bias about half of their outputs
+  toward floating-point boundary values—`NaN`, infinities, signed zeros,
+  subnormals, and precision limits—while `Fuzz.f64_in` and `Fuzz.f32_in`
+  produce finite values within inclusive bounds.
+* `Fuzz.list(item_generator, max_len)` generates a list of length `0` through
+  `max_len`. Choose a bound large enough to trigger real behavior without
+  making each execution slow.
 
-Use `Fuzz.map` when the domain value can be constructed from one generated value,
-and `Fuzz.map2` when it needs two:
+Use `Fuzz.map` to transform one generated value into a domain value, and
+`Fuzz.map2` to combine two generators:
 
 [source,roc]
 ----
@@ -100,18 +127,24 @@ non_empty_bytes = Fuzz.map(
 range = Fuzz.map2(
     Fuzz.u8,
     Fuzz.u8,
-    |a, b| if a <= b { start: a, end: b } else { start: b, end: a },
+    |a, b| if a <= b {
+        { start: a, end: b }
+    } else {
+        { start: b, end: a }
+    },
 )
 ----
 
-Constructing valid values directly gives the search more useful executions.
-Generation controls bias; property preconditions or validated input types define
-validity. Encoded examples and their mutations bypass the generator and must
-pass the same validity checks.
+Constructing valid shapes directly gives exploration far more useful executions
+per second, while your property still enforces the preconditions it depends on
+for both generated and decoded inputs.
 
 == Build record inputs
 
-Roc's record-builder syntax can combine a generator for each field:
+Use Roc's `.Fuzz` record-builder syntax to combine a generator for each field
+of a nominal input type. Opt the type into the platform's binary codec with
+`parser_for : _` and `encoder_for : _` so declared examples can be encoded as
+mutable corpus seeds:
 
 [source,roc]
 ----
@@ -127,7 +160,9 @@ input_generator = {
 }.Fuzz
 ----
 
-Use the resulting generator with `Fuzz.target_with`:
+Pass an explicit generator to `Fuzz.target_with` when the generator belongs to
+one target, or when two targets need different generation biases for the same
+type:
 
 [source,roc]
 ----
@@ -140,9 +175,8 @@ target = Fuzz.target_with({
 })
 ----
 
-This explicit form is a good default for a generator used by one target. When a
-named input type owns a reusable generation policy, define its `generator_for`
-method and use `Fuzz.target`:
+When a named input type owns a reusable default generator, define
+`generator_for` on the type and use `Fuzz.target`:
 
 [source,roc]
 ----
@@ -150,6 +184,7 @@ Input := { delimiter : Str, value : Str }.{
     parser_for : _
     encoder_for : _
 
+    generator_for : Fuzz.FuzzEncoding -> Fuzz.Generator(Input)
     generator_for = |_| {
         {
             delimiter: Fuzz.str,
@@ -166,53 +201,271 @@ target = Fuzz.target({
 })
 ----
 
-Both forms produce the same kind of typed target. The
-xref:internals.adoc#understand-generator-dispatch[advanced explanation] describes
-how Roc resolves `generator_for`; using the pattern does not require knowing its
-implementation.
+Both forms produce the same kind of typed target. If your property uses `Star`
+effects (goals, trace rules, or allocation measurements), use `Fuzz.target_with!`
+with an effectful `test!`. See
+xref:internals.adoc#understand-generator-dispatch[generator dispatch] for how
+Roc resolves `generator_for` at compile time.
 
-== Declare examples and regressions
+== Declare examples, seeds, and regressions
+
+Declared examples live directly in your target definition and play two distinct
+roles:
 
 [source,roc]
 ----
 examples: [
     Fuzz.example({ name: "empty", revision: "1", make: || Input.{ delimiter: ",", value: "" } }),
+    Fuzz.example({ name: "several", revision: "1", make: || Input.{ delimiter: ",", value: "one,two,,three" } }),
     Fuzz.saved({ name: "previous-crash", revision: "1", bytes: regression_bytes }),
 ]
 ----
 
-A typed example is encoded into real corpus seed bytes; it does not need an
-inverse generator. Saved declarations keep original artifacts. Every example
-runs independently of corpus retention, exactly once in a fresh process during
-checking or acceptance. Increment revisions when an example's meaning changes.
-The baseline also checks the actual input digest, even if the revision is unchanged:
-an example with a new revision or digest needs `accept` to record its allocation
-ceilings again.
+`Fuzz.example`:: A small, readable, source-authored Roc value. It acts as a
+  deterministic `check` case, a starting seed that biases exploration, and a
+  fixed input for xref:observations.adoc#allocation-ratchets[allocation baselines].
+  roc-star encodes the value directly into mutable corpus seed bytes; no
+  inverse generator is needed.
+`Fuzz.saved`:: An exact binary *witness*—a concrete input saved from an earlier
+  failure or a reached goal (produced by `TARGET retain`). Keeping the original
+  bytes preserves exact generator entropy and storage shape whenever logical
+  encoding alone would not reproduce the same path.
 
-== Handle invalid input deliberately
+Every declared example runs independently of corpus reduction, once in a fresh
+process during `check` and `accept`. Increment `revision` when you intentionally
+change what an example represents. Because allocation baselines also check each
+example's input digest, changing either the revision or the produced bytes
+requires running `accept` to record fresh
+xref:observations.adoc#allocation-ratchets[allocation ceilings].
 
-An ordinary invalid input is not automatically a fuzzing failure. A parser may
-return `Err` for malformed text and still satisfy a robustness property. Return
-`Fuzz.keep` when the observed result is allowed.
+[#handle-invalid-input-deliberately]
+== Handle invalid input deliberately and evolve the target
 
-Prefer a generator that creates valid domain values. Return `Fuzz.reject` when a
-precondition is awkward to encode and the generated case is outside the property
-you are testing. Do not use `crash` or `expect` to reject such a case; those mean
-roc-star found a failure worth saving.
+An invalid input is not automatically a bug. Distinguish three outcomes clearly:
 
-Watch the report's attempted, accepted and rejected counts. If most inputs are
-rejected, redesign the generator so the campaign spends more time in the code
-that matters.
+* *Return `Fuzz.keep`* when the input is in scope and the result satisfies your
+  oracle. Under a robustness property, a parser returning `Err` on malformed
+  text is an expected result, so return `Fuzz.keep`.
+* *Return `Fuzz.reject`* when a generated or mutated input breaks a
+  precondition outside the property you are testing (for example, a mutated
+  seed whose length exceeds a bound or violates a cross-field constraint).
+* *Call `crash` or `expect`* only when your oracle finds a real defect worth
+  saving, replaying, and minimizing. Never use `crash` or `expect` to discard
+  out-of-scope inputs.
+
+Treat your first target as a starting point and iterate as you learn from its
+reports. Watch the report's `attempted`, `accepted`, and `rejected` counts: if
+most inputs are rejected, tighten the generator so it constructs valid values
+directly. When you discover an edge case or uncovered code path, add a
+purposeful `Fuzz.example` seed or declare
+xref:observations.adoc#campaign-goals[campaign goals] to confirm exploration
+reaches it.
+
+[#combine-tools-with-suite]
+== Combine tools for a sub-system with `Star.suite`
+
+A single sub-system rarely has only one kind of question. You might verify its
+encoding with a `Fuzz` property, exhaustively search its state transitions with
+`Model.explore_target`, prove its index arithmetic with `Solve.prove_target`,
+and track its scaling cost with `Bench.workload` and `Bench.scenario`.
+
+Pass any mix of `Target` values to `Star.suite` to compile shared library code
+once into a single executable while keeping every target independent—never cram
+unrelated assertions into one property or add a manual selector byte to its
+input:
+
+[source,roc]
+----
+target = Star.suite([
+    json_roundtrip,
+    json_limits,
+    state_search,
+    offset_proof,
+    encode_and_parse_bench,
+    config_scenario,
+])
+----
+
+Members may use different input types, generators, and target kinds. Names must
+be nonempty and unique across the suite; nested suites flatten into one
+inventory. Select an individual target at runtime, or list what the executable
+contains:
+
+[source,sh]
+----
+roc build --fuzz formats.roc --output=formats
+./formats --list-targets
+./formats --target=json-roundtrip check
+./formats --target=json-limits explore .roc-star/corpus/json-limits --time=60
+----
+
+To run *every* member of a suite in sequence—correctness checks, model
+searches, proofs, and benchmarks—and browse the combined evidence, see
+xref:performance.adoc#inspect-a-suite-report[running a suite and opening its
+SQLite report].
+
+[#organize-and-name-suites]
+=== Organize and name suites
+
+Prefer grouping related targets into a single `Star.suite` rather than creating
+a separate application file for each property, model, proof, or benchmark:
+
+* *One compilation per sub-system.* Shared application modules compile once, so
+  adding a new property, proof, or workload to an existing suite is cheap.
+* *One unified report.* `TARGET suite` runs every discipline in sequence into
+  one SQLite file, and paired targets (such as a `Model.explore_target` linked
+  to its `Model.walk_target` via `paired_target_name`) connect automatically in
+  the report.
+* *Compose across modules with nested suites.* Give each module or domain area
+  its own `targets : List(Target)` or nested `Star.suite(...)`, then combine
+  them in one top-level `main.roc`. Nested suites flatten into one inventory,
+  keeping target definitions close to the modules they test without multiplying
+  executables.
+
+Split into a separate suite application only when two sub-systems are
+independent, carry very different build times or dependencies, or are owned by
+different teams.
+
+A practical repository layout keeps quality suites separate from the shipped
+application:
+
+[source,text]
+----
+src/                         # Shipped application (no roc-star dependency)
+quality/
+  main.roc                   # Top-level Star.suite (or one folder per sub-system)
+  Parser.roc                 # Targets for the parser slice
+  Queue.roc                  # Model + Bench targets for the queue slice
+  regressions/               # Version-controlled Fuzz.saved witnesses from `retain`
+  parser-roundtrip_baseline.json
+.roc-star/                   # Gitignored working corpora, reports, and worst-case caches
+----
+
+For a multi-file suite, give it its own directory with `main.roc` as the
+application root so editor tooling discovers the project naturally.
+
+Clear, stable names make `--target=NAME`, baseline files, and suite reports
+easy to read:
+
+* *Target names:* must be nonempty and unique across the flattened suite.
+  Prefer short, lowercase kebab-case names prefixed by sub-system when a suite
+  covers several modules (such as `parser-roundtrip`, `parser-limits`,
+  `queue-search`, `queue-walk`, `queue-drain-bench`). Keep target names stable
+  once you commit allocation baselines or maintain persistent corpora, because
+  the default baseline file is `<target-name>_baseline.json` and `--target`
+  matches the declared name.
+* *Seed and example names (`Fuzz.example`, `Fuzz.saved`):* name them for the
+  domain corner or regression they represent (`empty-input`, `unicode-delimiter`,
+  `issue-42-overflow`), not `case-1` or `case-2`, so baseline diffs and failure
+  summaries explain themselves.
+* *Goal and region names (`with_goals`, `Star.mark!`, `Star.measure!`):* use
+  short phrases describing the behavior or stage (`"parsed a document"`,
+  `"refused invalid utf8"`, `"decode"`). Goal names are capped at 128 bytes.
+* *Workload and scenario names (`Bench`):* describe the operation and shape
+  (`"steady state"`, `"parse 500-number document"`) so growth findings read
+  like plain sentences.
+
+[#choose-a-build-mode]
+=== Choose `--fuzz`, `--debug`, or both
+
+`roc build` compiles with LLVM optimization (`--opt=speed`) by default. The two
+flags you choose between for roc-star executables are `--fuzz` (which adds
+coverage counters, comparison-tracing hooks, and stack-depth tracking) and
+`--debug` (which embeds DWARF symbol and source-line information without
+changing how the code runs):
+
+[cols="2,2,3,3",options="header"]
+|===
+|Build command |What it includes |Use it for |Trade-off
+
+|`roc build --fuzz`
+|Coverage counters, comparison tracing, stack-depth tracking
+|Coverage-guided exploration (`run`, `explore`), cost-guided search
+(`explore --maximize`), `MaxStackBytes` budgets, and `--shrink-findings`
+|Comparison hooks inflate CPU time and retired instructions several-fold;
+without `--debug`, `profile` and `bench` show raw addresses instead of Roc
+functions and source lines
+
+|`roc build --debug`
+|DWARF function names, inlined frames, and source lines (no coverage hooks)
+|Undistorted `bench` and `profile` measurements with source attribution; also
+runs `Solve`, `Model.explore_target`, `check`, `accept`, `replay`, and
+`measure`
+|No coverage-guided exploration (`suite` checks declared examples and baselines
+only and flags the `fuzz` stage with a caveat) and no `stack_bytes` /
+`MaxStackBytes` tracking
+
+|`roc build --fuzz --debug`
+|Both coverage instrumentation and DWARF debug info
+|Fuzz exploration plus readable coverage views in `profile` (showing which Roc
+functions and lines examples or a corpus reached, and `stack_bytes`), or
+running `suite --only=solve,model,fuzz,profile` for coverage inspection
+|Still carries `--fuzz` instrumentation overhead—do not trust `bench` or raw
+CPU shares from this build
+
+|`roc build --opt=dev`
+|Fast dev backend (no `--fuzz`)
+|Quick local compile loop for `check`, `replay`, and `measure` while iterating
+on target wiring
+|No coverage-guided exploration and slower execution than `--opt=speed`; do not
+compare allocations or timings across different build modes
+|===
+
+For a mixed `Star.suite` that contains both `Fuzz` properties and `Bench`
+workloads, build the same entry point twice—once with `--fuzz --debug` (or
+`--fuzz`) for exploration and once with `--debug` for undistorted performance
+measurements—writing to distinct output paths:
+
+[source,sh]
+----
+# 1. Correctness proofs, model search, and coverage-guided fuzz exploration
+roc build --fuzz --debug quality/main.roc --output=quality-fuzz
+./quality-fuzz suite --only=solve,model,fuzz --time=60 --db=verify.sqlite
+
+# 2. Undistorted profiling and benchmark growth checks with full source lines
+roc build --debug quality/main.roc --output=quality-bench
+./quality-bench suite --only=profile,bench --db=perf.sqlite
+----
+
+If you only need a fast single-pass check of proofs, model searches, declared
+examples, allocation baselines, and accurate benchmarks (without fuzz
+exploration), a single `roc build --debug` and `./quality-bench suite` covers
+all of them. Pure `Model.check` and `Solve.prove` `expect` tests need no
+`roc build` at all: run `roc test` (or `roc test --opt=speed` for heavier
+proofs and searches).
+
+Keep the compiler version and build mode consistent whenever you compare
+allocation baselines or benchmark numbers. Single-target executables need no
+`--target` selector.
+
+The repository includes runnable suite examples:
+`examples/multipleTargets/main.roc` groups collection and text fuzz properties
+from separate modules; `examples/numberFormats.roc` groups signed and unsigned
+decimal round trips; and `examples/bench/jsonBench.roc` pairs a fuzz property
+with `Bench.workload` and `Bench.scenario` targets in the same suite.
+
+Each property in a suite keeps its own declared examples, corpus encoding,
+allocation baseline, and report identity. `--target=NAME` propagates across
+supervised workers, `replay`, `minimize`, and `raw` libFuzzer mode. Keep
+separate corpus directories for properties whose inputs have different types or
+meanings.
 
 == Keep saved inputs meaningful
 
-A saved entropy witness uses the target's generator; changing that generator
-can make it produce a different typed value. Encoded witnesses use the format
-parser instead, so their meaning depends on the parser and input type. Keep
-the relevant definitions stable when a corpus or failure matters, and retain
-the original bytes and matching executable for exact historical reproduction.
+Saved witnesses come in two forms:
 
-The link:api/index.html[generated API reference] lists all generators and
-combinators. When the target produces useful values and passes a short smoke
-run, xref:observations.adoc#campaign-goals[declare what its campaigns must reach]
-and xref:campaigns.adoc#tune-a-run[tune longer runs].
+* An *entropy witness* passes through the target's generator, so changing the
+  generator can make the same bytes decode to a different typed value.
+* An *encoded witness* passes through the input type's binary parser, so its
+  meaning depends on the input type and parser.
+
+Keep the relevant definitions stable while a corpus or regression matters, and
+retain the original bytes alongside the matching executable when exact
+historical reproduction is required. See
+xref:internals.adoc#binary-inputs-and-witness-identity[binary inputs and witness
+identity] for the binary format details.
+
+The link:api/index.html[generated API reference] lists every generator and
+combinator. Once your target produces useful values and passes a short smoke
+run, xref:observations.adoc#campaign-goals[declare what its campaigns must
+reach] and xref:campaigns.adoc#tune-a-run[tune longer runs].

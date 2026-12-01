@@ -188,7 +188,7 @@ Fuzz := [].{
 						measured = Star.measure!("$property", || property!(value))
 						match measured.value {
 							Keep => 0
-							Reject => 1
+							Reject => 2
 						}
 					}
 					Err(_) => 1

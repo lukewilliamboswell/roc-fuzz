@@ -57,9 +57,16 @@ Engine := [].{
 	## `compile`, with further claims built over the same free variables for
 	## questions to assume.
 	compile_with : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
-	compile_with = |decls, raw, raw_extras| {
+	compile_with = |decls, raw, raw_extras| build(decls, raw, raw_extras, Circuit.new({}))
+
+	## Compile once with operator-level clause accounting enabled.
+	compile_report : List(Decl), Term, List(Term) -> Try(Compiled, Term.Fault)
+	compile_report = |decls, raw, extras| build(decls, raw, extras, { ..Circuit.new({}), profile: Tracked({ attributed: 0, ops: Dict.empty() }) })
+
+	build : List(Decl), Term, List(Term), Circuit.Net -> Try(Compiled, Term.Fault)
+	build = |decls, raw, raw_extras, initial| {
 		term = Term.elaborate(raw)?
-		var $net = Circuit.new({})
+		var $net = initial
 		var $inputs = List.with_capacity(decls.len())
 		var $free = []
 		var $domain = Circuit.yes
@@ -331,9 +338,16 @@ Engine := [].{
 	## does, for a formula that was built but not loaded.
 	fresh : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try(Answer, Term.Fault)
 	fresh = |compiled, wanted, proposed, assumed, budget| {
-		sat = load(compiled, wanted)?
-		(_, answer, _) = run(sat, asked(compiled, wanted), proposed, assumed, budget)?
+		(answer, _) = fresh_detail(compiled, wanted, proposed, assumed, budget)?
 		Ok(answer)
+	}
+
+	## Keep the solver counters for each verdict, including successful answers.
+	fresh_detail : Compiled, [Holding, Failing], List(U64), List(U64), U64 -> Try((Answer, Effort), Term.Fault)
+	fresh_detail = |compiled, wanted, proposed, assumed, budget| {
+		sat = load(compiled, wanted)?
+		(_, answer, spent) = run(sat, asked(compiled, wanted), proposed, assumed, budget)?
+		Ok((answer, spent))
 	}
 
 	## One answer to the question, or `Nothing` when the solver shows there is
@@ -358,7 +372,7 @@ Engine := [].{
 	## bit differ, and the same solver carries on. `stopped` says why the list
 	## ends: `Finished` when there are no more answers or `limit` was reached,
 	## `GaveUp` when the budget ran out first.
-	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, GaveUp(Effort)] }, Term.Fault)
+	many_within : Compiled, [Holding, Failing], U64, U64 -> Try({ found : List(List(U64)), stopped : [Finished, GaveUp(Effort)], spent : Effort }, Term.Fault)
 	many_within = |compiled, wanted, limit, budget| {
 		question = asked(compiled, wanted)
 		var $sat = load(compiled, wanted)?
@@ -402,7 +416,7 @@ Engine := [].{
 				}
 			}
 		}
-		Ok({ found: $found, stopped: $stopped })
+		Ok({ found: $found, stopped: $stopped, spent: $spent })
 	}
 
 	## Up to `limit` different answers, with no limit on the solver.
@@ -424,5 +438,21 @@ Engine := [].{
 			GaveUp(_) => Err(GaveUp(spent))
 			_ => Ok(spent)
 		}
+	}
+}
+
+expect {
+	decl = { sort: Number(8), lo: 0, hi: 255 }
+	product = Arith(TimesWrap, Var(0, 8), Var(1, 8))
+	claim = Compare(Eq, product, Const(7, 8))
+	match (Engine.compile([decl, decl], claim), Engine.compile_report([decl, decl], claim, [])) {
+		(Ok(plain), Ok(tracked)) => match tracked.net.profile {
+			Tracked(profile) => {
+				cost = profile.ops.get(("multiply_wrap", 8)) ?? { count: 0, clauses: 0 }
+				Engine.clauses(plain, Holding) == Engine.clauses(tracked, Holding) and cost.count == 1 and cost.clauses > 0 and profile.attributed < Engine.size(tracked).clauses
+			}
+			Untracked => Bool.False
+		}
+		_ => Bool.False
 	}
 }

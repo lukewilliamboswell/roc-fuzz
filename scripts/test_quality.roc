@@ -8,6 +8,7 @@ app [main!] {
 import cli.Env
 import cli.OsStr
 import cli.Path
+import src/Project
 import src/Script
 
 ## Native engines and actual supervised process lifecycle, without Roc fixtures.
@@ -17,9 +18,9 @@ main! = |_args| {
 	zig.run!(["test", "src/observation.zig", "-lc"])?
 	zig.run!(["test", "src/goals.zig", "-lc"])?
 	zig.run!(["test", "src/quality_runner.zig", "-lc"])?
-	# The report server: its HTTP checks, access token and child processes.
-	zig.run!(["test", "src/perf/bench_serve.zig", "-lc"])?
-	zig.run!(["test", "src/perf/report.zig", "-lc"])?
+	# SQLite calls libm functions. Use the supported target libc on Linux CI.
+	host = Project.host_target!()?
+	zig.run!(["test", "src/perf_tests.zig", "-target", OsStr.from_str(host.spec().zig_target), "-lc", "-cflags", "-O2", "--", "src/sqlite/report_sqlite.c"])?
 	Env.with_temp_dir!(
 		|temporary| {
 			fixture = Path.join(temporary, "quality-runner-fixture")

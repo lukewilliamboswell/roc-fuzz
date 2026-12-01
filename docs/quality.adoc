@@ -1,12 +1,38 @@
-= Add fuzzing to CI
+[#add-fuzzing-to-ci]
+= Add roc-star to CI
 
-Every target executable contains its supervisor, baseline reader and evidence
-writer. A consumer needs Roc and the compiled target.
+Every compiled roc-star executable contains its supervisor, baseline reader,
+benchmark runner, SQLite suite writer, and evidence writer. A CI job only needs
+Roc and the compiled binary.
+
+Testing does not have to be all-or-nothing. Slice pure sub-systems out of your
+application and add the CI checks that match each slice:
+
+* *State-machine searches and integer proofs*: run `roc test` (or
+  `roc test --opt=speed` for larger `Model.check` graphs and `Solve.prove`
+  claims). These are pure, deterministic checks and need no `--fuzz` build.
+* *Example inventories, baselines, and bounded fuzzing*: build with
+  `roc build --fuzz` and run `TARGET check` (declared examples and baselines
+  only) or `TARGET run` (examples, baselines, and bounded coverage-guided
+  exploration, plus any declared goals or performance budgets).
+* *Benchmark growth ceilings*: build without `--fuzz`, using
+  `roc build --debug`, and run `TARGET bench` so coverage instrumentation does
+  not distort instruction counts or timings while enforcing declared
+  `max_growth` limits.
+* *Unified multi-discipline suite*: put `Solve`, `Model`, `Fuzz`, and `Bench`
+  targets in one `Star.suite` and run `TARGET suite --db=results.sqlite`.
+  Upload `results.sqlite` as a single CI artifact that any developer can open
+  locally with `TARGET serve results.sqlite`; see
+  xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
+
+== Run a bounded campaign in CI
+
+A typical single-target campaign records provenance alongside bounded limits:
 
 [source,sh]
 ----
-roc build --fuzz fuzz/main.roc --output=fuzz-target
-./fuzz-target run .roc-star/corpus \
+roc build --fuzz quality/main.roc --output=my-target
+./my-target run .roc-star/corpus \
   --report-dir=.roc-star/evidence \
   --time=60 --timeout=10 --max-input-size=4096 \
   --source-revision="$SOURCE_REVISION" \
@@ -15,32 +41,30 @@ roc build --fuzz fuzz/main.roc --output=fuzz-target
   --platform-sha256="$ROC_STAR_SHA256"
 ----
 
-`run` checks the complete declared example inventory against the accepted
-baseline's allocation ceilings before exploring. A failed example, a value
-above its ceiling or an example the baseline no longer describes skips
-exploration and records the reason in the same report; values below their
-ceilings pass and are reported as improvements. Each declared example executes once in a
-fresh child process. Exploration reuses one instrumented child for efficiency.
-The parent writes reports even when a child crashes or exceeds its deadline.
-Example preparation also runs in a supervised child: a crashing or nonterminating
-maker cannot terminate the supervisor or accept a partial inventory.
+`run` checks the complete declared example inventory against the
+xref:observations.adoc#allocation-ratchets[accepted allocation baseline] before
+exploring. A failed example, an allocation above its ceiling, or an example the
+baseline no longer describes skips exploration and records the reason in the
+same report. Each declared example executes once in a fresh child process, and
+example preparation also runs in a supervised child so a crashing or
+nonterminating maker cannot terminate the supervisor or accept a partial
+inventory. Exploration reuses one instrumented child for throughput, and the
+supervisor still writes the report if a child crashes or exceeds its deadline.
 
-Defaults are 60 seconds of exploration, a 10-second per-input deadline and leak
-checking. `check` runs examples and baseline checks without exploration;
-`explore` runs the search independently. A missing
-xref:observations.adoc#allocation-ratchets[accepted baseline] entry reports
-`unbaselined` and allows normal execution. Exploration with zero accepted
-executions is `inconclusive` and exits unsuccessfully, and so is a campaign that
-leaves a xref:observations.adoc#grade-goals[declared goal] unreached. Commit
-accepted baselines after review; CI runs `check` or `run` and never accepts
-changes automatically. When allocations fall, for example with a new compiler,
-CI keeps passing and the report names the `accept` that tightens the baseline.
+Defaults are 60 seconds of exploration, a 10-second per-input deadline, and
+invocation leak checking. `check` runs declared examples and baseline checks
+without exploration; `explore` runs the search independently. Exploration with
+zero accepted executions is `inconclusive` and exits unsuccessfully, and so is
+a campaign that leaves a xref:observations.adoc#grade-goals[declared goal]
+unreached. Commit accepted baselines after review; CI runs `check` or `run` and
+never calls `accept` automatically.
 
+[#read-the-evidence]
 == Read the evidence
 
-An explicit report directory must be absent or empty. Keep it separate from
-inputs and the persistent corpus. Without an override, each invocation chooses
-a fresh directory under `.roc-star/reports/`.
+An explicit `--report-dir` must be absent or empty; keep it separate from
+inputs and any persistent corpus. Without an override, each invocation writes
+to a fresh directory under `.roc-star/reports/`.
 
 The directory contains:
 
@@ -49,63 +73,68 @@ The directory contains:
   optional field, such as `configuration.performance_options`, keeps it, so
   validate against the schema of the platform that wrote the report);
 * `summary.md` and the combined child `run.log`;
-* original example inputs, worker observations and original trace snapshots;
+* original example inputs, worker observations, and original trace snapshots;
 * exploration failure artifacts and `original-input.bin` for the last attempted
   input, with capture completeness and its SHA-256 in the report;
-* `goals/`, the xref:observations.adoc#keep-a-goals-witness[witness] exploration found for each declared goal; and
+* `goals/`, the xref:observations.adoc#keep-a-goals-witness[witness] exploration
+  found for each declared goal; and
 * bounded original-run logical traces, including unfinished regions on failure.
 
 The report records the metric version, effective execution controls (including
-leak checking), preparation status, structured finding kinds and each
-worker's exact span within the combined log. Inputs are capped at 2 MiB in the
-friendly commands; the prepared-inventory JSON transport is capped at 32 MiB.
+leak checking), preparation status, structured finding kinds, and each worker's
+exact span within the combined log. Inputs are capped at 2 MiB in the friendly
+commands; the prepared-inventory JSON transport is capped at 32 MiB.
 
-Use the report's outcome, baseline status, metric validity, trace-rule result
-and capture completeness independently. Missing diagnostic events do not make
-allocation statistics invalid; online trace rules continue past capture limits.
-A killed writer can leave an incomplete capture, which is explicitly identified.
-When a worker returns no result, `metric_valid`, `trace_rules_passed` and
-`capture_complete` are `null` (unknown). Fatal outcomes remain separate from
-partial evidence in the original snapshot.
-A detailed replay is separate evidence rather than a reconstruction of the
+Evaluate the report's outcome, baseline status, metric validity, trace-rule
+result, and capture completeness independently. Missing diagnostic events do
+not make allocation statistics invalid; online trace rules continue past
+capture limits. A killed writer can leave an incomplete capture, which is
+explicitly flagged. When a worker returns no result, `metric_valid`,
+`trace_rules_passed`, and `capture_complete` are `null` (unknown). Fatal
+outcomes remain separate from partial evidence in the original snapshot.
+
+A detailed replay produces separate evidence rather than reconstructing the
 original run:
 
 [source,sh]
 ----
-./fuzz-target replay finding.bin --detailed --report-dir=.roc-star/replay
-./fuzz-target measure finding.bin --report-dir=.roc-star/measurement
-./fuzz-target retain finding.bin --name previous-crash --output=fuzz/regressions
+./my-target replay finding.bin --detailed --report-dir=.roc-star/replay
+./my-target measure finding.bin --report-dir=.roc-star/measurement
+./my-target retain finding.bin --name previous-crash --output=quality/regressions
 ----
 
-`measure` prints a JSON array of named allocation observations. `retain` keeps
-the original bytes and prints a `Fuzz.saved` source declaration plus the decoded
-representative. Keep the binary witness when storage shape matters.
+`measure` prints a JSON array of named allocation observations. `retain` copies
+the original bytes and prints a `Fuzz.saved` source declaration plus the
+decoded representative. Keep the binary witness when storage shape matters.
 
-Exit status `0` means success, `1` means a finding (including an allocation
-above its ceiling), an example that needs fresh acceptance or an inconclusive
-campaign, and `2` means an infrastructure/configuration failure. Native child
-termination remains separate in the report.
+Exit status `0` means success; `1` means a finding (including an allocation
+above its ceiling, a performance budget or growth-ceiling violation, an example
+that needs fresh acceptance, or an inconclusive campaign); and `2` means an
+infrastructure or configuration failure. Native child termination remains
+reported separately in the report.
 
 == Keep project policy in the project
 
-Enumerate your targets in ordinary Blueprint tasks or a CI matrix. Choose valid
-input domains in properties or validated types, and use generators for bias.
-Keep resource bounds appropriate for the operation. Acceptance remains a
-separate explicit task. The repository's maintainer toolchain can use Nix while
-consumer tasks use only fetched compilers and self-contained target executables.
+Enumerate your targets in ordinary Blueprint tasks or a CI matrix. Define valid
+input domains in properties or validated types, use generators for search bias,
+and keep resource bounds matched to each operation. Baseline acceptance remains
+a separate, explicit developer task. The repository's maintainer toolchain can
+use Nix while consumer CI jobs need only fetched Roc compilers and
+self-contained target executables.
 
-=== GitHub Actions pattern
+=== GitHub Actions patterns
 
-After checking out your project and installing Roc, build the target and run
-verification on each supported host in your CI matrix. Upload evidence even on
-failure:
+After checking out your project and installing Roc, run verification on each
+supported host in your CI matrix and upload evidence even on failure.
+
+For a single property target with `--report-dir`:
 
 [source,yaml]
 ----
-- name: Verify quality
+- name: Verify property target
   run: |
-    roc build --fuzz fuzz/main.roc --output=fuzz-target
-    ./fuzz-target run --report-dir=.roc-star/verify
+    roc build --fuzz quality/main.roc --output=my-target
+    ./my-target run --report-dir=.roc-star/verify
 - name: Preserve evidence
   if: always()
   uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -115,12 +144,49 @@ failure:
     if-no-files-found: error
 ----
 
+For a project combining `roc test` checks, a multi-discipline `Star.suite`
+with fuzz exploration, and undistorted `Bench` growth checks, build the same
+suite entry point twice—once with `--fuzz --debug` for exploration and once
+with `--debug` for clean profiling and benchmarking (see
+xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both])—and
+upload the resulting SQLite reports as CI artifacts:
+
+[source,yaml]
+----
+- name: Run pure model and proof tests
+  run: roc test --opt=speed quality/checks.roc
+- name: Run correctness suite with fuzz exploration
+  run: |
+    roc build --fuzz --debug quality/main.roc --output=quality-fuzz
+    ./quality-fuzz suite --only=solve,model,fuzz --time=60 --db=verify.sqlite
+- name: Run undistorted profile and bench suite
+  run: |
+    roc build --debug quality/main.roc --output=quality-bench
+    ./quality-bench suite --only=profile,bench --db=perf.sqlite
+- name: Preserve suite evidence
+  if: always()
+  uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+  with:
+    name: suite-results-${{ runner.os }}
+    path: |
+      verify.sqlite
+      perf.sqlite
+    if-no-files-found: error
+----
+
+Any developer can download `verify.sqlite` or `perf.sqlite` from the failed or
+passing workflow run and inspect every proof, model search, property finding,
+profile, and benchmark chart locally with `./quality-bench serve verify.sqlite`
+or `./quality-bench serve perf.sqlite`.
+
 == Coverage limits
 
 Coverage feedback guides discovery; it is not a proof of correctness or a claim
 that every source branch ran. A retained corpus and a declared regression
-inventory serve different purposes: coverage reduction can remove redundant
-seeds while source-declared examples still run independently on every check.
-Attempted, accepted and rejected execution counts show whether the property
-actually exercised useful inputs. A campaign that rejects every input provides
-no passing evidence.
+inventory serve different purposes: corpus reduction can drop redundant seeds,
+whereas source-declared examples still run independently on every `check`.
+Inspect attempted, accepted, and rejected execution counts to confirm the
+property exercised useful inputs — a campaign that rejects every input provides
+no passing evidence. Where an exhaustive answer matters, combine fuzzing with
+`Model` state-space searches, `Solve` bit-vector proofs, and `Bench` workloads
+on the same sub-system.

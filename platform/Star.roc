@@ -28,8 +28,9 @@ Star := [].{
 
 	## Compile several named targets into one executable. Select one with
 	## `--target=NAME`; `--list-targets` lists the inventory. Members may be fuzz
-	## targets, `Model` targets and `Bench` workloads. Each member retains its own
-	## examples, corpus encoding, baseline and failure reports.
+	## targets, `Model` searches and fuzz targets, `Solve` queries, and `Bench`
+	## workloads or scenarios. Run `TARGET suite` to execute the members in
+	## series and save their evidence in a SQLite report.
 	suite : List(Target) -> Target
 	suite = |properties| {
 		combined = Target.new_suite(properties)

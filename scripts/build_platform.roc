@@ -405,6 +405,9 @@ build_host! = |root, zig, ar, work, spec| {
 	# Run in the fixed directory: the debug information records the
 	# working directory too.
 	_ = zig.capture!(["build-lib", "src/main.zig", "-target", OsStr.from_str(spec.zig_target)].concat(["-O", "ReleaseFast", "-fPIC", "-fno-strip", OsStr.from_str("-femit-bin=${Path.display(raw)}"), "-fcompiler-rt", "-lc", "--zig-lib-dir", OsStr.from_str("${host_build_dir}/zig-lib"), "--cache-dir", OsStr.from_str("${host_build_dir}/cache"), "--global-cache-dir", OsStr.from_str("${host_build_dir}/global-cache")]), fixed, [])?
+	sqlite = Path.join(fixed, "report_sqlite.o")
+	_ = zig.capture!(["cc", "-target", OsStr.from_str(spec.zig_target), "-O2", "-g0", "-fPIC", "-c", "src/sqlite/report_sqlite.c", "-o", Path.to_os_str(sqlite)], fixed, [])?
+	ar.args([archive_flags, Path.to_os_str(raw), Path.to_os_str(sqlite)]).call!()?
 	if spec.target == Project.Target.Arm64Mac {
 		stack = Path.join(work, "macos_sancov.o")
 		zig.run!(["cc", "-target", OsStr.from_str(spec.zig_target)].concat(cxx_target_args(root, spec)).concat(["-O2", "-g0", "-fPIC", "-c", Path.to_os_str(Path.join(Path.join(root, "src"), "macos_sancov.c")), "-o", Path.to_os_str(stack)]))?

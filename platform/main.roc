@@ -12,7 +12,7 @@ platform "roc-star"
 	requires {
 		target : Target
 	}
-	exposes [Arbitrary, Bench, Fuzz, Model, Solve, Star, Target]
+	exposes [Arbitrary, Bench, Fuzz, Health, Model, Solve, Star, Target]
 	packages { sat: "https://github.com/lukewilliamboswell/rocsat/releases/download/0.0.2/3vAUWAXKSUvBxELd63BG4FjmGjgrJoHscu2GVFQTHhu.tar.zst" }
 	provides {
 		"roc_star_bench_floor": bench_floor_for_host!,
@@ -48,6 +48,7 @@ platform "roc-star"
 		"roc_star_scope_finish": Star.scope_finish!,
 		"roc_star_scope_finish_return": Star.scope_finish_return!,
 		"roc_star_scope_start": Star.scope_start!,
+		"roc_star_telemetry_emit": Telemetry.emit!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -58,10 +59,12 @@ platform "roc-star"
 import Arbitrary
 import Bench
 import Fuzz
+import Health
 import Model
 import Solve
 import Star
 import Target
+import Telemetry
 
 # `target` holds functions, so it is not a constant: every function that names
 # it evaluates it again. Only `build_for_host` does. The host calls it once in

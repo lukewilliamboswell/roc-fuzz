@@ -1,285 +1,369 @@
 [#why-fuzz-a-roc-application]
-= Test a Roc application with roc-star
+= Introduction: correctness and performance from first principles
 
-Suppose a decoder passes every example you wrote, but one unusual combination
-of lengths and Unicode text still makes it fail. An `expect` checks the cases
-you thought of; adding more of them helps only when you can imagine the
-troublesome input in advance.
+Most developers start testing the same way: write a function, then write a few
+`expect` assertions that pass a specific input and check for an exact expected
+output. That works well for confirming obvious cases and locking down bugs you
+have already seen. Eventually, though, a table of hand-written examples hits a
+wall—and correctness is only half of software quality. A function that returns
+the right answer but slows down quadratically on larger inputs, or allocates
+far more memory than expected, still hurts real users.
 
-roc-star adds techniques for the cases you did not think of. Each answers a
-different question about the same code, and their results feed one another:
+`roc-star` is a correctness and performance toolbox for pure Roc code. You do
+not need prior experience with fuzzing, formal methods, state-machine models,
+SAT solvers, or hardware performance counters to use it. This chapter builds
+each idea from first principles so you can choose the right tool for the
+question in front of you, understand where each tool stops, and combine tools
+on the same code.
 
-. A *fuzz target* states a property over typed, generated inputs. Coverage
-  guidance searches for inputs that break it, and any failure is saved so you
-  can show, replay, minimize and keep it as a regression.
-. Passing is not the same as having exercised anything. *Goals* say what a
-  campaign must have reached, and *trace rules* and *allocation measurements*
-  check behavior that the returned value does not show.
-. A stateful component breaks in sequences of calls. A *model* describes it as
-  a state machine with rules, searches a small world exhaustively under
-  `roc test`, and fuzzes the same machine over a large one.
-. Some properties of fixed-width integer arithmetic can be *proved* for every
-  value, or refuted with the values that break them.
-. *Campaigns* run these targets for longer, keep a corpus of useful inputs,
-  and leave a report that CI can keep as evidence.
+== Beyond golden test tables: rules, oracles, and seeds
 
-This chapter explains what each technique is for and where it stops, then
-what a fuzz target is. xref:getting-started.adoc#fuzz-your-first-function[Fuzz your first function]
-is the hands-on start.
+When you test a function with a table of hardcoded input/output pairs—often
+called *golden test cases*—every new case checks only the exact situation you
+imagined when you wrote it. As the code grows, large golden tables become
+brittle to maintain while still missing unexpected combinations of lengths,
+boundary values, Unicode text, or call sequences.
 
-== Choose a technique
+A more durable approach replaces most of those pairs with two ideas:
+
+* A *correctness oracle* (also called a *property*) is a rule written in
+  ordinary Roc that judges whether any answer is acceptable without hardcoding
+  every input. For example: decoding an encoded value returns the original
+  value; pushing an item onto a stack and popping it returns that item and the
+  original stack; normalizing a value twice gives the same result as
+  normalizing it once; an optimized algorithm agrees with a simple reference
+  implementation; or parsing arbitrary bytes returns either a valid value or an
+  ordinary error without crashing.
+* *Purposeful seeds* (`Fuzz.example` and retained failure *witnesses*—concrete
+  inputs that trigger a specific behavior or failure) are a handful of
+  deliberate starting inputs. They run deterministically on every check and also
+  bias typed input generation into the interesting corners of your domain.
+
+A small set of purposeful seeds paired with a real correctness oracle explores
+far more behavior—and catches far more surprises—than a large table of golden
+test cases. Golden `expect` tests still earn their keep for documenting
+canonical examples and pinning known regressions, while oracles and seeds carry
+the search for everything you did not think to list.
+
+== Slice into sub-systems
+
+Testing with fuzzers, state-machine models, integer proofs, or performance
+workloads is not an all-or-nothing decision. You do not need to rewrite an
+entire application, and you do not need to test every module the same way.
+
+Instead, carve pure *sub-systems* out of your larger codebase—a parser, a data
+structure, a protocol state machine, an index or bounds calculation, a hot
+inner loop—and match the technique to each slice. Prefer grouping all targets
+for a sub-system (or feature area) into one `Star.suite` application under a
+dedicated directory such as `quality/`, separate from the shipped application
+so the shipped app never depends on roc-star; see
+xref:target-design.adoc#organize-and-name-suites[Organize and name suites] and
+xref:target-design.adoc#choose-a-build-mode[Choose `--fuzz`, `--debug`, or both].
+
+Often the best results come from combining tools on the same sub-system:
+
+* Prove a tricky bounds check with `Solve`, then fuzz the parser around it with
+  `Fuzz`.
+* Verify a cache's small-world call sequences with `Model`, fuzz the same
+  machine over larger worlds, and guard its scaling with `Bench`.
+* Check a hot encoder's round-trip rule with `Fuzz`, enforce a per-input
+  `Target.with_budget` ceiling, and profile any expensive witness with
+  `profile`.
+
+== Tools in the toolbox
+
+`roc-star` puts these tools in one Roc platform so they share a vocabulary, a
+build step, and a report format. Choose a tool by the question you are asking:
 
 [cols="3,2,3,4",options="header"]
 |===
-|Question |Technique |You supply |You get back
+|Question |Tool |You supply |You get back
 
-|Does this case give the right answer?
+|Does this specific case give the right answer?
 |An `expect` under `roc test`
-|A case and its expected result
-|Pass or fail for that one case
+|One input and its expected result
+|Fast, deterministic pass or fail for that exact case
 
-|Does a rule hold for inputs I did not think of?
-|A xref:getting-started.adoc#fuzz-your-first-function[fuzz target]
-|A generator, an operation and a property
-|Saved failures to show, replay and minimize; a corpus of useful inputs
+|Does a correctness oracle hold for inputs I did not think of?
+|A xref:getting-started.adoc#fuzz-your-first-function[fuzz target] (`Fuzz`)
+|A typed generator, purposeful seeds, an operation, and a correctness oracle
+|Saved failing witnesses to show, replay, minimize, and retain; a reusable
+corpus of inputs that reached new behavior
 
-|Did a passing campaign reach the cases that matter, and behave as it should on the way?
-|xref:observations.adoc#check-what-passing-does-not-show[Goals, trace rules and allocation measurements]
-|Named events, rules about them, and measured regions
-|The goals reached, each with its first witness; trace and allocation failures;
-a per-example allocation baseline of ceilings that only tighten unless you
-raise them
+|Did a passing run actually reach the cases that matter, and behave properly on the way?
+|xref:observations.adoc#check-what-passing-does-not-show[Observations] (`Star`)
+|Named *goals* (events some run must reach), *trace rules* (ordering/count
+rules within one run), and measured allocation regions
+|Which goals were reached with a first witness for each; trace and allocation
+failures; a per-example allocation baseline that tightens like a ratchet
 
-|Does a stateful component survive every sequence of calls?
-|A xref:modelling.adoc#describe-the-machine[`Model`]
-|A state machine with rules and goals
-|From a search, a verdict and a shortest breaking trace; from a fuzz target,
-findings over a large world
+|Does a stateful component hold up across arbitrary sequences of calls?
+|A xref:modelling.adoc#describe-the-machine[state-machine model] (`Model`)
+|A *state machine* (initial state, enabled events, step function, and rules)
+|Exhaustive search verdict plus a shortest breaking trace in a small world; a
+fuzz target over the same machine for a large world
 
-|Does this arithmetic hold for every value?
-|A xref:solve.adoc#declare-free-variables-and-a-claim[`Solve`] claim
-|Fixed-width integers as free variables, and a claim about them
-|`Proved`, or values that refute the claim or make it crash
+|Does this fixed-width integer calculation hold for every possible value?
+|An xref:solve.adoc#declare-free-variables-and-a-claim[integer proof] (`Solve`)
+|*Free variables* (unspecified fixed-width integers) and a logical claim about
+them
+|`Proved` for all values at once, or exact values that refute the claim or
+cause an overflow/crash
 
-|Does it keep holding as the code changes?
-|xref:campaigns.adoc#tune-a-run[Campaigns] and xref:quality.adoc#add-fuzzing-to-ci[CI]
-|Bounds, a corpus directory and a CI job
-|A report with the outcome, goals and findings, kept as evidence
+|How does cost grow as inputs get larger, and which functions carry that cost?
+|xref:performance.adoc#measure-and-profile-performance[Workloads and growth ceilings] (`Bench`)
+|Purpose-built inputs across sizes (`Bench.workload`, `Bench.in_place`, or
+`Bench.scenario`) and an optional `max_growth` ceiling
+|Medians for *retired instructions* (CPU instructions actually completed), wall
+time, and allocations; fitted growth shape; blamed functions and source lines
+
+|Can any generated input blow past a cost ceiling, and where does a slow input spend its time?
+|xref:performance.adoc#performance-budgets[Budgets, cost search, and profiling] (`Target.with_budget`, `explore --maximize`, `cost`, `profile`)
+|Per-input instruction/allocation/stack budgets on a target, or saved inputs to
+profile
+|Budget-breaking witnesses you can minimize and retain; worst-case inputs; CPU
+and allocation profiles attributed to Roc functions and lines
+
+|Do all of a sub-system's checks keep holding together over time?
+|xref:performance.adoc#inspect-a-suite-report[Suites],
+xref:campaigns.adoc#tune-a-run[campaigns], and
+xref:quality.adoc#add-fuzzing-to-ci[CI] (`Star.suite`, `suite`, `serve`)
+|Several targets combined in `Star.suite`, run bounds, and a CI job
+|One self-contained executable and one SQLite report (`results.sqlite`) holding
+proofs, model searches, fuzz evidence, profiles, and workloads for browser or
+SQL inspection
 |===
 
-Each technique stops somewhere, and the chapters state where:
+=== Where each tool stops
 
-* A campaign that finds no failure shows only that the inputs it explored
-  passed. It never proves the absence of bugs, and a weak property misses wrong
-  answers.
-* Goals grade a campaign; they do not steer it. A campaign with poor inputs can
-  pass every rule while reaching few goals, so a campaign that leaves a
-  declared goal unreached is reported as `inconclusive`, not passed.
-* A model search covers only the small world you list. A fuzz target over the
-  same machine reaches further, with no guarantee of completeness.
-* `Solve` works on integers of 1 to 64 bits. A claim that multiplies free variables
-  gets several times harder with each bit, a `Proved` answer rests on the
-  solver, and as an input generator it is orders of magnitude slower than a
-  hand-written one.
+Knowing a tool's limits is as important as knowing its strengths:
 
-=== How results become examples
+* *Fuzz campaigns* never prove the absence of bugs. A clean run means only that
+  no explored input broke your oracle within the time budget—and a weak oracle
+  will quietly pass wrong answers.
+* *Goals* grade a campaign; they do not steer it. A target whose generator
+  never reaches an important branch can pass every rule while leaving goals
+  unreached, which is why roc-star reports an unreached goal as `inconclusive`
+  rather than passed.
+* *Model search* checks every reachable state only within the small world and
+  depth you specify. Fuzzing the same model explores much larger worlds, but
+  without a guarantee of completeness.
+* *`Solve`* operates on fixed-width integers of 1 to 64 bits and checks only
+  the claim you wrote. Multiplying free variables makes solving sharply harder
+  with each bit, a `Proved` verdict trusts the solver, and using `Solve` to
+  generate inputs is orders of magnitude slower than a typed `Fuzz` generator.
+* *`Bench` and `profile`* describe the sizes, input shapes, and machine you
+  measured. They cannot predict behavior on a different input shape or a
+  dramatically larger scale, and accurate function/line attribution requires
+  building with `--debug` and without `--fuzz`.
 
-Every technique ends in something you can keep. A fuzz finding, and the first
-input to reach each goal, are bytes that `TARGET retain` turns into a
-`Fuzz.saved` declaration in the target's examples, so every later check runs
-them. A model search's breaking trace replays with `Model.replay`, and its
-witness for a goal becomes an example of the model's fuzz target. A `Solve`
-answer is an ordinary Roc record, so an `expect` can pin it, and a fuzz target
-can check the claim's term against the compiled code.
+== Before, during, and after a feature
 
-.How results become examples
+Good tests are not an afterthought bolted on right before a release. Different
+tools in roc-star pay off at different stages of a feature's life:
+
+* *Before writing the full implementation:* Sketch a small `Model` state
+  machine to test a protocol, queue, or cache design for sequence bugs and
+  deadlocks before investing in production code. Or run `Solve` in an `expect`
+  to verify an arithmetic formula, bit trick, or bounds guard across every
+  possible `U32` or `U64` before wiring it into the rest of the module.
+* *During implementation:* Write a `Fuzz` target with a correctness oracle and
+  a few seeds to shake out edge cases as you code. Add `Star` goals and trace
+  rules to verify that your tests actually exercise tricky branches and
+  internal invariants. Measure hot operations with `Bench` and `profile` to see
+  which functions carry CPU instructions or allocation growth while the design
+  is still easy to change.
+* *After shipping:* Turn every discovered failure into a retained witness
+  (`Fuzz.saved`) or unit `expect` so it can never regress. Lock allocation
+  baselines so accidental regressions fail CI while improvements tighten the
+  ratchet. Guard critical workloads with `max_growth` ceilings and
+  `Target.with_budget` limits, and archive unified `Star.suite` SQLite reports
+  in CI as ongoing evidence.
+
+== Iterate and evolve a sub-system's tests
+
+You rarely know every invariant or performance pitfall of a sub-system on day
+one. Plan to grow a target alongside your understanding of the domain:
+
+. *Start small.* Write one focused correctness oracle (or a tiny `Model`) with
+  two or three purposeful `Fuzz.example` seeds.
+. *Fill blind spots.* As you inspect what the target reaches, add `Star` goals
+  so future runs must prove they still hit important branches, and add trace
+  rules or allocation assertions where the return value alone hides bugs.
+. *Bring in specialized tools where they earn their keep.* When you discover a
+  subtle overflow or bounds expression, extract it into a `Solve` proof. When
+  bugs show up only across multiple calls, promote the sub-system to a `Model`.
+. *Add performance checks in the same file.* Add a `Bench.workload` with a
+  `max_growth` ceiling or attach `Target.with_budget` to the fuzz target, then
+  combine everything in `Star.suite`. One executable now verifies correctness
+  and measures performance together.
+
+== How results feed one another
+
+Every tool produces concrete artifacts that the other tools can consume without
+manual translation:
+
+* A `Solve` counterexample is an ordinary Roc record you can pin directly in an
+  `expect`, and a fuzz target can check the same formula against compiled code.
+* A `Model` search produces a shortest breaking trace that replays with
+  `Model.replay`, and its goal witnesses become examples for the model's fuzz
+  target.
+* A fuzz failure, budget violation, or first goal witness is saved as exact
+  bytes that `TARGET retain` turns into a `Fuzz.saved` declaration in your
+  target's examples—and any slow or budget-breaking witness can be handed
+  straight to `TARGET profile` to pinpoint the hot lines.
+* `Star.suite` runs proofs, models, fuzz targets, profiles, and benchmark
+  workloads in sequence and records all of their evidence in one SQLite report.
+
+.How results flow between tools
 [mermaid]
 ....
 flowchart LR
-    Solve["Solve claim"] -->|refuting values| Expect["expect in roc test"]
-    Search["Model search<br/>small world"] -->|breaking trace| Expect
-    Search -->|goal witness| Examples["Target examples"]
-    Examples --> Campaign["Fuzz campaign<br/>large world"]
-    Campaign -->|finding or goal witness| Retain["TARGET retain"]
-    Retain -->|Fuzz.saved| Examples
-    Campaign --> Report["Report:<br/>outcome and goals"]
+    Solve["Solve proof"] -->|"refuting values"| Expect["expect in roc test"]
+    Model["Model search (small world)"] -->|"breaking trace"| Expect
+    Model -->|"goal witness"| Seeds["Target seeds and examples"]
+    Seeds --> Fuzz["Fuzz campaign (large world)"]
+    Fuzz -->|"finding or goal witness"| Retain["TARGET retain"]
+    Retain -->|"Fuzz.saved"| Seeds
+    Fuzz -->|"budget failure or corpus"| Profile["TARGET profile"]
+    Bench["Bench workloads and max_growth"] --> Suite["Star.suite SQLite report"]
+    Solve --> Suite
+    Model --> Suite
+    Fuzz --> Suite
+    Profile --> Suite
 ....
 
-== What a fuzz target is
+[#typed-and-coverage-guided]
+== How typed, coverage-guided exploration works
 
 A *fuzz target* is a small Roc application that connects roc-star to one
-behavior in your code. It contains three essential ideas:
+behavior in your code. It combines three pieces:
 
-* a *generator* that creates the Roc values to try;
-* an *operation* that calls the application code you want to exercise; and
-* a *property* that decides whether the result is acceptable.
+* a *generator* that turns raw bytes into typed Roc values;
+* an *operation* that calls the sub-system under test; and
+* a *correctness oracle* (property) that decides whether the result is
+  acceptable.
 
-.Target anatomy
+.Anatomy of a fuzz target
 [mermaid]
 ....
 flowchart LR
-    Generator["Generator<br/>What values should be tried?"]
-    Operation["Application operation<br/>What code should run?"]
-    Property["Property<br/>What must always be true?"]
-    Generator --> Target[Fuzz target]
-    Operation --> Target
-    Property --> Target
+    Generator["Generator (What values to try)"] --> Target["Fuzz target"]
+    Operation["Operation (What code to run)"] --> Target
+    Oracle["Correctness oracle (What must hold)"] --> Target
 ....
 
-The target is necessary because roc-star cannot infer what correctness means for
-your application. It can explore inputs and notice crashes, hangs, leaks, and
-new behavior in the compiled program, but only you can state application rules such as:
+*Typed* means your test receives ordinary Roc values—such as a `U64`, a `Str`,
+or a record `{ delimiter : Str, value : Str }`—instead of forcing every target
+to parse raw byte arrays itself. You choose the useful shapes and bounds;
+purposeful `Fuzz.example` seeds start the search from concrete values you care
+about.
 
-* encoding and then decoding returns the original value;
-* pushing an item and then popping returns that item and the original stack;
-* normalizing an already normalized value changes nothing;
-* two independent implementations produce the same result; or
-* arbitrary input may return an ordinary error but must never crash.
+*Coverage-guided* describes how roc-star decides which inputs to try next.
+When you compile with `roc build --fuzz`, the compiler instruments branches and
+comparisons in your code. As each input runs, the embedded engine observes
+which parts of the compiled program it reached. Whenever an input reaches
+behavior not seen before, the engine keeps it in a *corpus* (a folder of
+interesting inputs) and mutates those corpus entries to explore nearby paths.
+Because mutations build on earlier discoveries, coverage-guided search reaches
+deep branches far more reliably than an unguided random loop.
 
-A target is development and test code. It is separate from the application you
-ship, and it normally imports the module it exercises. Start with one operation
-and one property per target so failures remain easy to understand. A `Model`
-builds a fuzz target from a state machine, and the same runner commands apply
-to it.
+.Coverage-guided search and witness workflow
+[mermaid]
+....
+flowchart LR
+    Seeds["Purposeful seeds and corpus"] --> Mutate["Mutate and generate typed value"]
+    Mutate --> Run["Run application operation"]
+    Run --> Check{"Oracle holds?"}
+    Check -->|"yes"| Observe{"New behavior reached?"}
+    Observe -->|"yes"| Keep["Add input to corpus"]
+    Keep --> Mutate
+    Observe -->|"no"| Mutate
+    Check -->|"no"| Save["Save failing witness"]
+    Save --> Inspect["Show, replay, and minimize"]
+    Inspect --> Retain["Fix bug and retain regression"]
+....
 
-== How fuzzing complements tests
-
-Unit tests and fuzzing answer different questions and work best together.
+Coverage here is search feedback, not a percentage metric and not proof that
+all bugs are gone. Later runs reuse the saved corpus to pick up where earlier
+exploration left off.
 
 [cols="1,2,2",options="header"]
 |===
 |Approach |What it does well |What it leaves to you
 
-|Unit tests
-|Check named examples and preserve known regressions quickly and deterministically.
-|You must choose every example.
+|Golden `expect` tests
+|Verify named cases and pin known regressions quickly and deterministically.
+|You must imagine and maintain every input/output pair yourself.
 
-|A hand-written random loop
-|Tries more values than a short example list.
-|You must build generation, search strategy, repeatability, failure storage, and
-diagnostic tools.
+|Ad-hoc random loop
+|Tries more inputs than a short list of examples.
+|You have to build generators, search feedback, repeatability, failure storage,
+and minimization yourself.
 
-|roc-star
-|Uses execution feedback to explore, retains useful inputs, and saves failures
-that can be shown, replayed, and minimized.
-|You must define meaningful generators and properties; a weak property can miss
-real bugs.
+|roc-star fuzz target
+|Uses seeds and coverage feedback to reach new code paths, keeps a corpus, and
+saves witnesses you can show, replay, minimize, and retain.
+|You still choose the sub-system, write a strong correctness oracle, and shape
+generators toward useful inputs.
 |===
 
-Declared examples, including retained failures, run on every check
-independently of the corpus, while exploration continues searching for new
-cases. Unit tests can share the same application invariants.
-
-[#typed-and-coverage-guided]
-== What “typed” and “coverage-guided” mean
-
-*Typed* means the test receives ordinary Roc values rather than making every
-target decode an arbitrary byte array itself. A generator can produce a `U64`,
-a `Str`, or a record such as
-`{ delimiter : Str, value : Str }`. You choose the useful ranges and shapes.
-roc-star does not automatically know your application's domain rules.
-
-*Coverage-guided* describes how the search chooses where to spend effort.
-roc-star observes which parts of the compiled program each input reaches. When
-an input reaches behavior not seen before, it retains that input and creates
-further variations from it. This feedback makes the search more purposeful than
-independent random samples.
-
-.Coverage-guided search and failure workflow
-[mermaid]
-....
-flowchart LR
-    Generate[Generate a typed value] --> Run[Run application code]
-    Run --> Check{Property holds?}
-    Check -->|yes| Observe{New behavior reached?}
-    Observe -->|yes| Corpus[Keep the useful input]
-    Observe -->|no| Generate
-    Corpus --> Vary[Create nearby variations]
-    Vary --> Generate
-    Check -->|no| Save[Save a reproducing input]
-    Save --> Inspect[Show, replay, and minimize]
-    Inspect --> Regression[Fix the bug and add a regression test]
-....
-
-The retained useful inputs form a *corpus*. A later run can reuse that corpus to
-resume from behavior already discovered. Coverage here is search feedback, not
-a percentage and not proof that the program is correct.
-
-roc-star embeds a mature native fuzzing engine in the executable built by Roc.
-Normal users interact with roc-star commands and Roc values; knowledge of that
-engine is needed only for the
+A target compiles with `roc` into a single self-contained executable—no
+separate fuzzer, model checker, solver, or profiler needs to be installed.
+Normal usage works exclusively through roc-star's commands and Roc APIs; the
+embedded native engine is exposed only through the
 xref:internals.adoc#use-the-libfuzzer-interface[expert escape hatch].
 
-== What roc-star provides
+[#choose-a-good-first-target]
+== Choose a good first sub-system
 
-Applications use four of the platform's modules. `Fuzz` builds targets from
-typed generators for common Roc values and declared examples. `Star` holds what
-every kind of target shares: suites that combine targets into one executable,
-marks, trace rules and allocation measurements. `Model` describes and checks
-state machines. `Solve` states and answers claims about fixed-width integers.
-
-A target builds into one self-contained executable:
-
-[source,sh]
-----
-roc build --fuzz fuzz/stack/main.roc --output=stack-fuzz
-./stack-fuzz run
-----
-
-That executable supplies:
-
-* coverage feedback that directs the search toward new behavior;
-* a bounded local runner with sensible defaults;
-* saved inputs for crashes, failed properties, hangs, memory limits, and leaks;
-* commands to render a saved input as a Roc value, reproduce it, and minimize it;
-* a persistent corpus that makes later runs build on earlier discoveries; and
-* a supervised CI mode that records configuration, logs, hashes, goals and
-  failures.
-
-The normal workflow needs no separate native project or fuzzing tool
-installation. A `Model` search and a `Solve` claim are pure functions, so they
-also run in an ordinary `expect` under `roc test`.
-
-== Choose a good first target
-
-Good first targets are fast, deterministic operations over in-memory values with
-a rule that is easy to state.
+The best first slice is a fast, deterministic, in-memory operation with a clear
+correctness rule or a clear scaling expectation.
 
 [cols="2,2,2",options="header"]
 |===
-|Application behavior |Possible property |Why it fits
+|Sub-system behavior |Natural check |Why it fits
 
 |Parser or decoder
-|Every input returns a value or an ordinary error without crashing or hanging.
-|Large input space and clear acceptable outcomes.
+|Fuzz oracle: every input returns a value or an ordinary error without crashing
+or hanging.
+|Huge input space and clear acceptable outcomes.
 
-|Encoder and decoder
-|Decoding an encoded value returns the original value.
-|Strong round-trip property.
+|Encoder and decoder pair
+|Fuzz oracle: decoding an encoded value returns the original value.
+|Strong round-trip rule with minimal setup.
 
-|Collection or state transition
-|An operation preserves membership, length, ordering, or an independent model.
-|Many combinations can exercise edge cases.
+|Data structure or stateful service
+|`Fuzz` invariant or `Model` state machine comparing against a simple reference
+implementation.
+|Multi-step sequences expose subtle state bugs.
 
 |Canonicalization or normalization
-|Applying the operation twice gives the same result as once.
-|Simple idempotence property.
+|Fuzz oracle: applying the operation twice equals applying it once.
+|Simple idempotence rule.
 
 |Two implementations of one rule
-|Both produce the same result.
+|Differential oracle: fast implementation matches plain reference.
 |Each implementation acts as an oracle for the other.
+
+|Bounds guard, bit trick, or index math
+|`Solve` proof over fixed-width integer free variables.
+|Checks every possible integer value at once, including overflow boundaries.
+
+|Hot loop, scanner, or collection update
+|`Bench.workload` with `max_growth`, or `Target.with_budget` plus `profile`.
+|Catches accidental quadratic scaling or unexpected allocations early.
 |===
 
-A target is a poor fit when one input performs slow network, filesystem, UI, or
-database work; depends on nondeterministic external state; can legitimately run
-without a practical time or memory bound; or deliberately terminates the
-process for ordinary invalid input. Prefer unit, integration, end-to-end, or
-benchmark tests for those jobs.
+A sub-system is a poor fit for fuzzing or micro-benchmarking when a single call
+performs slow network, filesystem, UI, or database I/O; depends on
+nondeterministic external state; has no practical time or memory bound; or
+deliberately terminates the process on invalid input. Keep those boundaries
+thin so the pure logic behind them can be sliced out and tested directly, and
+use integration or end-to-end tests for the I/O shell itself.
 
-Fuzzing consumes CPU time and stores a corpus and failure artifacts. More time
-can explore more behavior, but a clean run means only that no failure was found
-during that search.
-
-roc-star currently supports Linux x86-64 with musl and Apple Silicon macOS 11 or
-newer. Continue with xref:getting-started.adoc[Fuzz your first function] to build
-a target against a small application module and work through a failure.
+roc-star currently supports Linux x86-64 with musl and Apple Silicon macOS 11
+or newer. Continue with
+xref:getting-started.adoc#fuzz-your-first-function[Start with your first sub-system]
+to test a small Roc module, work through a real failure, and evolve the same
+file into a correctness-and-performance suite.

@@ -1,0 +1,64 @@
+= roc-star 0.9.0
+
+roc-fuzz is now roc-star. Use one executable to check properties, search state
+machines, prove facts about fixed-width integers, profile saved inputs, and
+benchmark workloads. A suite collects the results in one SQLite database for
+review and comparison.
+
+== Run a suite and inspect its evidence
+
+Combine targets with `Star.suite` and build the application with
+`roc build --debug`. Run the executable, then open the saved report:
+
+[source,sh]
+----
+./my-target suite --db=results.sqlite
+./my-target serve results.sqlite
+----
+
+The suite runs Solve, Model, Fuzz, Profile, and Bench in order. Its report
+shows verdicts, witnesses, source excerpts, and the provenance and spread of
+measurements. Use the report's read-only SQL tab to inspect the saved data.
+Start the suite with `--serve` to inspect it as it runs and remeasure selected
+Bench cases or Profile inputs while preserving the original observations.
+
+A `--debug` build checks declared fuzz examples and allocation baselines.
+Use a separate `--fuzz` build for coverage-guided exploration. To collect
+performance measurements without coverage instrumentation, run
+`suite --only=profile,bench` on the `--debug` build. Bench and Profile use
+wall time when the host cannot supply hardware counters.
+
+== Upgrade an existing target
+
+Pin the release in your application header and use the `star` alias:
+
+[source,roc]
+----
+app [target] { star: platform "{platform-url}" }
+
+import star.Fuzz
+import star.Star
+----
+
+* Replace `import fuzz.X` with `import star.X`. Change `Fuzz.suite` to
+  `Star.suite` and move allocation, measurement, and trace helpers from
+  `Fuzz` to `Star`.
+* Move saved corpora and reports from `.roc-fuzz/` to `.roc-star/` and
+  change `ROC_FUZZ_*` variables to `ROC_STAR_*`. Update report consumers for
+  the `roc-star-*` format identifiers.
+* Review saved allocation baselines before running `accept`. An accepted
+  value is now a ceiling. A lower value passes, and raising a ceiling
+  requires `accept --allow-increase`. For a retained pre-rename baseline,
+  convert the `roc-fuzz-baseline/1` and `roc-fuzz-allocations/1` identifiers
+  to their `roc-star-*` equivalents or regenerate it.
+* Update renamed Model and Solve calls, including `Machine.actions` to
+  `Machine.enabled`, `Model.path_target` to `Model.apply_target`, and
+  `Solve.check` to `Solve.evaluate`. The
+  [0.9.0-rc1 notes](https://github.com/lukewilliamboswell/roc-star/releases/tag/0.9.0-rc1)
+  list the vocabulary changes. Code matching every `Target.Kind` must also
+  handle `ModelExplore` and `Solve`.
+
+Rebuild your targets and rerun their declared examples. The supported hosts
+are Apple Silicon macOS and Linux x86-64. See [the manual]({manual-url}) for
+the full workflow and report options. Report regressions with the Roc version,
+target name, and a retained input when available.

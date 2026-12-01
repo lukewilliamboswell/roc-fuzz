@@ -1,34 +1,87 @@
+[#model-a-component-and-check-it]
 = Model a component and check it
 
-A fuzz target usually checks one call. A cache, an index or a protocol breaks
-in a sequence of calls, and the sequence that breaks it is rarely the one its
-tests make. The `Model` module describes such a component once, as a state
-machine with rules, and checks it two ways: a search of every sequence in a
-small world under `roc test`, and a fuzz target over a large one.
+Stateful sub-systems — a queue, a cache, an index, a protocol handler, or a
+workflow — fail in ways single-call tests and golden tables rarely catch. A bug
+may stay invisible on every individual operation and appear only after a
+particular sequence of actions (push, push, pop; insert, overwrite, remove a
+missing key), when internal state drifts out of step with what callers expect.
 
-Two runnable examples go with this chapter. `examples/queueModel.roc` is a
-first model in under 60 lines. `examples/indexModel/` models a radix tree
-taken unedited from another project, and the numbers below come from it.
-Each is an application, so `roc test` runs its search and
-`roc build --fuzz` builds its fuzz target:
+You do not need to model an entire application to catch these bugs. Peel out a
+pure stateful sub-system and describe it once with the `Model` module as a
+*state machine* with rules. That one description works at every stage of
+development — before writing the implementation to shake out design flaws,
+during development to check your code against a simple oracle, and afterwards
+to grade existing tests and guard against regressions.
+
+One `Model.Machine` drives four complementary checks:
+
+[mermaid]
+....
+flowchart LR
+    Machine["Model.Machine<br/>init, enabled, step, rules"]
+    Machine --> Search["Exhaustive search (small world)<br/>Model.check / Model.explore"]
+    Machine --> Suite["Suite report (traces and diffs)<br/>Model.explore_target"]
+    Machine --> Fuzz["Long paths and wide inputs<br/>Model.walk_target / Model.apply_target"]
+    Machine --> Step["Deep states (one-step induction)<br/>Model.step_from / Model.step_target"]
+....
+
+In practice, models grow in five small steps as you learn the domain:
+
+. Start with a tiny world under `roc test` (`Model.check` or `Model.explore`)
+  to visit every reachable state exhaustively.
+. Add `sometimes` and `step_sometimes` goals so you know the model actually
+  exercises the interesting cases instead of passing vacuously.
+. Add `at_rest` and `always_reachable` rules when deadlock or recovery matters.
+. Place `Model.explore_target` beside a companion fuzz target in a `Star.suite`
+  to inspect traces, frontier depth, and state diffs in one SQLite suite report.
+. Scale beyond the tiny world with `Model.walk_target` (longer paths),
+  `Model.apply_target` (full-width inputs such as 64-bit keys with shaped
+  decoding), and `Model.step_target` (deep states such as wrap-around
+  boundaries).
+
+Two runnable examples accompany this chapter. `examples/queueModel.roc` is a
+complete first model in under 60 lines. `examples/indexModel/` models a
+compressed binary radix tree copied unedited from another project, and the
+empirical numbers below come from it. Both are standard applications, so
+`roc test` runs their searches and `roc build --fuzz` builds their fuzz
+targets:
 
 [source,sh]
 ----
 roc test examples/queueModel.roc
 roc build --fuzz examples/indexModel/main.roc --output=index
-./index run corpus --time=60
+./index run .roc-star/corpus --time=60
 ----
 
+[#describe-the-machine]
 == Describe the machine
 
-A `Model.Machine(state, event)` has four fields: where it starts (`init`),
-which events are enabled in a state (`enabled`), what an event does (`step`),
-and what must be true (`rules`). A state is the whole snapshot of the machine,
-not one named node of a chart as in a statechart or a PLC sequence; each field
-of the state record is a state variable. State before, event and state after
-make a transition, and to step the machine is to take one. Put the real
-component in the state beside a reference that is too plain to get wrong, and
-apply every event to both:
+You do not need background in TLA+, statecharts, or PLC logic to write a
+model. A *state machine* here is just an ordinary Roc record holding a full
+snapshot of the component's data (`state`), together with the actions that can
+happen to it (`event`). Unlike a diagram with one named box active at a time,
+every field of your state record is a state variable.
+
+A `Model.Machine(state, event)` has four fields:
+
+* `init`: the starting state.
+* `enabled`: a function returning which events are allowed in a given state.
+  Each condition deciding whether an event is listed is called a *guard*.
+* `step`: a function that applies one event to a state and returns the next
+  state. The triple of state before, event, and state after is a *transition*.
+* `rules`: the correctness properties and coverage goals checked as the machine
+  runs.
+
+A dependable pattern for the correctness oracle is a *reference model*: keep an
+obviously simple reference (such as a plain `List`) right beside the real
+component inside the same `State` record, apply every event to both, and check
+that they always agree. Before writing the real component, you can model just
+the abstract state to test design rules; once the implementation exists, place
+it beside the reference in `State`.
+
+Here is the model from `examples/queueModel.roc`, which checks a two-list
+functional queue against one plain `List(U8)`:
 
 [source,roc]
 ----
@@ -52,89 +105,101 @@ machine = {
 }
 ----
 
-An `always` rule, what other tools call an invariant, must hold in every
-state, and a `step_always` rule on every step; a step rule is handed the
-transition, the state before, the event and the state after, so the state needs
-no field to remember what just happened. A `sometimes` or `step_sometimes` rule
-is a goal: some state or step must satisfy it. Goals are what hardware tools
-call cover points: they guard against a vacuous pass, a model that passes
-because it never reaches the interesting cases. An `at_rest` rule says where
-the machine may stop, and a state where no event is enabled, or none changes
-anything, breaks it as a deadlock. An `always_reachable` rule says that from
-every state some state satisfying it can still be reached; see
-<<can-always-recover>>.
+Each rule in `rules` plays a specific role:
 
-`enabled` lists only the events whose guard holds in a state, and it decides
-the size of the world a search covers. Here it is at most three items of two
-kinds, which is enough to make `pop` turn the back list round.
+* *Invariants* (`Model.always` and `Model.step_always`) must hold everywhere.
+  `always` checks every visited state; `step_always` checks every transition
+  `{ before, event, after }`, so a rule about what just happened needs no extra
+  history fields in `State`.
+* *Goals* (`Model.sometimes` and `Model.step_sometimes`), called *cover points*
+  in hardware verification, require at least one visited state or transition to
+  satisfy them. Goals guard against a *vacuous pass* — a model that breaks no
+  invariant only because it never reached the interesting cases.
+* *Deadlock rules* (`Model.at_rest`) name the states where the machine is
+  permitted to stop. A state is *at rest* when no event is enabled, or when
+  every enabled event leaves the state unchanged. Coming to rest anywhere else
+  is a *deadlock*.
+* *Recovery rules* (`Model.always_reachable`) require that from every reachable
+  state, some state satisfying the rule can still be reached; see
+  <<can-always-recover>>.
 
-== Search it under roc test
+`enabled` lists only the events whose guards hold in a state, and it controls
+the size of the small world an exhaustive search explores. In the queue model
+above, capping the world at three items of two values (`1` and `2`) keeps the
+state space tiny while still forcing `pop` to turn the `back` list around.
 
-`Model.check` visits every state within `depth` events of `init`, nearest
-first, and checks every rule on the way. It is a pure function, so it runs in
-an ordinary `expect`:
+== Search every sequence under roc test
+
+`Model.check` runs a breadth-first search starting from `init` up to `depth`
+events away. Because it explores nearest states first, any failure comes back
+with a shortest *counterexample*: the briefest event sequence that triggers the
+bug. `Model.check` is a pure function, so it runs inside an ordinary `expect`
+under `roc test`:
 
 [source,roc]
 ----
 expect Model.check(machine, { depth: 20 }) == { verdict: Holds(Exhausted), states: 41, depth: 5 }
 ----
 
-The verdict says what was shown:
+The verdict explains what the search established:
 
-* `Holds(Exhausted)`: the search ran out of new states, so no sequence of any
-  length breaks a rule in this world.
-* `Holds(Bounded)`: the depth limit stopped it, and the verdict is
-  inconclusive beyond that depth.
-* `Violated({ rule, trace })`: a rule failed, and `trace` is a shortest
-  sequence of events that breaks one: a counterexample.
+* `Holds(Exhausted)`: the search ran out of new states, so no event sequence of
+  any length can break a rule in this small world.
+* `Holds(Bounded)`: the `depth` limit stopped the search before exhausting the
+  state space, so the verdict is inconclusive beyond that depth.
+* `Violated({ rule, trace })`: an `always` or `step_always` rule failed, and
+  `trace` is a shortest counterexample.
 * `Deadlock({ rule, trace })`: `trace` leads to a resting state that an
   `at_rest` rule forbids.
 * `Stranded({ rule, trace })`: `trace` leads to a state from which an
-  `always_reachable` rule can never be met.
-* `Unreached({ rule, extent })`: no rule failed, and this goal was never
-  reached; with `Exhausted` it never can be.
+  `always_reachable` rule can never be met again.
+* `Unreached({ rule, extent })`: no invariant failed, and this goal was never
+  reached. With `Exhausted`, it is unreachable in this model; with `Bounded`,
+  it may still lie beyond the depth limit.
 
-Change `pop` so that it forgets to turn the back list round, and the same
-`expect` fails with
-`Violated({ rule: "the queue holds its items in order", trace: [Push(1), Push(2), Pop] })`.
-Paste that trace into `Model.replay(machine, trace)` to keep it as a
-regression.
+Break `pop` in `examples/queueModel.roc` so it forgets to reverse `back`, and
+the same `expect` immediately fails with:
 
-`Model.explore` is the same search with the whole report: a shortest witness
-for every goal (`Model.witness`), every rule broken at the failure in
-`blamed` with `blame: EveryRule`, and `Model.explain` to put it in words. A search
-remembers the states it has met and drops a state equal to one already seen.
-A state with no hash, such as `ReadyIndex`, is remembered by a `key`, and
-`verify: EveryStep` then checks the rules on every state a step makes, so two
-different states with one key cannot hide a broken one:
+[source,roc]
+----
+Violated({ rule: "the queue holds its items in order", trace: [Push(1), Push(2), Pop] })
+----
+
+Paste that trace into `Model.replay(machine, trace)` inside an `expect` to keep
+it as a fast regression test.
+
+`Model.explore` runs the same search and returns the full report: a shortest
+*witness* trace for every reached goal (`Model.witness`), every rule broken at
+a failure when `blame: EveryRule` is set (`report.blamed`), and `Model.explain`
+to format the result in plain sentences.
+
+A search remembers every state it has visited and drops duplicates. When a
+state type has no hash — such as `ReadyIndex` in `examples/indexModel/` — pass
+a `key` function to `Model.explore` to identify states by a hashable part such
+as the reference list, and pass `verify: EveryStep` so the search checks state
+rules on every transition before deduplicating by key. That way, two different
+implementations sharing the same reference key cannot hide a broken one:
 
 [source,roc]
 ----
 search = |subject| Model.explore(subject, { depth: 100, key: |state| state.reference, verify: EveryStep, blame: EveryRule })
 ----
 
-Over six keys chosen to part at bits 0, 1, 62 and 63, the index search visits
-729 states and reaches 11 of 11 goals.
-
-=== Grade a test you already have
-
-`Model.apply` takes a path of events as given, without asking `enabled`
-whether each is enabled, and reports the goals it never reached. Give it the
-schedule of an existing test to see what that test exercises. The radix tree's
-own 96-turn test breaks no rule and reaches 10 of the 11 goals: it never
-removes a missing key from a populated index. The search reaches that goal in
-two events, `[Insert(0, 10), Remove(1)]`. `SeededIndex.roc` changes one
-line of the arm that handles that case; the module's own tests still pass on
-it, and the search fails with that two-event trace.
+Over six carefully chosen keys that diverge at bits 0, 1, 62, and 63, the radix
+tree search visits 729 distinct states, checks all 13,122 steps from them, and
+reaches 11 of 11 goals.
 
 [#can-always-recover]
-=== Check that the machine can always recover
+== Check that the machine can always recover
 
-A goal is met once one run gets there, and an `at_rest` rule only sees a
-machine that has stopped. Neither notices a state the machine can never leave
-while something else keeps moving. Here a caller cancels by sending a stop,
-the stop can be lost, and nothing sends it again; a link beside it keeps
-going up and down, so the machine never rests:
+A `sometimes` goal passes as soon as *one* path reaches it, and an `at_rest`
+rule triggers only when the machine stops moving completely. Neither catches a
+state where one part of the system is permanently stuck while something else
+keeps moving.
+
+Suppose a caller cancels an operation by sending a stop message, the stop
+message can be lost, and nothing retries it — while an unrelated network link
+keeps flapping up and down so the machine never comes to rest:
 
 [source,roc]
 ----
@@ -145,33 +210,107 @@ rules: [
 ]
 ----
 
-Without the last rule the search says `Holds(Exhausted)`: a caller finishes
-on another path, and no state is at rest. With it the search answers
-`Stranded({ rule: "the caller can always still finish", trace: [Cancel, Lose] })`.
-Supervisory control calls a machine that passes such a rule nonblocking.
+Without the `always_reachable` rule, the search answers `Holds(Exhausted)`: a
+caller finishes along another path, and no state is ever at rest. With it, the
+search answers:
 
-The search records which state leads to which, and afterwards works back
-from the states that satisfy the rule. A state the depth limit kept it from
-stepping from counts as one that can still get there, so `Stranded` is final
-even when the search is `Bounded`; a bounded search can miss a stranded
-state, but never reports one that is not. Machines without such a rule pay
-nothing for it. The engines that follow one path, `walk`, `replay`, `apply`
-and `step_from`, leave the rule alone.
+[source,roc]
+----
+Stranded({ rule: "the caller can always still finish", trace: [Cancel, Lose] })
+----
 
-== Turn the model into a fuzz target
+In supervisory control, a machine that passes an `always_reachable` rule is
+called *nonblocking*.
 
-A search covers only the world `enabled` lists. A fuzz target runs the same
-machine, with the same rules and goals, on paths made from the fuzzer's bytes:
+To check `always_reachable`, the search records transitions between visited
+states and then walks backwards from every state that satisfies the rule. Any
+state at the depth boundary that the search did not step from is treated as
+still able to reach the target, so a `Stranded` verdict is final even when the
+search is `Bounded`: a bounded search may miss a stranded state, but never
+reports a false one. Machines without an `always_reachable` rule pay no extra
+memory cost. Single-path engines (`walk`, `replay`, `apply`, and `step_from`)
+ignore `always_reachable`.
 
-`Model.walk_target`:: Each byte chooses among the enabled events, so every
-input is a valid path. The world is still the one `enabled` lists, and the
-paths can be far longer than a search reaches.
-`Model.apply_target`:: A `decode` function turns the bytes into events,
-which are applied as given, as `Model.apply` does. The events can come from a
-space far too wide
-to list, such as full 64-bit keys. Make `decode` total, so no input is
-rejected, and make a prefix of the bytes decode to a prefix of the path, so
-the minimizer shortens the trace.
+== Grade a test you already have
+
+You do not have to abandon existing tests when you adopt a model. `Model.apply`
+runs any list of events as given — without asking `enabled` whether each event
+belongs to the small world — checks every invariant along the path, and reports
+which goals the path never reached.
+
+Feed an existing test's event schedule into `Model.apply` to see what that test
+actually covers. In `examples/indexModel/IndexModel.roc`, the radix tree's own
+96-turn unit test breaks no rule and reaches 10 of the 11 goals: it never
+removes a missing key from a populated index. The model search reaches that
+missing goal in two events, `[Insert(0, 10), Remove(1)]`. `SeededIndex.roc`
+mutates one line in the branch that handles removing a missing key from a
+populated index; the module's own unit tests still pass, while the model search
+fails immediately with that two-event trace.
+
+== Save the search in a suite report
+
+Use `Model.explore_target` to package a deterministic breadth-first search as a
+member of a `Star.suite`, right beside a companion fuzz target. The suite
+report records the exploration horizon (`Exhausted` or `Bounded`), per-depth
+frontier and transition counts, every goal witness, any counterexample trace,
+and field-by-field state diffs when `state_fields` is supplied:
+
+[source,roc]
+----
+import star.Model
+import star.Star
+
+search_target = Model.explore_target({
+    name: "queue-search",
+    machine,
+    options: { depth: 20, key: |state| state },
+    show_state: |state| Str.inspect(state),
+    show_event: |event| Str.inspect(event),
+    state_fields: |state| [{ key: "items", value: Str.inspect(state.items) }],
+    paired_target_name: "queue-walk",
+})
+
+target = Star.suite([
+    search_target,
+    Model.walk_target({ name: "queue-walk", machine, examples: [] }),
+])
+----
+
+Pass `events` as well if you want the report's event coverage matrix to include
+event kinds that remained disabled throughout the search.
+
+Build the application and save the verification evidence to SQLite, then open
+it in the browser:
+
+[source,sh]
+----
+./queue-suite suite --only=model --db=model.sqlite
+./queue-suite serve model.sqlite
+----
+
+Always check whether the search finished as `Exhausted` or `Bounded` before
+interpreting an unreached goal: an unreached goal after `Exhausted` cannot be
+reached in that model, whereas a `Bounded` search might reach it at a greater
+depth. When `queue-walk` is part of the same suite run, `paired_target_name`
+links the exhaustive search and the fuzz campaign together in the report.
+
+== Scale beyond the small world with fuzz targets
+
+An exhaustive search checks *every* sequence, but only inside the small world
+that `enabled` lists. Once that small world passes, turn the exact same
+`Model.Machine` — with the same reference oracle, invariants, and goals — into
+a fuzz target to test far longer paths and full-width values:
+
+`Model.walk_target`:: Each byte of fuzzer input picks among the events
+`enabled` returns for the current state, so every input is a valid path and no
+input is rejected. The event alphabet stays the one `enabled` lists, but paths
+can be much longer than a breadth-first search can exhaust.
+`Model.apply_target`:: A `decode` function turns fuzzer bytes directly into a
+list of events, which are applied as given (like `Model.apply`). Because
+`enabled` is not enumerated, events can draw from spaces far too large to list,
+such as full 64-bit keys. Make `decode` *total* (never rejecting bytes) and
+*prefix-preserving* (a prefix of the bytes decodes to a prefix of the events)
+so the minimizer can shrink failing traces cleanly.
 
 [source,roc]
 ----
@@ -183,39 +322,49 @@ target = Model.apply_target({
 })
 ----
 
-A broken rule is a crash, so the runner saves, replays and minimizes it like
-any other finding. Built from `SeededIndex`, that target fails within the
-first thousand inputs:
+A broken rule crashes the target, so the runner saves, replays, and minimizes
+it like any other fuzz finding. Built against `SeededIndex`, the target above
+fails within the first thousand inputs:
 
 [source,text]
 ----
 [roc crashed] Violated({ rule: "the length is the number of live keys" }) after [Insert(274877906944, 0), Remove(1)]
 ----
 
-Full-width keys reach what the search cannot. Of 26 bugs seeded one at a
-time in the index, one breaks forks at bit 32; the six-key search passes it,
-because no two of the six keys part at bit 32, and every campaign with shaped
-keys found it. How the bytes become keys matters: `IndexPaths.shaped` makes
-each new key one bit away from an earlier key, so a fork at any bit is a few
-bytes away.
+Full-width inputs catch bugs a small-world search cannot see, and *how* bytes
+are decoded into events matters as much as the oracle. Of 26 one-line bugs
+seeded one at a time into the radix tree in `examples/indexModel/`, one breaks
+forks at bit 32. The six-key search misses it because none of its six keys
+diverge at bit 32. A decoder that generates uniform random 64-bit keys also
+misses it in 60-second campaigns. `IndexPaths.shaped` instead biases generation
+by deriving each new key one bit flip away from a previously named key, so a
+fork at *any* of the 64 bits is only a few bytes away — and every campaign with
+shaped keys finds the bit-32 bug.
 
-`examples` are inputs checked on every run and added to the corpus.
-`Model.walk_example` makes one for a walk target from a trace, such as a
-witness from the search. The `Fuzz.saved` declaration that `retain` prints
-goes into the `examples` of any of the three targets as it is.
+`examples` are purposeful seeds checked on every run and added to the starting
+corpus. Together with biased decoding and a reference model oracle, a handful
+of seeds (like `IndexPaths.tour`) covers far more ground than large tables of
+hand-written golden tests. Use `Model.walk_example` to turn a trace (such as a
+goal witness from `Model.explore`) into an example for a `walk_target`, and
+paste any `Fuzz.saved` declaration printed by `TARGET retain` directly into the
+`examples` list of any Model target.
 
+[#read-goals-in-the-campaign-report]
 == Read goals in the campaign report
 
-Each Model target declares the machine's `sometimes` and `step_sometimes`
-rules to the runner as
-xref:observations.adoc#campaign-goals[campaign goals] and marks the ones an
-input reaches, so the report lists every goal with the first input that reached
-it and xref:observations.adoc#grade-goals[grades the campaign] by them. A
-campaign over a large world can break no rule and still leave goals unreached,
-and it is then `inconclusive`. Decode the index's keys with
-`IndexPaths.uniform`, spread at random over all 64 bits, and campaigns of 60
-seconds pass every rule while reaching 28 to 31 of the 73 goals. None tests a
-fork at bit 39 or below:
+Every Model fuzz target automatically registers the machine's `sometimes` and
+`step_sometimes` rules as
+xref:observations.adoc#campaign-goals[campaign goals] and marks each one an
+input reaches. The campaign report lists every goal with the first input that
+reached it and xref:observations.adoc#grade-goals[grades the campaign] against
+that inventory.
+
+In a large world, a campaign can pass every invariant while leaving goals
+unreached; roc-star then reports the campaign as `inconclusive` rather than
+passed. Decode the radix tree's keys with `IndexPaths.uniform` (random keys
+spread uniformly across 64 bits), and 60-second campaigns break no rule while
+reaching only 28 to 31 of the 73 goals — never testing a fork at bit 39 or
+below:
 
 [source,text]
 ----
@@ -223,19 +372,39 @@ index: inconclusive; baseline unbaselined; examples 0; exploration passed (attem
 Never reached: an insert forks at bit 0
 ----
 
-By its rules alone that campaign looks as good as one that reaches every goal.
-Fix such a campaign by changing how inputs become events, or by declaring an
-example that reaches the goal.
+Looking only at invariants, that campaign appears as clean as one that tested
+every bit position. Goals reveal the blind spot. Fix an `inconclusive` campaign
+by shaping how bytes decode into events, or by adding a seed example that
+reaches the missed cases.
 
 == Check one step from any state
 
-`Model.step_from` starts at any state, reachable or not, takes each enabled
-event once and checks the rules. If the rules hold in `init` and no state
-that satisfies them can break them in one step, they hold in every reachable
-state, however far away. This is the induction step of a proof by induction,
-and `init` is the base case; a rule set that passes is an inductive
-invariant. `Model.step_target` runs it as a fuzz target on
-states from a generator, here for a counter that must stay at or below three:
+Some bugs lie far too many steps from `init` for any breadth-first search or
+random walk to reach — for example, one step before a 32-bit sequence number
+wraps around.
+
+`Model.step_from` tests such states directly using the idea behind proof by
+induction. If the `always` rules hold in `init` (the *base case*), and from
+*any* state that satisfies the `always` rules, every enabled event preserves
+all `always` and `step_always` rules (the *induction step*), then the rules
+hold in *every* reachable state — even billions of steps from `init`. A rule
+set strong enough to pass that check is called an *inductive invariant*.
+
+Given any state (reachable or not), `Model.step_from(machine, state)` checks
+whether the state satisfies the `always` rules, takes every enabled event once,
+and returns a `Model.StepVerdict`:
+
+* `Outside({ rule })`: the starting state itself breaks an `always` rule, so
+  this step says nothing about reachable states.
+* `Preserved({ events, reached })`: every enabled event kept all `always` and
+  `step_always` rules, and `reached` lists the goals hit along the way.
+* `Broken({ rule, event })`: starting from a rule-satisfying state, `event`
+  broke an `always` or `step_always` rule.
+* `Stuck({ rule })`: the starting state satisfies every `always` rule, yet is
+  at rest where an `at_rest` rule forbids stopping.
+
+`Model.step_target` runs `step_from` as a fuzz target over states produced by a
+typed generator, rejecting any `Outside` state automatically:
 
 [source,roc]
 ----
@@ -247,30 +416,39 @@ target = Model.step_target({
 })
 ----
 
-It is worth its cost when a bug lies further from `init` than any walk goes,
-such as one step before a sequence number wraps. The cost is twofold. The
-`always` rules must be strong enough that no unreachable state satisfies
-them; until they are, a `Broken` or `Stuck` answer may be a state the
-component can never be in, and each one means adding the rule that excludes
-it. And the generator must make states that satisfy the rules often: the
-target rejects any state that already breaks one, and the report's rejected
-count says how often that happened.
+Using `step_target` comes with two costs that reward iteration:
+
+* *Strengthening invariants:* a `Broken` or `Stuck` answer may be a real bug,
+  or it may come from an *unreachable* state that your `always` rules forgot to
+  exclude. Each unreachable counterexample teaches you a missing invariant to
+  add to `rules`.
+* *Generating valid states:* the generator must produce rule-satisfying states
+  often enough, because `Outside` states are rejected (watch the report's
+  rejected count). Declare valid corner-case states in `examples` so the fuzzer
+  can mutate from them — or, when valid states obey tight arithmetic
+  constraints, use xref:solve.adoc#prove-facts-about-integer-arithmetic[`Solve`]
+  to repair proposals into valid states.
 
 == Know the limits
 
-* A search covers only the small world you list. Over six keys it says
-  nothing about a seventh, or about a fork at a bit where those six never
-  part.
-* A search holds every state it has met in memory, and a state equal to one
-  already met is not checked again. Keep the world small, and keep `==` and
-  any search key faithful to everything `step` and the rules read.
-* Goals grade a campaign; they do not steer it. Nothing directs exploration
-  toward a goal no input has reached.
-* Only a search checks an `always_reachable` rule, and it then also keeps the
-  steps out of every state in memory. A fuzz target does not check the rule.
-* Roc code cannot catch a crash. A crash inside the code under test ends a
-  search, and `roc test` reports the failed `expect` with the crash message
-  and no trace. Under a fuzzer, the runner saves the input; an apply target's
-  `show` prints that input's path without running it, and the last event of
-  the minimized input is the one that crashed. A walk target's `show` has to
-  take the walk, so it crashes too.
+* *A search covers only the small world you list.* Exhausting six keys says
+  nothing about a seventh key, or about a fork at a bit where those six never
+  diverge. Pair the search with a fuzz target to cover the wider space.
+* *A search keeps every visited state in memory* and skips any state equal to
+  one already seen. Keep the small world compact, and make sure `==` and any
+  search `key` distinguish everything that `step` and `rules` inspect.
+* *Goals grade a campaign; they do not steer it.* The first input to reach a
+  goal counts as new coverage so the corpus retains a witness, but nothing
+  guides exploration toward a goal no input has reached yet.
+* *Only a search checks `always_reachable`*, and doing so stores the outgoing
+  transitions of every visited state in memory. Fuzz targets do not check
+  `always_reachable`.
+* *Roc code cannot catch a crash.* A crash or integer overflow inside the code
+  under test aborts a search, and `roc test` reports the failed `expect` with
+  the crash message and no trace. Under a fuzzer, the runner saves the crashing
+  input: an `apply_target`'s `show` prints the decoded event path without
+  running it (so the last event of the minimized input is the one that
+  crashed), whereas a `walk_target`'s `show` must execute the walk to decode
+  the bytes and therefore crashes as well.
+
+The link:api/Model/index.html[`Model` API reference] documents every function.

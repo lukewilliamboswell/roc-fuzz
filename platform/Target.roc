@@ -9,8 +9,8 @@ Target := [Target({ name : Str, kind : Target.Kind, run! : List(U8) => U8, show 
 
 	## What a target is for. The correctness commands (`check`, `explore` and
 	## the others) run a `Property`; `bench` measures a `Workload` or a
-	## `Scenario`, and the correctness commands skip it.
-	Kind : [Property, Workload, Scenario]
+	## `Scenario`. The suite also runs a `ModelExplore` search or a `Solve` query.
+	Kind : [Property, Workload, Scenario, ModelExplore, Solve]
 
 	## A limit on what one kept input of a property may cost; see
 	## [`with_budget`](#Target.with_budget).
@@ -46,6 +46,19 @@ Target := [Target({ name : Str, kind : Target.Kind, run! : List(U8) => U8, show 
 			Scenario => Scenario
 		}
 		Target({ name: label, kind: purpose, run!: inner.run!, show: |_| label, example_count: || 0, example: |_| crash "a bench target has no examples; its cases are in its plan", goals: || [], budgets: [], plan: inner.plan })
+	}
+
+	## Construct a verification target from an input-independent suite action.
+	## Prefer the constructors in `Model` and `Solve`.
+	new_verification : { name : Str, kind : [ModelExplore, Solve], run! : () => U8 } -> Target
+	new_verification = |inner| {
+		label = inner.name
+		purpose : Target.Kind
+		purpose = match inner.kind {
+			ModelExplore => ModelExplore
+			Solve => Solve
+		}
+		Target({ name: label, kind: purpose, run!: |_| (inner.run!)(), show: |_| label, example_count: || 0, example: |_| crash "a verification target has no input examples", goals: || [], budgets: [], plan: || no_plan })
 	}
 
 	## Declare goals: named events that some kept input of a campaign must
@@ -154,7 +167,7 @@ Target := [Target({ name : Str, kind : Target.Kind, run! : List(U8) => U8, show 
 		Targets($members)
 	}
 
-	## Number of independently selectable properties.
+	## Number of independently selectable suite members.
 	count : Target -> U64
 	count = |value| match value {
 		Target(_) => 1

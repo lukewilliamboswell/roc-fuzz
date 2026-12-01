@@ -118,6 +118,8 @@
 ## shared terms against the same terms written out.
 import Term
 import Engine
+import Target
+import Telemetry
 
 Solve := [].{
 
@@ -844,6 +846,86 @@ Solve := [].{
 		}
 	}
 
+	# -- Suite verification --------------------------------------------------
+
+	## One named query. Combine queries over different variable sets with
+	## `group`. Each query has its own conflict budget and result.
+	ClaimSpec :: (U64 => U8)
+
+	## Named claim, variable declarations and conflict budget for a suite proof.
+	ProofTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
+
+	## Named search for one satisfying assignment, optionally near proposed values.
+	FindTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, budget : U64 ?? default_budget, variable_names : List(Str) ?? [], proposed : List(U64) ?? [] }
+
+	## Named search for up to `limit` satisfying assignments.
+	EnumerateTarget(v) := { name : Str, vars : Vars(v), claim : v -> Claim, limit : U64, budget : U64 ?? default_budget, variable_names : List(Str) ?? [] }
+
+	## Named query with extra claims, selected assumptions and a proposed assignment.
+	AskTarget(v) := {
+		name : Str,
+		vars : Vars(v),
+		claim : v -> Claim,
+		extras : v -> List(Claim),
+		query : Query,
+		variable_names : List(Str) ?? [],
+	}
+
+	## Ask for an assignment under selected assumptions. The `query` uses
+	## the same proposals, extra-claim indices and budget as `ask`.
+	ask_target : AskTarget(v) -> Target
+	ask_target = |spec| group(spec.name, [ask_spec(spec)])
+
+	## Add a query with assumptions to a group.
+	ask_spec : AskTarget(v) -> ClaimSpec
+	ask_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, spec.extras, spec.query.within, spec.variable_names, Ask(spec.query.near, spec.query.assuming)))
+
+	## Prove a claim when the suite runs. Refutations and crashes are findings.
+	prove_target : ProofTarget(v) -> Target
+	prove_target = |spec| group(spec.name, [prove_spec(spec)])
+
+	## Look for a satisfying assignment when the suite runs. An empty result
+	## means the claim is unsatisfiable within the declared variable ranges.
+	find_target : FindTarget(v) -> Target
+	find_target = |spec| group(spec.name, [find_spec(spec)])
+
+	## List up to `limit` satisfying assignments when the suite runs.
+	enumerate_target : EnumerateTarget(v) -> Target
+	enumerate_target = |spec| group(spec.name, [enumerate_spec(spec)])
+
+	## Add a proof to a group. `variable_names` are in declaration order.
+	prove_spec : ProofTarget(v) -> ClaimSpec
+	prove_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Prove))
+
+	## Add a search to a group. Passing proposals chooses the closest
+	## satisfying assignment using the same ordering as `find_near`.
+	find_spec : FindTarget(v) -> ClaimSpec
+	find_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Find(spec.proposed)))
+
+	## Add an enumeration query to a group.
+	enumerate_spec : EnumerateTarget(v) -> ClaimSpec
+	enumerate_spec = |spec| ClaimSpec.(|index| run_claim!(index, spec.name, spec.vars, spec.claim, |_| [], spec.budget, spec.variable_names, Enumerate(spec.limit)))
+
+	## Run related queries in order and report them under one suite target.
+	group : Str, List(ClaimSpec) -> Target
+	group = |name, claims| Target.new_verification({
+		name,
+		kind: Solve,
+		run!: || {
+			var $index = 0
+			var $status = 0
+			for ClaimSpec.(run!) in claims {
+				$status = U8.max($status, run!($index))
+				$index = $index + 1
+			}
+			$status
+		},
+	})
+
+	## Construct one suite target from a named collection of queries.
+	suite_target : { name : Str, claims : List(ClaimSpec) } -> Target
+	suite_target = |{ name, claims }| group(name, claims)
+
 	# -- Asking the same claim many times ------------------------------------
 
 	## A claim built once, to be asked any number of times with `ask`.
@@ -969,6 +1051,260 @@ compile = |Solve.Vars.(vars), claim, extras| {
 	Solve.Claim.(raw) = claim(declared.value)
 	raw_extras = extras(declared.value).map(|Solve.Claim.(term)| term)
 	Engine.compile_with(declared.source.decls, raw, raw_extras)
+}
+
+SuiteQuery : [Prove, Find(List(U64)), Enumerate(U64), Ask(List(U64), List(U64))]
+
+run_claim! : U64, Str, Solve.Vars(v), (v -> Solve.Claim), (v -> List(Solve.Claim)), U64, List(Str), SuiteQuery => U8
+run_claim! = |index, name, vars, claim, extras, budget, variable_names, query| {
+	Telemetry.row!(11, [("claim_index", index.to_str())])
+	kind = match query {
+		Prove => "prove"
+		Find(values) => if values.is_empty() {
+			"find"
+		} else {
+			"find_near"
+		}
+		Enumerate(_) => "enumerate"
+		Ask(_, _) => "ask"
+	}
+	assumptions = match query {
+		Ask(_, selected) => Telemetry.string(Telemetry.array(selected.map(Telemetry.unsigned)))
+		_ => "null"
+	}
+	base = [
+		("claim_index", index.to_str()),
+		("name", Telemetry.string(name)),
+		("query_kind", Telemetry.string(kind)),
+		("assumptions_json", assumptions),
+		("conflict_budget", Telemetry.unsigned(budget)),
+	]
+	Solve.Vars.(declare) = vars
+	declared = declare(symbolic)
+	Solve.Claim.(raw) = claim(declared.value)
+	raw_extras = extras(declared.value).map(|Solve.Claim.(term)| term)
+	match Engine.compile_report(declared.source.decls, raw, raw_extras) {
+		Err(problem) => claim_problem!(base, problem)
+		Ok(compiled) => {
+			size = Engine.size(compiled)
+			fields = base.concat([
+				("free_variables", size.free_variables.to_str()),
+				("input_bits", size.bits.to_str()),
+				("solver_variables", size.solver_variables.to_str()),
+				("clauses", size.clauses.to_str()),
+			])
+			proposed = match query {
+				Find(values) => values
+				Ask(values, _) => values
+				_ => []
+			}
+			match claim_answer(compiled, query, budget) {
+				Err(problem) => {
+					status = claim_problem!(fields, problem)
+					report_blast!(index, compiled)
+					status
+				}
+				Ok(result) => {
+					Telemetry.row!(
+						7,
+						fields.concat([
+							("verdict", Telemetry.string(result.verdict)),
+							("conflicts", result.effort.conflicts.to_str()),
+							("decisions", result.effort.decisions.to_str()),
+							("propagations", result.effort.propagations.to_str()),
+							("restarts", result.effort.restarts.to_str()),
+						]),
+					)
+					report_blast!(index, compiled)
+					var $solution_index = 0
+					for values in result.solutions {
+						report_solution!(index, $solution_index, compiled, values, variable_names, proposed)
+						$solution_index = $solution_index + 1
+					}
+					result.status
+				}
+			}
+		}
+	}
+}
+
+claim_problem! : List((Str, Str)), Solve.Problem => U8
+claim_problem! = |fields, problem| {
+	verdict = match problem {
+		Disagreement => "Disagreement"
+		_ => "Problem"
+	}
+	Telemetry.row!(7, fields.concat([("verdict", Telemetry.string(verdict)), ("error_message", Telemetry.string(Str.inspect(problem)))]))
+	3
+}
+
+ClaimAnswer : { verdict : Str, status : U8, effort : Engine.Effort, solutions : List(List(U64)) }
+
+claim_answer : Engine.Compiled, SuiteQuery, U64 -> Try(ClaimAnswer, Solve.Problem)
+claim_answer = |compiled, query, budget| match query {
+	Prove => {
+		(answer, effort) = Engine.fresh_detail(compiled, Failing, [], [], budget)?
+		Ok(
+			match answer {
+				Nothing => { verdict: "Proved", status: 0, effort, solutions: [] }
+				GaveUp(_) => { verdict: "GaveUp", status: 1, effort, solutions: [] }
+				Values(values) => {
+					verdict = match Term.holds(compiled.term, values) {
+						Ok(_) => "Refuted"
+						Err(_) => "Crashes"
+					}
+					{ verdict, status: 2, effort, solutions: [values] }
+				}
+			},
+		)
+	}
+	Find(proposed) => claim_find(compiled, proposed, [], budget)
+	Ask(proposed, assumed) => claim_find(compiled, proposed, assumed, budget)
+	Enumerate(limit) => {
+		result = Engine.many_within(compiled, Holding, limit, budget)?
+		Ok(
+			match result.stopped {
+				Finished => { verdict: "Listed", status: 0, effort: result.spent, solutions: result.found }
+				GaveUp(_) => { verdict: "GaveUp", status: 1, effort: result.spent, solutions: result.found }
+			},
+		)
+	}
+}
+
+claim_find : Engine.Compiled, List(U64), List(U64), U64 -> Try(ClaimAnswer, Solve.Problem)
+claim_find = |compiled, proposed, assumed, budget| {
+	(answer, effort) = Engine.fresh_detail(compiled, Holding, proposed, assumed, budget)?
+	Ok(
+		match answer {
+			Nothing => { verdict: "None", status: 0, effort, solutions: [] }
+			GaveUp(_) => { verdict: "GaveUp", status: 1, effort, solutions: [] }
+			Values(values) => { verdict: "Found", status: 0, effort, solutions: [values] }
+		},
+	)
+}
+
+report_blast! : U64, Engine.Compiled => {}
+report_blast! = |claim_index, compiled| {
+	match compiled.net.profile {
+		Tracked(profile) => {
+			for (name, width) in profile.ops.keys() {
+				cost = profile.ops.get((name, width)) ?? { count: 0, clauses: 0 }
+				Telemetry.row!(
+					9,
+					[
+						("claim_index", claim_index.to_str()),
+						("op_name", Telemetry.string(name)),
+						("width_bits", width.to_str()),
+						("op_count", cost.count.to_str()),
+						("clauses_added", cost.clauses.to_str()),
+					],
+				)
+			}
+			# The remaining clauses are domain constraints, the constant wire,
+			# and the clauses that ask the chosen question.
+			total = Engine.size(compiled).clauses
+			Telemetry.row!(
+				9,
+				[
+					("claim_index", claim_index.to_str()),
+					("op_name", Telemetry.string("query_and_domain")),
+					("width_bits", "0"),
+					("op_count", "1"),
+					("clauses_added", (total - profile.attributed).to_str()),
+				],
+			)
+		}
+		Untracked => {}
+	}
+}
+
+report_solution! : U64, U64, Engine.Compiled, List(U64), List(Str), List(U64) => {}
+report_solution! = |claim_index, solution_index, compiled, values, names, proposed| {
+	var $var_order = 0
+	for decl in compiled.decls {
+		(sort, width) = match decl.sort {
+			Number(bits) => ("number", bits)
+			Flag => ("flag", 1)
+		}
+		name = names.get($var_order) ?? "variable ${($var_order + 1).to_str()}"
+		value = values.get($var_order) ?? 0
+		proposal = match proposed.get($var_order) {
+			Ok(number) => Telemetry.unsigned(number)
+			Err(_) => "null"
+		}
+		boundary = if sort == "flag" {
+			"null"
+		} else if value == 0 {
+			Telemetry.string("zero")
+		} else if value == Term.mask(width) {
+			Telemetry.string("unsigned maximum")
+		} else if value == (1.U64).shl_wrap(width - 1) {
+			Telemetry.string("signed minimum")
+		} else if value == decl.lo or value == decl.hi {
+			Telemetry.string("range boundary")
+		} else {
+			"null"
+		}
+		Telemetry.row!(
+			8,
+			[
+				("claim_index", claim_index.to_str()),
+				("solution_index", solution_index.to_str()),
+				("var_order", $var_order.to_str()),
+				("name", Telemetry.string(name)),
+				("sort", Telemetry.string(sort)),
+				("width_bits", width.to_str()),
+				("range_lo", Telemetry.unsigned(decl.lo)),
+				("range_hi", Telemetry.unsigned(decl.hi)),
+				("value_u64", Telemetry.unsigned(value)),
+				(
+					"signed_i64",
+					if sort == "flag" {
+						"null"
+					} else {
+						signed_number(value, width).to_str()
+					},
+				),
+				("near_proposal_u64", proposal),
+				("boundary_tag", boundary),
+			],
+		)
+		$var_order = $var_order + 1
+	}
+	for node in Term.evaluation(compiled.term, values, names) {
+		parent = match node.parent {
+			Ok(id) => id.to_str()
+			Err(Root) => "null"
+		}
+		(value, signed, holds, defined) = match node.result {
+			Ok(Word(word, width)) => (Telemetry.unsigned(word), signed_number(word, width).to_str(), "null", "true")
+			Ok(Bit(bit)) => ("null", "null", Telemetry.boolean(bit), "true")
+			Err(_) => ("null", "null", "null", "false")
+		}
+		Telemetry.row!(
+			10,
+			[
+				("claim_index", claim_index.to_str()),
+				("solution_index", solution_index.to_str()),
+				("node_id", node.id.to_str()),
+				("parent_node_id", parent),
+				("label", Telemetry.string(node.label)),
+				("op_name", Telemetry.string(node.op_name)),
+				("width_bits", node.width.to_str()),
+				("value_u64", value),
+				("signed_i64", signed),
+				("defined", defined),
+				("claim_holds", holds),
+				("is_fault_origin", Telemetry.boolean(node.fault_origin)),
+			],
+		)
+	}
+}
+
+signed_number : U64, U8 -> I64
+signed_number = |value, width| {
+	sign = (1.U64).shl_wrap(width - 1)
+	value.bitwise_xor(sign).minus_wrap(sign).to_i64_wrap()
 }
 
 # The example at the top of this module, and its repair.

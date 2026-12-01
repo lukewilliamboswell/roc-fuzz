@@ -919,6 +919,236 @@ Term := [
 		}
 	}
 
+	## One operator label and its operands. Used by the circuit and concrete
+	## evaluation reports so they use the same vocabulary.
+	operation : Term -> { name : Str, args : List(Term) }
+	operation = |term| match term {
+		Lit(_) => { name: "literal", args: [] }
+		Const(_, _) => { name: "literal", args: [] }
+		Var(_, _) => { name: "variable", args: [] }
+		Flag(_) => { name: "flag", args: [] }
+		Truth(_) => { name: "truth", args: [] }
+		Arith(op, a, b) => { name: arith_name(op), args: [a, b] }
+		BitNot(a) => { name: "bit_not", args: [a] }
+		Shift(Left, a, _) => { name: "shift_left", args: [a] }
+		Shift(Right, a, _) => { name: "shift_right", args: [a] }
+		Resize(Checked, a, _) => { name: "resize_checked", args: [a] }
+		Resize(Wrap, a, _) => { name: "resize_wrap", args: [a] }
+		Overflows(op, a, b) => { name: "${basic_arith_name(op)}_overflows", args: [a, b] }
+		Compare(op, a, b) => { name: comparison_name(op), args: [a, b] }
+		Signed(op, a, b) => { name: "signed_${basic_arith_name(op)}_checked", args: [a, b] }
+		SignedOverflows(op, a, b) => { name: "signed_${basic_arith_name(op)}_overflows", args: [a, b] }
+		SignedCompare(Lt, a, b) => { name: "signed_less", args: [a, b] }
+		SignedCompare(Lte, a, b) => { name: "signed_less_or_equal", args: [a, b] }
+		SignedResize(a, _) => { name: "signed_resize", args: [a] }
+		Not(a) => { name: "not", args: [a] }
+		All(items) => { name: "all", args: items }
+		Any(items) => { name: "any", args: items }
+		Implies(a, b) => { name: "implies", args: [a, b] }
+		Same(a, b) => { name: "iff", args: [a, b] }
+		Choose(c, a, b) => { name: "if", args: [c, a, b] }
+		Shared(_, inner) => { name: "shared", args: [inner] }
+		Given(_, body) => { name: "given", args: [body] }
+		Ref(_) => { name: "reference", args: [] }
+	}
+
+	arith_name = |op| match op {
+		Plus => "add"
+		Minus => "subtract"
+		Times => "multiply"
+		Div => "divide"
+		Rem => "remainder"
+		PlusWrap => "add_wrap"
+		MinusWrap => "subtract_wrap"
+		TimesWrap => "multiply_wrap"
+		BitAnd => "bit_and"
+		BitOr => "bit_or"
+		BitXor => "bit_xor"
+	}
+
+	basic_arith_name : [Plus, Minus, Times] -> Str
+	basic_arith_name = |op| match op {
+		Plus => "add"
+		Minus => "subtract"
+		Times => "multiply"
+	}
+
+	comparison_name = |op| match op {
+		Eq => "equal"
+		Lt => "less"
+		Lte => "less_or_equal"
+	}
+
+	## Width of an elaborated numeric expression, or one for truth values.
+	## The caller resolves references using its own concrete or wire frame.
+	report_width : Term, (U64 -> U8) -> U8
+	report_width = |term, ref_width| match term {
+		Const(_, width) => width
+		Var(_, width) => width
+		Resize(_, _, width) => width
+		SignedResize(_, width) => width
+		Arith(_, a, _) => report_width(a, ref_width)
+		Signed(_, a, _) => report_width(a, ref_width)
+		BitNot(a) => report_width(a, ref_width)
+		Shift(_, a, _) => report_width(a, ref_width)
+		Choose(_, a, _) => report_width(a, ref_width)
+		Ref(id) => ref_width(id)
+		_ => 1
+	}
+
+	EvalNode : {
+		id : U64,
+		parent : Try(U64, [Root]),
+		op_name : Str,
+		label : Str,
+		width : U8,
+		result : Try(Value, Fault),
+		fault_origin : Bool,
+	}
+
+	## Inspect the concrete evaluation in operand order. An unchosen branch
+	## contributes no nodes, even if its arithmetic would fault.
+	evaluation : Term, List(U64), List(Str) -> List(EvalNode)
+	evaluation = |term, values, names| {
+		trace = trace_value(term, values, names, { id: 0, bindings: [] }, Err(Root), { nodes: [], expanded: Set.empty() })
+		trace.nodes
+	}
+
+	EvalFrame : { id : U64, bindings : List({ term : Term, result : Try(Value, Fault), width : U8 }) }
+	EvalTrace : { nodes : List(EvalNode), expanded : Set((U64, U64)) }
+
+	trace_value : Term, List(U64), List(Str), EvalFrame, Try(U64, [Root]), EvalTrace -> EvalTrace
+	trace_value = |term, values, names, scope, parent, trace| {
+		frame = scope.bindings.map(|binding| binding.result)
+		result = run(term, values, frame)
+		op = operation(term)
+		id = trace.nodes.len()
+		label = match term {
+			Var(var_id, _) => names.get(var_id) ?? "variable ${(var_id + 1).to_str()}"
+			Flag(var_id) => names.get(var_id) ?? "variable ${(var_id + 1).to_str()}"
+			Lit(value) => value.to_str()
+			Const(value, _) => value.to_str()
+			Truth(value) => if value {
+				"true"
+			} else {
+				"false"
+			}
+			Ref(index) => "definition ${index.to_str()}"
+			_ => Str.replace_each(op.name, "_", " ")
+		}
+		ref_width = |index| match scope.bindings.get(index) {
+			Ok(binding) => binding.width
+			Err(_) => 0
+		}
+		width = match result {
+			Ok(Word(_, bits)) => bits
+			Ok(Bit(_)) => 1
+			Err(_) => report_width(term, ref_width)
+		}
+		row = { id, parent, op_name: op.name, label, width, result, fault_origin: Bool.False }
+		started = { ..trace, nodes: trace.nodes.append(row) }
+		further = match term {
+			Given(defs, body) => {
+				var $locals = List.with_capacity(defs.len())
+				for def in defs {
+					prior = $locals.map(|binding| binding.result)
+					bits = report_width(def, |index| ($locals.get(index).map_ok(|binding| binding.width) ?? 0))
+					$locals = $locals.append({ term: def, result: run(def, values, prior), width: bits })
+				}
+				trace_value(body, values, names, { id, bindings: $locals }, Ok(id), started)
+			}
+			Ref(index) => {
+				ref = (scope.id, index)
+				if started.expanded.contains(ref) {
+					started
+				} else {
+					match scope.bindings.get(index) {
+						Ok(binding) => trace_value(
+							binding.term,
+							values,
+							names,
+							{ ..scope, bindings: scope.bindings.take_first(index) },
+							Ok(id),
+							{ ..started, expanded: started.expanded.insert(ref) },
+						)
+						Err(_) => started
+					}
+				}
+			}
+			_ => trace_operands(op.args, term, values, names, scope, id, started)
+		}
+		match result {
+			Ok(_) => further
+			Err(fault) => {
+				local_fault = match fault {
+					Overflow => Bool.True
+					DivByZero => Bool.True
+					_ => Bool.False
+				}
+				more = further.nodes.drop_first(id + 1)
+				if local_fault and !more.any(|node| node.fault_origin) {
+					updated = further.nodes.set(id, { ..row, fault_origin: Bool.True, label: "${label} (${Str.inspect(fault)})" }) ?? further.nodes
+					{ ..further, nodes: updated }
+				} else {
+					further
+				}
+			}
+		}
+	}
+
+	trace_operands : List(Term), Term, List(U64), List(Str), EvalFrame, U64, EvalTrace -> EvalTrace
+	trace_operands = |operands, term, values, names, scope, parent, trace| {
+		# The first operand is the test of an `if` or an implication.
+		# `if` has exactly one evaluated branch after the condition.
+		var $rest = operands
+		var $trace = trace
+		while !$rest.is_empty() {
+			child = $rest.first() ?? Truth(Bool.False)
+			child_id = $trace.nodes.len()
+			$trace = trace_value(child, values, names, scope, Ok(parent), $trace)
+			$rest = $rest.drop_first(1)
+			match $trace.nodes.get(child_id).map_ok(|row| row.result) {
+				Ok(Ok(Bit(value))) => {
+					match term {
+						All(_) => {
+							if !value {
+								$rest = []
+							}
+						}
+						Any(_) => {
+							if value {
+								$rest = []
+							}
+						}
+						Implies(_, _) => {
+							if !value {
+								$rest = []
+							}
+						}
+						Choose(_, _, _) => {
+							if $rest.len() == 2 {
+								branch = $rest.get(
+									if value {
+										0
+									} else {
+										1
+									},
+								) ?? Truth(Bool.False)
+								$rest = [branch]
+							}
+						}
+						_ => {}
+					}
+				}
+				Ok(Err(_)) => {
+					$rest = []
+				}
+				_ => {}
+			}
+		}
+		$trace
+	}
+
 	word : Term, List(U64), List(Try(Value, Fault)) -> Try((U64, U8), Fault)
 	word = |term, env, frame| match run(term, env, frame)? {
 		Word(value, width) => Ok((value, width))
@@ -977,3 +1207,25 @@ expect Term.holds(All([Truth(Bool.False), Compare(Eq, Arith(Minus, Const(0, 8), 
 expect Term.holds(All([Compare(Eq, Arith(Minus, Const(0, 8), Const(1, 8)), Const(0, 8)), Truth(Bool.False)]), []) == Err(Overflow)
 expect Term.holds(Any([Truth(Bool.True), Compare(Eq, Arith(Minus, Const(0, 8), Const(1, 8)), Const(0, 8))]), []) == Ok(Bool.True)
 expect Term.eval(Choose(Truth(Bool.True), Const(1, 8), Arith(Div, Const(1, 8), Const(0, 8))), []) == Ok(Word(1, 8))
+
+expect {
+	division = Arith(Div, Const(1, 8), Const(0, 8))
+	guarded = Implies(Truth(Bool.False), Compare(Eq, division, Const(0, 8)))
+	rows = Term.evaluation(guarded, [], [])
+	rows.map(|row| row.op_name) == ["implies", "truth"] and rows.all(|row| !row.fault_origin)
+}
+
+expect {
+	division = Arith(Div, Const(1, 8), Const(0, 8))
+	claim = Given([division], Compare(Eq, Ref(0), Const(0, 8)))
+	rows = Term.evaluation(claim, [], [])
+	origins = rows.keep_if(|row| row.fault_origin)
+	origins.map(|row| row.op_name) == ["divide"] and (rows.first().map_ok(|row| row.result) == Ok(Err(DivByZero)))
+}
+
+expect {
+	sum = Arith(Plus, Var(0, 8), Const(1, 8))
+	owned = Given([sum], Compare(Eq, Ref(0), Ref(0)))
+	rows = Term.evaluation(owned, [5], ["x"])
+	rows.keep_if(|row| row.op_name == "add").len() == 1 and rows.keep_if(|row| row.op_name == "reference").len() == 2
+}

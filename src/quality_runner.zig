@@ -4,6 +4,9 @@
 //! one new process. Baselines contain complete observations, never sampled costs.
 const std = @import("std");
 const builtin = @import("builtin");
+const suite_wire = @import("suite_wire.zig");
+const fuzz_regions = @import("fuzz_regions.zig");
+const observation = @import("observation.zig");
 /// Public so the native fixture can switch on agent output as a target does.
 pub const agent = @import("perf/agent.zig");
 const Allocator = std.mem.Allocator;
@@ -19,6 +22,7 @@ pub const max_goals = 1024;
 pub const max_goal_name_bytes = 128;
 const max_json_len = 32 * 1024 * 1024;
 const max_breadcrumb_len = 64 * 1024;
+const model_histogram_bins = 64 + 18 * 8;
 
 pub const Example = struct { name: []const u8, revision: []const u8, bytes: []const u8 };
 pub const Capture = enum { normal, detailed };
@@ -80,6 +84,11 @@ pub const Health = extern struct {
     attempted: u64 = 0,
     accepted: u64 = 0,
     rejected: u64 = 0,
+    decode_rejected: u64 = 0,
+    model_mode: u64 = 0,
+    model_outside: u64 = 0,
+    model_max_steps: u64 = 0,
+    model_trace_bins: [model_histogram_bins]u64 = @splat(0),
     input_sequence: u64 = 0,
     input_length: u64 = 0,
     input_captured: u64 = 0,
@@ -107,6 +116,8 @@ pub const GoalRecord = extern struct {
     witness_saved: u64 = 0,
 };
 var worker_health: ?*Health = null;
+var worker_regions: ?*fuzz_regions.Reservoir = null;
+var region_prng = std.Random.DefaultPrng.init(0xb4e3_72c9_da62_80f6);
 var worker_leaks = true;
 var goal_directory: ?[]const u8 = null;
 
@@ -509,28 +520,89 @@ pub fn replaceEntry(allocator: Allocator, prior: ?Baseline, target: []const u8, 
     return .{ .format = baseline_format, .target = target, .entries = try entries.toOwnedSlice(allocator) };
 }
 
-fn mapHealth(allocator: Allocator, path: []const u8, create: bool) !*Health {
+const HealthMode = enum { attach, ordinary, with_regions };
+const ExplorationHealth = extern struct { health: Health, regions: fuzz_regions.Reservoir };
+const HealthMapping = struct {
+    health: *Health,
+    regions: ?*fuzz_regions.Reservoir,
+
+    fn unmap(self: HealthMapping) void {
+        const size: usize = if (self.regions != null) @sizeOf(ExplorationHealth) else @sizeOf(Health);
+        _ = std.c.munmap(@ptrCast(@alignCast(self.health)), size);
+    }
+};
+
+fn mapHealth(allocator: Allocator, path: []const u8, mode: HealthMode) !HealthMapping {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, if (create) "w+b" else "r+b") orelse return error.CannotOpenSharedHealth;
+    const file = std.c.fopen(path_z.ptr, if (mode == .attach) "r+b" else "w+b") orelse return error.CannotOpenSharedHealth;
     defer _ = std.c.fclose(file);
     const fd = fileno(file);
-    if (create and std.c.ftruncate(fd, @sizeOf(Health)) != 0) return error.CannotSizeSharedHealth;
-    const ptr = std.c.mmap(null, @sizeOf(Health), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    const size: usize = if (mode == .attach) blk: {
+        const length = std.c.lseek(fd, 0, std.c.SEEK.END);
+        if (length < 0) return error.CannotSizeSharedHealth;
+        break :blk switch (length) {
+            @sizeOf(Health) => @sizeOf(Health),
+            @sizeOf(ExplorationHealth) => @sizeOf(ExplorationHealth),
+            else => return error.UnsupportedSharedHealth,
+        };
+    } else if (mode == .with_regions) @sizeOf(ExplorationHealth) else @sizeOf(Health);
+    if (mode != .attach and std.c.ftruncate(fd, @intCast(size)) != 0) return error.CannotSizeSharedHealth;
+    const ptr = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
     if (ptr == std.c.MAP_FAILED) return error.CannotMapSharedHealth;
     const health: *Health = @ptrCast(@alignCast(ptr));
-    if (create) health.* = .{} else if (health.version != 1) return error.UnsupportedSharedHealth;
-    return health;
+    const regions: ?*fuzz_regions.Reservoir = if (size == @sizeOf(ExplorationHealth)) blk: {
+        const extended: *ExplorationHealth = @fieldParentPtr("health", health);
+        break :blk &extended.regions;
+    } else null;
+    const mapping: HealthMapping = .{ .health = health, .regions = regions };
+    errdefer mapping.unmap();
+    if (mode == .attach) {
+        if (health.version != 1) return error.UnsupportedSharedHealth;
+    } else {
+        health.* = .{};
+        if (regions) |collector| collector.* = .{};
+    }
+    return mapping;
 }
 
 /// Attach only in a worker. The supervisor owns the mapped file and its lifetime.
 pub fn attachHealth(path: []const u8) !void {
-    worker_health = try mapHealth(std.heap.c_allocator, path, false);
+    const mapping = try mapHealth(std.heap.c_allocator, path, .attach);
+    worker_health = mapping.health;
+    worker_regions = mapping.regions;
+}
+
+/// Only suite exploration maps a region inventory. The caller has checked
+/// that this input was accepted and completed every region.
+pub fn healthObserveRegions(engine: *const observation.Engine) void {
+    const regions = worker_regions orelse return;
+    regions.observe(engine, region_prng.random());
+}
+
+fn emitRegionSummaries(collector: ?*const fuzz_regions.Reservoir) void {
+    const regions = collector orelse return;
+    const interrupted = regions.interrupted();
+    if (regions.accepted_inputs == 0 and !interrupted) return;
+    var rows: [fuzz_regions.region_capacity]fuzz_regions.Summary = undefined;
+    for (std.enums.values(fuzz_regions.Scope)) |scope| {
+        suite_wire.emit(.fuzz_region_summary, .{
+            .scope_kind = @tagName(scope),
+            .regions = regions.summaries(scope, &rows),
+            .accepted_inputs = regions.accepted_inputs,
+            .dropped_observations = regions.dropped_observations,
+            .interrupted_capture = interrupted,
+        });
+    }
 }
 
 pub fn healthAttempt(input: []const u8) void {
     const health = worker_health orelse return;
     _ = @atomicRmw(u64, &health.input_sequence, .Add, 1, .acq_rel);
+    _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .acq_rel);
+    health.breadcrumb_length = 0;
+    health.breadcrumb_truncated = 0;
+    _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .release);
     _ = @atomicRmw(u64, &health.attempted, .Add, 1, .monotonic);
     const captured = @min(input.len, health.input.len);
     health.input_length = input.len;
@@ -541,8 +613,56 @@ pub fn healthAttempt(input: []const u8) void {
 }
 
 pub fn healthFinish(accepted: bool) void {
+    healthFinishStatus(if (accepted) 0 else 2);
+}
+
+pub fn healthFinishStatus(status: u8) void {
     const health = worker_health orelse return;
-    _ = @atomicRmw(u64, if (accepted) &health.accepted else &health.rejected, .Add, 1, .release);
+    if (status == 1) _ = @atomicRmw(u64, &health.decode_rejected, .Add, 1, .monotonic);
+    _ = @atomicRmw(u64, if (status == 0) &health.accepted else &health.rejected, .Add, 1, .release);
+}
+
+/// Exact counts for short traces and eight buckets per doubling thereafter.
+pub fn healthModel(tag: u8, steps: u32) void {
+    const health = worker_health orelse return;
+    const mode: u64 = switch (tag) {
+        24 => 1,
+        25 => 2,
+        26, 27 => 3,
+        else => return,
+    };
+    health.model_mode = mode;
+    if (tag == 27) {
+        health.model_outside += 1;
+        return;
+    }
+    health.model_max_steps = @max(health.model_max_steps, steps);
+    const bin: usize = if (steps < 64) steps else blk: {
+        const level = std.math.log2_int(u32, steps);
+        const shift: u5 = @intCast(level - 3);
+        break :blk 64 + (@as(usize, level) - 6) * 8 + ((steps >> shift) & 7);
+    };
+    health.model_trace_bins[@min(bin, model_histogram_bins - 1)] += 1;
+}
+
+fn emitModelStats(health: *const Health) void {
+    if (!suite_wire.active()) return;
+    const mode = switch (health.model_mode) {
+        1 => "walk_fuzz",
+        2 => "apply_fuzz",
+        3 => "step_fuzz",
+        else => return,
+    };
+    const Bin = struct { minimum: u64, inputs: u64 };
+    var bins: [model_histogram_bins]Bin = undefined;
+    var used: usize = 0;
+    for (health.model_trace_bins, 0..) |inputs, i| {
+        if (inputs == 0) continue;
+        const minimum: u64 = if (i < 64) i else (8 + @as(u64, (i - 64) % 8)) << @as(u6, @intCast(3 + (i - 64) / 8));
+        bins[used] = .{ .minimum = minimum, .inputs = inputs };
+        used += 1;
+    }
+    suite_wire.emit(.model_fuzz, .{ .mode = mode, .outside = health.model_outside, .max_trace = health.model_max_steps, .bins = bins[0..used] });
 }
 
 /// Bounded original-run evidence. Diagnostic replay must use a separate record.
@@ -554,6 +674,22 @@ pub fn breadcrumb(bytes: []const u8) void {
     health.breadcrumb_truncated = @intFromBool(bytes.len > captured);
     @memcpy(health.breadcrumb[0..captured], bytes[0..captured]);
     _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .release);
+}
+
+pub fn breadcrumbAppend(bytes: []const u8) void {
+    const health = worker_health orelse return;
+    _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .acq_rel);
+    defer _ = @atomicRmw(u64, &health.breadcrumb_sequence, .Add, 1, .release);
+    const used: usize = @intCast(health.breadcrumb_length);
+    const offset = if (used == 0) 1 else used;
+    if (offset + bytes.len + 1 > health.breadcrumb.len) {
+        health.breadcrumb_truncated = 1;
+        return;
+    }
+    if (used == 0) health.breadcrumb[0] = '[' else health.breadcrumb[used - 1] = ',';
+    @memcpy(health.breadcrumb[offset..][0..bytes.len], bytes);
+    health.breadcrumb[offset + bytes.len] = ']';
+    health.breadcrumb_length = offset + bytes.len + 1;
 }
 
 const ChildResult = struct {
@@ -658,9 +794,133 @@ pub fn setTargetArgument(argument: []const u8) void {
 }
 
 fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64) !ChildResult {
+    return runChildObserved(allocator, argv, log_path, deadline_ms, null);
+}
+
+const CoverageProgress = struct {
+    health: *Health,
+    offset: u64,
+    allocator: Allocator,
+    tally: *const GoalTally,
+    witnesses: []const u8,
+    initial_corpus: []const [32]u8,
+    required: bool,
+    first_reported: [max_goals]bool = @splat(false),
+    line: [4096]u8 = undefined,
+    len: usize = 0,
+    cov_edges: ?u64 = null,
+    cov_features: ?u64 = null,
+    corpus_units: ?u64 = null,
+    corpus_bytes: ?u64 = null,
+    exec_per_sec: ?u64 = null,
+    peak_rss_mb: ?u64 = null,
+    last_tick: ?u64 = null,
+    tick_index: u64 = 0,
+
+    fn emit(self: *CoverageProgress, fd: c_int, elapsed_ms: u64, final: bool) void {
+        if (!suite_wire.active()) return;
+        if (!final and self.last_tick != null and elapsed_ms - self.last_tick.? < 1000) return;
+        self.last_tick = elapsed_ms;
+        var chunk: [4096]u8 = undefined;
+        // Read at most 64 KiB at each tick, leaving long logs for later ticks.
+        for (0..16) |_| {
+            const got = std.c.pread(fd, &chunk, chunk.len, @intCast(self.offset));
+            if (got <= 0) break;
+            self.offset += @intCast(got);
+            for (chunk[0..@intCast(got)]) |byte| {
+                if (byte == '\n') {
+                    self.parse(self.line[0..self.len]);
+                    self.len = 0;
+                } else if (self.len < self.line.len) {
+                    self.line[self.len] = byte;
+                    self.len += 1;
+                }
+            }
+        }
+        const rejected = @atomicLoad(u64, &self.health.rejected, .acquire);
+        const decode_rejected = @min(rejected, @atomicLoad(u64, &self.health.decode_rejected, .acquire));
+        var reached: u64 = 0;
+        const goal_count = @min(max_goals, @atomicLoad(u64, &self.health.goal_count, .acquire));
+        for (self.health.goals[0..@intCast(goal_count)], 0..) |*goal, i| {
+            const inputs = @atomicLoad(u64, &goal.inputs, .acquire);
+            if (inputs == 0) continue;
+            reached += 1;
+            if (i >= self.tally.goals.len or self.first_reported[i]) continue;
+            self.first_reported[i] = true;
+            const digest = std.fmt.bytesToHex(goal.first_sha256, .lower);
+            if (goal.witness_saved != 0) {
+                const path = goalWitnessPath(self.allocator, self.witnesses, i) catch continue;
+                emitSuiteWitness(self.allocator, path);
+            }
+            suite_wire.emit(.fuzz_goal, .{
+                .name = self.tally.goals[i].name,
+                .required = self.required,
+                .reached = true,
+                .inputs = inputs,
+                .first = .{
+                    .source = if (containsDigest(self.initial_corpus, goal.first_sha256)) "corpus" else "exploration",
+                    .attempt = goal.first_attempt,
+                    .elapsed_ms = elapsed_ms,
+                    .input_sha256 = &digest,
+                },
+            });
+        }
+        suite_wire.emit(.fuzz_tick, .{
+            .tick_idx = self.tick_index,
+            .elapsed_ms = elapsed_ms,
+            .attempted = @atomicLoad(u64, &self.health.attempted, .acquire),
+            .accepted = @atomicLoad(u64, &self.health.accepted, .acquire),
+            .decode_rejected = decode_rejected,
+            .property_rejected = rejected - decode_rejected,
+            .goals_reached = reached,
+            .cov_edges = self.cov_edges,
+            .cov_features = self.cov_features,
+            .corpus_units = self.corpus_units,
+            .corpus_bytes = self.corpus_bytes,
+            .exec_per_sec = self.exec_per_sec,
+            .peak_rss_mb = self.peak_rss_mb,
+        });
+        self.tick_index += 1;
+    }
+
+    fn parse(self: *CoverageProgress, line: []const u8) void {
+        if (std.mem.startsWith(u8, line, "#")) {
+            self.cov_edges = logNumber(line, " cov: ", "") orelse self.cov_edges;
+            self.cov_features = logNumber(line, " ft: ", "") orelse self.cov_features;
+            self.corpus_units = logNumber(line, " corp: ", "") orelse self.corpus_units;
+            if (std.mem.indexOf(u8, line, " corp: ")) |at| {
+                const rest = line[at + " corp: ".len ..];
+                if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                    self.corpus_bytes = logNumber(rest[slash..], "/", "size") orelse self.corpus_bytes;
+                }
+            }
+            self.exec_per_sec = logNumber(line, " exec/s: ", "") orelse self.exec_per_sec;
+            self.peak_rss_mb = logNumber(line, " rss: ", "") orelse self.peak_rss_mb;
+        } else {
+            self.exec_per_sec = logNumber(line, "stat::average_exec_per_sec:", "") orelse self.exec_per_sec;
+            self.peak_rss_mb = logNumber(line, "stat::peak_rss_mb:", "") orelse self.peak_rss_mb;
+        }
+    }
+
+    fn logNumber(line: []const u8, label: []const u8, format: []const u8) ?u64 {
+        const at = std.mem.indexOf(u8, line, label) orelse return null;
+        const text = std.mem.trimStart(u8, line[at + label.len ..], " \t");
+        const end = std.mem.indexOfNone(u8, text, "0123456789") orelse text.len;
+        const number = std.fmt.parseInt(u64, text[0..end], 10) catch return null;
+        if (format.len == 0 or end == text.len) return number;
+        return number *| switch (text[end]) {
+            'K', 'k' => @as(u64, 1024),
+            'M', 'm' => @as(u64, 1024 * 1024),
+            'G', 'g' => @as(u64, 1024 * 1024 * 1024),
+            else => @as(u64, 1),
+        };
+    }
+};
+
+fn runChildObserved(allocator: Allocator, argv: []const []const u8, log_path: []const u8, deadline_ms: ?u64, progress: ?*CoverageProgress) !ChildResult {
     const log_z = try allocator.dupeSentinel(u8, log_path, 0);
     defer allocator.free(log_z);
-    const log = std.c.fopen(log_z.ptr, "ab") orelse return error.CannotCreateLog;
+    const log = std.c.fopen(log_z.ptr, "a+b") orelse return error.CannotCreateLog;
     defer _ = std.c.fclose(log);
     const output = std.Io.File{ .handle = fileno(log), .flags = .{ .nonblocking = false } };
     var forwarded: std.ArrayList([]const u8) = .empty;
@@ -672,10 +932,11 @@ fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8
         try forwarded.appendSlice(allocator, argv[1..]);
     }
     const child_argv = if (forwarded.items.len != 0) forwarded.items else argv;
-    var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = 0 });
+    const enclosed_by_suite = suite_wire.active();
+    var child = try std.process.spawn(io(), .{ .argv = child_argv, .stdin = .ignore, .stdout = .{ .file = output }, .stderr = .{ .file = output }, .pgid = if (enclosed_by_suite) null else 0 });
     const process_group = child.id.?;
     defer {
-        _ = std.c.kill(-process_group, .KILL);
+        if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
         child.kill(io());
     }
     const started = monotonicMilliseconds();
@@ -685,17 +946,23 @@ fn runChild(allocator: Allocator, argv: []const []const u8, log_path: []const u8
         if (pid > 0) {
             // No pipes or progress handles were created. waitpid has reaped it.
             child.id = null;
-            try stopProcessGroup(process_group);
+            if (!enclosed_by_suite) try stopProcessGroup(process_group);
+            if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, true);
             const bits: u32 = @bitCast(status);
             if (std.c.W.IFEXITED(bits)) return .{ .exit_code = std.c.W.EXITSTATUS(bits) };
             if (std.c.W.IFSIGNALED(bits)) return .{ .signal = @backingInt(std.c.W.TERMSIG(bits)) };
             return .{ .signal = 0 };
         }
-        if (pid < 0) return error.CannotWaitForChild;
+        if (pid < 0) {
+            if (std.posix.errno(pid) == .INTR) continue;
+            return error.CannotWaitForChild;
+        }
+        if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, false);
         if (deadline_ms) |deadline| if (monotonicMilliseconds() - started >= deadline) {
-            _ = std.c.kill(-process_group, .KILL);
+            if (!enclosed_by_suite) _ = std.c.kill(-process_group, .KILL);
             child.kill(io());
-            try stopProcessGroup(process_group);
+            if (!enclosed_by_suite) try stopProcessGroup(process_group);
+            if (progress) |p| p.emit(fileno(log), monotonicMilliseconds() - started, true);
             return .{ .timed_out = true };
         };
         const pause = std.c.timespec{ .sec = 0, .nsec = 10_000_000 };
@@ -721,6 +988,8 @@ const ExampleReport = struct {
     input_sha256: []const u8,
     input_path: []const u8,
     outcome: []const u8,
+    duration_ms: ?u64 = null,
+    breadcrumbs: ?std.json.Value = null,
     termination: ChildResult,
     finding_kind: ?[]const u8 = null,
     log: LogSpan = .{},
@@ -872,7 +1141,7 @@ fn worstCaseSummary(allocator: Allocator, options: []const []const u8) !?[]const
         if (std.mem.startsWith(u8, option, "--maximize=") or std.mem.startsWith(u8, option, "--max-growth=")) searching = true;
         if (valueAfter(option, "--worst-dir=")) |value| directory = value;
     }
-    if (!searching) return null;
+    if (!searching and !suite_wire.active()) return null;
     const path = try std.fs.path.join(allocator, &.{ directory, "summary.json" });
     _ = std.Io.Dir.cwd().statFile(io(), path, .{}) catch return null;
     return path;
@@ -905,6 +1174,7 @@ const Options = struct {
     no_detect_leaks: bool = false,
     allow_unreached_goals: bool = false,
     allow_increase: bool = false,
+    suite_shrink: bool = false,
     corpus: []const u8 = ".roc-star/corpus",
     exploration_options: []const []const u8 = &.{},
     campaign_deadline_ms: ?u64 = 75_000,
@@ -925,6 +1195,10 @@ fn parseOptions(allocator: Allocator, argc: usize, argv: [*][*:0]u8) !Options {
     var has_runs = false;
     while (next < argc) : (next += 1) {
         const arg = std.mem.span(argv[next]);
+        if (suite_wire.active() and commandIs(arg, "--suite-shrink")) {
+            options.suite_shrink = true;
+            continue;
+        }
         if (valueAfter(arg, "--report-dir=")) |v| {
             if (options.report_dir != null or v.len == 0) return error.InvalidReportDirectory;
             options.report_dir = v;
@@ -1179,19 +1453,26 @@ fn runExample(allocator: Allocator, executable: []const u8, example: Example, in
     const result_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}.json", .{ report_dir, index });
     try writeFile(allocator, input_path, example.bytes);
     const shared_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}.shared", .{ report_dir, index });
-    const health = try mapHealth(allocator, shared_path, true);
-    defer _ = std.c.munmap(@ptrCast(@alignCast(health)), @sizeOf(Health));
+    const mapping = try mapHealth(allocator, shared_path, .ordinary);
+    defer mapping.unmap();
+    const health = mapping.health;
     const argv = [_][]const u8{ executable, "__quality-worker", input_path, result_path, "run", if (options.detailed) "detailed" else "normal", if (options.no_detect_leaks) "no-leaks" else "leaks", shared_path };
     const log_start = try logSize(log_path);
+    const started = monotonicMilliseconds();
     const termination = try runChild(allocator, &argv, log_path, options.timeout_ms);
+    emitModelStats(health);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
-    var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
+    var report = ExampleReport{ .name = example.name, .revision = example.revision, .input_sha256 = try hash(allocator, example.bytes), .input_path = input_path, .outcome = if (termination.timed_out) "timeout" else if (termination.signal != null) "crash" else "failed", .termination = termination, .duration_ms = if (suite_wire.active()) monotonicMilliseconds() - started else null, .finding_kind = try classifyFinding(allocator, log_path, log_span, termination), .log = log_span };
     if (health.observation_initialized != 0) if (adapter.original_snapshot) |snapshot| {
         const snapshot_json = try snapshot(allocator, &health.observation_storage);
         const trace_path = try std.fmt.allocPrint(allocator, "{s}/example-{d}-original-trace.json", .{ report_dir, index });
         try atomicWrite(allocator, trace_path, snapshot_json);
         report.diagnostics = (try std.json.parseFromSlice(std.json.Value, allocator, snapshot_json, .{})).value;
     };
+    if (suite_wire.active() and health.breadcrumb_length != 0 and health.breadcrumb_sequence % 2 == 0) {
+        const count: usize = @intCast(@min(health.breadcrumb_length, health.breadcrumb.len));
+        report.breadcrumbs = std.json.parseFromSliceLeaky(std.json.Value, allocator, health.breadcrumb[0..count], .{ .allocate = .alloc_always }) catch null;
+    }
     if (!termination.passed()) return report;
     const bytes = readFile(allocator, result_path, max_json_len) catch {
         report.outcome = "incomplete_observations";
@@ -1249,8 +1530,9 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
         try writeFile(allocator, seed_path, example.bytes);
     }
     const shared_path = try std.fs.path.join(allocator, &.{ report_dir, "original-run.shared" });
-    const health = try mapHealth(allocator, shared_path, true);
-    defer _ = std.c.munmap(@ptrCast(@alignCast(health)), @sizeOf(Health));
+    const mapping = try mapHealth(allocator, shared_path, if (suite_wire.active()) .with_regions else .ordinary);
+    defer mapping.unmap();
+    const health = mapping.health;
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(allocator, &.{ executable, "__quality-explore", shared_path, options.corpus });
     try argv.appendSlice(allocator, options.exploration_options);
@@ -1266,7 +1548,18 @@ fn exploration(allocator: Allocator, executable: []const u8, report_dir: []const
     }
     try argv.append(allocator, "--print-final-stats");
     const log_start = try logSize(log_path);
-    const termination = try runChild(allocator, argv.items, log_path, options.campaign_deadline_ms);
+    var progress: CoverageProgress = .{
+        .health = health,
+        .offset = log_start,
+        .allocator = allocator,
+        .tally = &tally,
+        .witnesses = witnesses,
+        .initial_corpus = corpus,
+        .required = !options.allow_unreached_goals,
+    };
+    const termination = try runChildObserved(allocator, argv.items, log_path, options.campaign_deadline_ms, &progress);
+    emitModelStats(health);
+    emitRegionSummaries(mapping.regions);
     const log_span = LogSpan{ .offset = log_start, .length = (try logSize(log_path)) - log_start };
     var report = ExplorationReport{
         .attempted = @atomicLoad(u64, &health.attempted, .acquire),
@@ -1401,7 +1694,105 @@ fn writeReportFiles(allocator: Allocator, report: Report, report_dir: []const u8
     try atomicWrite(allocator, summary_path, summary);
 }
 
+fn emitSuiteWitness(allocator: Allocator, path: []const u8) void {
+    const bytes = readFile(allocator, path, max_input_len) catch return;
+    suite_wire.emitRaw(.fuzz_witness, bytes);
+}
+
+const SuiteWitnessPreview = struct {
+    executable: []const u8,
+    output: []const u8,
+    log: []const u8,
+    seen: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+
+    fn prepare(allocator: Allocator, report_dir: []const u8) !SuiteWitnessPreview {
+        return .{
+            .executable = std.process.executablePathAlloc(io(), allocator) catch display_executable,
+            .output = try std.fs.path.join(allocator, &.{ report_dir, "shown-witness.txt" }),
+            .log = try std.fs.path.join(allocator, &.{ report_dir, "shown-witness.log" }),
+        };
+    }
+
+    fn emit(preview: *SuiteWitnessPreview, allocator: Allocator, input: []const u8) ![]const u8 {
+        const gpa = std.heap.c_allocator;
+        const raw = try readFile(gpa, input, max_input_len);
+        defer gpa.free(raw);
+        const digest = try hashBytes(raw);
+        const hex = try allocator.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+        const seen = try preview.seen.getOrPut(allocator, digest);
+        if (seen.found_existing) return hex;
+        suite_wire.emitRaw(.fuzz_witness, raw);
+        const result = runChild(allocator, &.{ preview.executable, "__quality-worker", input, preview.output, "show" }, preview.log, 1000) catch return hex;
+        if (!result.passed()) return hex;
+        const shown = readFile(gpa, preview.output, 8 * 1024 * 1024) catch return hex;
+        defer gpa.free(shown);
+        if (shown.len != 0 and std.unicode.utf8ValidateSlice(shown)) {
+            suite_wire.emit(.fuzz_witness_text, .{ .sha256 = hex, .shown_text = shown });
+        }
+        return hex;
+    }
+};
+
+fn emitSuiteFrontier(allocator: Allocator, path: []const u8, preview: *SuiteWitnessPreview) !void {
+    const bytes = try readFile(allocator, path, max_json_len);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{});
+    const entries = parsed.object.get("entries") orelse return error.MissingFrontierEntries;
+    for (entries.array.items) |entry| {
+        const metric = entry.object.get("metric").?.string;
+        const per_byte = entry.object.get("per_byte").?.bool;
+        const name = if (per_byte) try std.fmt.allocPrint(allocator, "{s}-per-byte", .{metric}) else metric;
+        const points = entry.object.get("worst_by_size").?.array.items;
+        for (points) |point| {
+            const input = point.object.get("input") orelse .null;
+            var digest: ?[]const u8 = null;
+            if (input == .string) digest = preview.emit(allocator, input.string) catch null;
+            suite_wire.emit(.fuzz_frontier, .{
+                .metric = name,
+                .per_byte = per_byte,
+                .per_byte_floor = entry.object.get("per_byte_floor") orelse std.json.Value{ .integer = 32 },
+                .budget_limit = entry.object.get("budget_limit") orelse .null,
+                .size_class_bytes = point.object.get("input_length").?,
+                .typical_median = point.object.get("typical_median") orelse .null,
+                .worst_value = point.object.get("cost").?,
+                .input_sha256 = digest,
+            });
+        }
+    }
+}
+
 fn saveReport(allocator: Allocator, report: Report, report_dir: []const u8) !void {
+    if (suite_wire.active()) {
+        var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
+        for (report.examples) |example| _ = preview.emit(allocator, example.input_path) catch null;
+        for (report.goals.inventory) |goal| {
+            if (goal.first) |first| if (first.input_path) |path| {
+                _ = preview.emit(allocator, path) catch null;
+            };
+        }
+        if (report.exploration.finding_kind != null) if (report.exploration.original_input) |path| {
+            _ = preview.emit(allocator, path) catch null;
+        };
+        if (report.exploration.worst_case_summary) |path| try emitSuiteFrontier(allocator, path, &preview);
+        var report_json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, try json(allocator, report), .{});
+        var evidence: std.json.ObjectMap = .empty;
+        for ([_][]const u8{ "trace", "breadcrumbs" }, [_]?[]const u8{ report.exploration.original_trace, report.exploration.breadcrumbs }) |key, path_opt| {
+            const path = path_opt orelse continue;
+            const bytes = readFile(allocator, path, max_json_len) catch continue;
+            const data = std.json.parseFromSliceLeaky(std.json.Value, allocator, bytes, .{}) catch continue;
+            try evidence.put(allocator, key, data);
+        }
+        try report_json.object.put(allocator, "suite_finding_evidence", .{ .object = evidence });
+        suite_wire.emit(.fuzz_report, report_json);
+        const status: u8 = if (commandIs(report.outcome, "passed"))
+            (if (commandIs(report.baseline_status, "improved")) 5 else 0)
+        else if (commandIs(report.outcome, "inconclusive"))
+            1
+        else if (commandIs(report.outcome, "infrastructure_error"))
+            3
+        else
+            2;
+        suite_wire.emit(.verdict, status);
+    }
     try writeReportFiles(allocator, report, report_dir);
     if (!commandIs(report.command, "measure")) try printConsole(allocator, report, report_dir);
 }
@@ -1964,6 +2355,10 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
         var valid = true;
         for (examples, 0..) |example, index| {
             const result = try runExample(allocator, executable, example, index, report_dir, log_path, options, adapter, null);
+            if (suite_wire.active()) {
+                emitSuiteWitness(allocator, result.input_path);
+                suite_wire.emit(.fuzz_example, result);
+            }
             try example_reports.append(allocator, result);
             tally.example(result, example.bytes.len);
             if (!commandIs(result.outcome, "passed")) valid = false else try accepted.append(allocator, .{ .name = example.name, .revision = example.revision, .input_sha256 = result.input_sha256, .observations = result.observations.? });
@@ -2066,7 +2461,85 @@ fn checkAndExplore(allocator: Allocator, executable: []const u8, target: []const
     // campaign must. That is missing evidence, never a finding.
     if (commandIs(report.outcome, "passed") and report.goals.required and commandIs(report.goals.status, "unreached")) report.outcome = "inconclusive";
     try saveReport(allocator, report, report_dir);
+    if (options.suite_shrink) emitSuiteShrink(allocator, executable, report_dir, report.exploration) catch {};
     return if (commandIs(report.outcome, "passed")) 0 else 1;
+}
+
+fn emitSuiteShrink(allocator: Allocator, executable: []const u8, report_dir: []const u8, exploration_report: ExplorationReport) !void {
+    const kind = exploration_report.finding_kind orelse return;
+    if (!commandIs(kind, "roc_crash") and !commandIs(kind, "assertion") and !commandIs(kind, "performance_budget") and !commandIs(kind, "leak")) return;
+    if (!exploration_report.original_input_complete or (exploration_report.original_input_length orelse 0) == 0) return;
+    const input = exploration_report.original_input orelse return;
+    const original_hash = exploration_report.original_input_sha256 orelse return;
+    const output = try std.fs.path.join(allocator, &.{ report_dir, "minimized.bin" });
+    const shrink_report = try std.fs.path.join(allocator, &.{ report_dir, "minimize" });
+    const start = monotonicMilliseconds();
+    const result = findingCommand(allocator, executable, .{
+        .command = "minimize",
+        .arguments = &.{ input, output },
+        .time_seconds = 1,
+        .timeout_ms = 1000,
+        .report_dir = shrink_report,
+    }) catch 2;
+    const duration = monotonicMilliseconds() - start;
+    var minimized_hash: ?[]const u8 = null;
+    var steps: ?usize = null;
+    if (result == 0) {
+        const bytes = readFile(allocator, output, max_input_len) catch null;
+        if (bytes != null and bytes.?.len < exploration_report.original_input_length.?) {
+            const verification_output = try std.fs.path.join(allocator, &.{ report_dir, "minimized-result.json" });
+            const verification_log = try std.fs.path.join(allocator, &.{ report_dir, "minimized-replay.log" });
+            const verdict = try runChild(allocator, &.{ executable, "__quality-worker", output, verification_output, "run" }, verification_log, 1000);
+            const span: LogSpan = .{ .length = try logSize(verification_log) };
+            const same_kind = commandIs((try classifyFinding(allocator, verification_log, span, verdict)) orelse "", kind);
+            if (same_kind) {
+                var preview = try SuiteWitnessPreview.prepare(allocator, report_dir);
+                minimized_hash = preview.emit(allocator, output) catch null;
+                const log = try std.fs.path.join(allocator, &.{ shrink_report, "run.log" });
+                if (readFile(allocator, log, max_json_len)) |contents| {
+                    steps = acceptedShrinkSteps(contents, exploration_report.original_input_length.?, bytes.?.len);
+                } else |_| {}
+            }
+        }
+    }
+    suite_wire.emit(.fuzz_shrink, .{ .original_sha256 = original_hash, .minimized_sha256 = minimized_hash, .steps = steps, .duration_ms = duration });
+}
+
+/// The minimizer announces each input before trying the next shrink.
+fn acceptedShrinkSteps(log: []const u8, original: u64, reduced: usize) ?usize {
+    var previous = original;
+    var seen = false;
+    var steps: usize = 0;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "CRASH_MIN: minimizing crash input:") or !std.mem.endsWith(u8, line, " bytes)")) continue;
+        const start = std.mem.lastIndexOfScalar(u8, line, '(') orelse continue;
+        const size = std.fmt.parseUnsigned(u64, line[start + 1 .. line.len - " bytes)".len], 10) catch continue;
+        if (size > previous or size < reduced) continue;
+        seen = true;
+        if (size < previous) {
+            steps += 1;
+            previous = size;
+        }
+    }
+    if (!seen) return null;
+    // A timed-out search can leave a verified reduction before its next
+    // round announces the newly written witness.
+    return steps + @intFromBool(reduced < previous);
+}
+
+test "shrink rounds count only retained size reductions" {
+    const log =
+        \\CRASH_MIN: minimizing crash input: 'original' (15 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (9 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (7 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (6 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (5 bytes)
+        \\CRASH_MIN: minimizing crash input: 'candidate' (3 bytes)
+    ;
+    try std.testing.expectEqual(@as(?usize, 5), acceptedShrinkSteps(log, 15, 3));
+    try std.testing.expectEqual(@as(?usize, 1), acceptedShrinkSteps(log[0..std.mem.indexOfScalar(u8, log, '\n').?], 15, 9));
+    try std.testing.expectEqual(@as(?usize, null), acceptedShrinkSteps("", 15, 3));
 }
 
 fn runInputCommand(allocator: Allocator, executable: []const u8, target: []const u8, options: Options, adapter: Adapter) !u8 {
@@ -2663,4 +3136,30 @@ test "the goal summary names each goal once and reads well at any size" {
     }
     const none = try goalSummary(allocator, .{ .status = "unreached", .required = false, .declared = 2, .reached = 0, .unreached = &.{ "a|b", "c" }, .inventory = &.{ .{ .name = "a|b" }, .{ .name = "c" } } });
     try std.testing.expectEqualStrings("\n## Goals\n\nReached 0 of 2 declared goals. Unreached goals do not change this outcome.\n\nNever reached (2):\n\n- a\\|b\n- c\n", none);
+}
+
+test "only the extended health file carries a shared region reservoir" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const plain_path = try std.fs.path.join(allocator, &.{ root, "plain.shared" });
+    defer allocator.free(plain_path);
+    const suite_path = try std.fs.path.join(allocator, &.{ root, "suite.shared" });
+    defer allocator.free(suite_path);
+
+    const plain = try mapHealth(allocator, plain_path, .ordinary);
+    defer plain.unmap();
+    const plain_worker = try mapHealth(allocator, plain_path, .attach);
+    defer plain_worker.unmap();
+    try std.testing.expect(plain.regions == null);
+    try std.testing.expect(plain_worker.regions == null);
+
+    const suite = try mapHealth(allocator, suite_path, .with_regions);
+    defer suite.unmap();
+    const suite_worker = try mapHealth(allocator, suite_path, .attach);
+    defer suite_worker.unmap();
+    suite_worker.regions.?.accepted_inputs = 17;
+    try std.testing.expectEqual(@as(u64, 17), suite.regions.?.accepted_inputs);
 }

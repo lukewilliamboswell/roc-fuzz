@@ -12,6 +12,9 @@ const bench_command = @import("perf/bench_command.zig");
 const perf = @import("perf/search.zig");
 const perf_budget = @import("perf/budget.zig");
 const agent = @import("perf/agent.zig");
+const suite = @import("suite_command.zig");
+const suite_wire = @import("suite_wire.zig");
+const perf_capture = @import("perf/capture.zig");
 var return_box: bookkeeping.ReturnBox = .{};
 
 /// The selected target's goal inventory and the goals the current input has
@@ -441,7 +444,23 @@ fn hostedBenchSize(encoded: abi.RocListWith(u8, false)) callconv(.c) void {
     bench_command.reportSize(encoded.items());
 }
 
+fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callconv(.c) void {
+    defer encoded.decref(&roc_host);
+    if (tag_number == 23) {
+        quality.breadcrumbAppend(encoded.items());
+        return;
+    }
+    const compact_tag = tag_number & 0xff;
+    if (compact_tag >= 24 and compact_tag <= 27) {
+        quality.healthModel(@intCast(compact_tag), tag_number >> 8);
+        return;
+    }
+    if (tag_number < 1 or tag_number > 11) selectionError("invalid Roc suite telemetry tag");
+    suite_wire.emitRaw(@fromBackingInt(@intCast(tag_number)), encoded.items());
+}
+
 comptime {
+    @export(&hostedTelemetry, .{ .name = "roc_star_telemetry_emit", .visibility = .hidden });
     @export(&hostedBenchInput, .{ .name = "roc_star_bench_input", .visibility = .hidden });
     @export(&hostedBenchStart, .{ .name = "roc_star_bench_start", .visibility = .hidden });
     @export(&hostedBenchStop, .{ .name = "roc_star_bench_stop", .visibility = .hidden });
@@ -711,7 +730,7 @@ fn runOne(allocator: std.mem.Allocator, input: []const u8, capture: quality.Capt
         reportLeak(physical_live_allocs -| live_before);
     }
     if (status == 0) perf.enforce(input, measured.costs);
-    quality.healthFinish(status == 0);
+    quality.healthFinishStatus(status);
     // Only a kept input reaches a goal: a rejected one is outside the domain.
     const reached = try allocator.alloc([]const u8, if (status == 0) goal_tracker.reached().len else 0);
     for (reached, 0..) |*name, index| name.* = goal_tracker.name(goal_tracker.reached()[index]);
@@ -779,10 +798,56 @@ fn dispatchProfile(argc: *c_int, argv: *[*][*:0]u8) void {
 /// property.
 fn benchKind(index: u64) ?bench_command.Kind {
     return switch (abi.roc_star_kind(heldTarget(), index)) {
-        .property => null,
+        .property, .model_explore, .solve => null,
         .workload => .workload,
         .scenario => .scenario,
     };
+}
+
+fn suiteKind(index: u64) suite.Kind {
+    return switch (abi.roc_star_kind(heldTarget(), index)) {
+        .property => .fuzz,
+        .model_explore => .model_explore,
+        .solve => .solve,
+        .workload => .bench_workload,
+        .scenario => .bench_scenario,
+    };
+}
+
+fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
+    if (argc.* < 2) return;
+    const command = std.mem.span(argv.*[1]);
+    if (std.mem.eql(u8, command, "__suite_worker")) {
+        if (argc.* < 3) selectionError("missing suite worker command");
+        suite_wire.attach() catch selectionError("cannot attach suite telemetry");
+        if (setenv("ROC_STAR_SUITE_REPORTER", "1", 1) != 0) selectionError("cannot enable suite telemetry");
+        const count: usize = @intCast(argc.*);
+        std.mem.copyForwards([*:0]u8, argv.*[1 .. count - 1], argv.*[2..count]);
+        argc.* -= 1;
+    } else if (std.mem.eql(u8, command, "suite")) {
+        initHost();
+        suite.run(@intCast(argc.*), argv.*, .{ .count = &benchTargetCount, .name = &benchName, .kind = &suiteKind, .instrumented = perf_capture.sancov().counters.len > 0 });
+    } else if (std.mem.eql(u8, command, "serve")) {
+        suite.serveSaved(@intCast(argc.*), argv.*, false);
+    } else if (std.mem.eql(u8, command, "__suite_live")) {
+        suite.serveSaved(@intCast(argc.*), argv.*, true);
+    } else if (std.mem.eql(u8, command, "__suite_probe")) {
+        suite.probeCli(@intCast(argc.*), argv.*);
+    }
+}
+
+fn dispatchVerification(argc: c_int, argv: [*][*:0]u8) void {
+    const suite_worker = argc >= 2 and std.mem.eql(u8, std.mem.span(argv[1]), "__suite_verify");
+    const kind = suiteKind(selected_target);
+    if (kind != .solve and kind != .model_explore) {
+        if (suite_worker) selectionError("expected a Model or Solve target");
+        return;
+    }
+    if (!suite_worker or !suite_wire.active()) selectionError("use TARGET suite --target=NAME to run a Model or Solve target");
+    standalone_worker = true;
+    const status = abi.roc_star_run(heldTarget(), selected_target, makeInput(&.{}));
+    suite_wire.emit(.verdict, status);
+    std.c._exit(if (status == 0 or status == 4) 0 else if (status == 3) 2 else 1);
 }
 
 fn benchTargetCount() u64 {
@@ -959,6 +1024,10 @@ fn printHelp() void {
         \\                                     exit 1 when a cost grows faster than its declared max_growth
         \\                                     (profile, bench --serve [--port=N] [--no-open]: then serve the
         \\                                     interactive report on 127.0.0.1; bench re-runs workloads from it)
+        \\  TARGET suite [--db=PATH] [--only=DISCIPLINES] [--target=NAME] [--serve]
+        \\                                     run the suite in series and record evidence in SQLite
+        \\  TARGET serve RESULTS.sqlite [--port=N] [--no-open]
+        \\                                     open a saved suite report
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls
         \\
         \\Performance (worst-case search and budgets; a --fuzz build):
@@ -1146,7 +1215,13 @@ fn listTargets(count: u64) void {
         writeOut(name.asSlice());
         // Only workloads carry a kind, so the names of other targets read
         // as before.
-        if (benchKind(@intCast(index))) |kind| writeOut(if (kind == .workload) "\tbench workload" else "\tbench scenario");
+        switch (suiteKind(@intCast(index))) {
+            .bench_workload => writeOut("\tbench workload"),
+            .bench_scenario => writeOut("\tbench scenario"),
+            .model_explore => writeOut("\tmodel explore"),
+            .solve => writeOut("\tsolve"),
+            else => {},
+        }
         writeOut("\n");
         name.decref(&roc_host);
     }
@@ -1194,14 +1269,14 @@ fn selectTarget(argc: *c_int, argv: *[*][*:0]u8) void {
         var only: ?u64 = null;
         var properties: usize = 0;
         for (0..@intCast(count)) |index| {
-            if (benchKind(@intCast(index)) != null) continue;
+            if (suiteKind(@intCast(index)) != .fuzz) continue;
             properties += 1;
             only = @intCast(index);
         }
         if (properties == 0 and output >= 2 and !std.mem.startsWith(u8, std.mem.span(argv.*[1]), "-")) {
-            writeOut("nothing to check: every member of this suite is a Bench workload; measure them with ");
+            writeOut("nothing to check: this suite has no property targets; run it with ");
             writeOut(executable_name);
-            writeOut(" bench\n");
+            writeOut(" suite\n");
             std.c._exit(0);
         }
         if (properties == 1) {
@@ -1247,9 +1322,11 @@ pub export fn LLVMFuzzerInitialize(argc: *c_int, argv: *[*][*:0]u8) callconv(.c)
     if (argc.* > 0) executable_name = std.mem.span(argv.*[0]);
     agent.configure(argc, argv);
     quality.setDisplayExecutable(executable_name);
+    dispatchSuite(argc, argv);
     initHost();
     dispatchBench(argc, argv);
     selectTarget(argc, argv);
+    dispatchVerification(argc.*, argv.*);
     skipBenchTargets(argc.*, argv.*);
     perf.host = .{ .run_roc = &perfRunRoc, .make_input = &makeInput, .reset = &profileReset, .fail = &finishRocFailure, .target_name = &perfTargetName };
     perf.configure(argc, argv);
@@ -1301,7 +1378,7 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     if (leak_detection_enabled and (physical_live_allocs > live_before or physical_live_bytes > bytes_before)) {
         reportLeak(physical_live_allocs -| live_before);
     }
-    quality.healthFinish(status == 0);
+    quality.healthFinishStatus(status);
     if (!engine.complete() or !engine.trace_rules_passed or (status == 0 and engine.region_count == 0)) {
         writeErr("[roc-star observation failure] invalid metrics, unfinished region or trace rule violation\n");
         finishRocFailure();
@@ -1314,7 +1391,10 @@ pub export fn LLVMFuzzerTestOneInput(data: ?[*]const u8, size: usize) callconv(.
     }
     // Only a kept input reaches a goal. Its counters stay set until the next
     // input, which is when libFuzzer reads them.
-    if (status == 0) quality.healthGoalsReached(goal_tracker.reached(), input) else goal_tracker.begin();
+    if (status == 0) {
+        quality.healthGoalsReached(goal_tracker.reached(), input);
+        quality.healthObserveRegions(engine);
+    } else goal_tracker.begin();
     current_input_ptr = null;
     current_input_len = 0;
     return if (status == 0) 0 else -1;

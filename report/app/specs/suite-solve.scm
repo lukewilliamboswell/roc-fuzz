@@ -1,0 +1,18 @@
+(test "Solve lenses show counterexample bit-tape, expression tree, and solver effort portfolio"
+  (setup (initial-location "/#/solve/5?token=abcd"))
+  (steps
+    (stub-http "solve" :url "/api/solve/5" :status 200 :body "{\"target\":[{\"target_id\":5,\"name\":\"Bit tricks\",\"kind\":\"solve\",\"status\":\"finding\"}],\"claims\":[{\"claim_id\":1,\"name\":\"midpoint_no_overflow\",\"verdict\":\"Crashes\",\"clauses\":1420,\"conflicts\":88,\"conflict_budget\":1000,\"input_bits\":64,\"solver_variables\":412,\"decisions\":120,\"propagations\":2100,\"restarts\":2,\"wall_ns\":4500000,\"assumptions_json\":\"[]\"},{\"claim_id\":2,\"name\":\"xor_involution\",\"verdict\":\"Proved\",\"clauses\":320,\"conflicts\":12,\"conflict_budget\":1000,\"input_bits\":64,\"solver_variables\":128,\"decisions\":20,\"propagations\":400,\"restarts\":0,\"wall_ns\":900000,\"assumptions_json\":\"[]\"}],\"variables\":[{\"claim_id\":1,\"solution_index\":0,\"var_order\":0,\"name\":\"a\",\"sort\":\"bits\",\"width_bits\":8,\"value_u64\":200,\"signed_i64\":-56,\"range_lo\":0,\"range_hi\":255,\"near_proposal_u64\":128,\"boundary_tag\":\"high\"}],\"eval_nodes\":[{\"claim_id\":1,\"solution_index\":0,\"node_id\":1,\"parent_node_id\":null,\"label\":\"(a + b) / 2\",\"op_name\":\"div\",\"width_bits\":8,\"defined\":0,\"claim_holds\":null,\"value_u64\":0,\"signed_i64\":0,\"is_fault_origin\":0},{\"claim_id\":1,\"solution_index\":0,\"node_id\":2,\"parent_node_id\":1,\"label\":\"a + b\",\"op_name\":\"add\",\"width_bits\":8,\"defined\":0,\"claim_holds\":null,\"value_u64\":0,\"signed_i64\":0,\"is_fault_origin\":1}],\"blast_ops\":[{\"claim_id\":1,\"op_name\":\"add\",\"width_bits\":8,\"op_count\":3,\"clauses_added\":210}]}")
+    (run-effect 1)
+    (expect-text (test-id "suite-target-title") "Bit tricks")
+    (expect-text (test-id "solve-verdict") "Counterexample for midpoint_no_overflow")
+    (expect-visible (text "Recorded assignment"))
+    (expect-visible (text "a (8-bit)"))
+    (expect-visible (text "Concrete expression"))
+    (click (text "Copy expect template"))
+    (expect-visible (text "Copied!"))
+    (click (text "Solver effort"))
+    (expect-visible (text "All properties by formula size and solver effort"))
+    (expect-visible (text "Recorded solver effort"))
+    (expect-visible (text "4.50 ms"))
+    (expect-visible (text "Clauses by operator"))
+  ))

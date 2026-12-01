@@ -1,14 +1,19 @@
-= Run and maintain fuzzing campaigns
+[#run-and-maintain-fuzzing-campaigns]
+= Run campaigns, corpora, and commands
 
-After the first target works, use these guides to choose bounds, interpret
-status output, retain useful inputs, investigate unstable failures, and prepare
-longer searches. The same commands run every target, including those made from
-a `Model`. The xref:internals.adoc[internals chapter] covers the embedded engine
-and its raw interface.
+Every roc-star executable exposes the same command-line interface, whether it
+holds a single fuzz property, a `Model` fuzz target, a `Bench` workload, or a
+multi-discipline `Star.suite`. Use this chapter to bound exploration runs,
+manage seeds and corpora, understand every failure mode, diagnose unstable
+failures, hand results to coding agents, and look up any command or flag. The
+xref:internals.adoc[internals chapter] covers the embedded engine and its raw
+libFuzzer escape hatch.
 
+[#tune-a-run]
 == Tune a run
 
-Give every new target a short, bounded smoke run before a long campaign:
+Give every new target a short, bounded smoke run before committing to a long
+campaign:
 
 [source,sh]
 ----
@@ -20,122 +25,147 @@ TARGET run \
   --print-final-stats
 ----
 
-The most useful limits are:
+The most useful campaign limits are:
 
-[cols=",,",options="header",]
+[cols="2,3,2",options="header"]
 |===
 |Option |Meaning |Starting point
-|`--time=N` |Stop after `N` seconds; `0` is unbounded. |Defaults to
-`60`.
-
-|`--runs=N` |Stop after `N` attempted inputs. |Useful for repeatable CI
-checks.
-
-|`--max-input-size=N` |Limit corpus input bytes, including framing, for
-entropy and encoded values. |Start small and raise only when needed.
-
-|`--timeout=N` |Treat one input taking longer than `N` seconds as a
-failure. |A few seconds for a normally fast target.
-
-|`--memory-limit=N` |Stop when the process exceeds this many MB. |Set
-from the expected working set.
-
-|`--dictionary=FILE` |Add important byte tokens to mutations. |Useful
-for text or binary formats.
-
-|`--seed=N` |Select the engine's random seed. |Useful for repeating a
-campaign with the same runner build and configuration.
-
-|`--print-final-stats` |Print final execution and resource counters.
-|Useful in CI and smoke tests.
+|`--time=N` |Stop after `N` seconds; `0` is unbounded. |Defaults to `60`.
+|`--runs=N` |Stop after `N` attempted inputs. |Useful for repeatable CI checks.
+|`--max-input-size=N` |Limit corpus input bytes, including framing, for entropy and encoded values. |Start small and raise only when needed.
+|`--timeout=N` |Treat one input taking longer than `N` seconds as a failure. |A few seconds for a normally fast target.
+|`--memory-limit=N` |Stop when the process exceeds this many MiB. |Set from the expected working set.
+|`--dictionary=FILE` |Add important byte tokens to mutations. |Useful for text or binary formats.
+|`--seed=N` |Select the engine's random seed. |Useful for repeating a campaign with the same runner build and configuration.
+|`--print-final-stats` |Print final execution and resource counters. |Useful in CI and smoke tests.
 |===
 
-`--max-input-size` bounds the binary input, not necessarily every typed list or
-string it produces. Generators control search bias; encoded examples and their
-mutations bypass them. Enforce domain and resource limits in property
-preconditions or validated input types for both forms, and return `Fuzz.reject`
-before an operation becomes too expensive. Generator bounds help the entropy
-path reach those valid values efficiently.
+`--max-input-size` bounds the raw binary input, not necessarily every typed
+list or string decoded from it. Enforce domain and resource limits in property
+preconditions or validated input types, and return `Fuzz.reject` before an
+operation becomes too expensive; see
+xref:target-design.adoc#handle-invalid-input-deliberately[Handle invalid input deliberately].
 
-Do not confuse the campaign seed with a saved input. Different engine
-builds, coverage layouts, or configurations may generate different
-mutation sequences from `--seed`. Reproduce a failure with its saved
-artifact and `replay`, not with the campaign seed alone.
+Do not confuse the campaign `--seed` with a saved *witness* (a single input
+file that reproduces a failure or reaches a goal). Different engine builds,
+coverage layouts, or configurations can produce different mutation sequences
+from the same `--seed`. Always reproduce a failure with its saved witness and
+`replay`, not with the campaign seed alone.
 
-The captured `run.log` contains libFuzzer's compact status fields:
+The captured `run.log` records libFuzzer's compact status lines:
 
-* `NEW`: an input reached behavior not represented by the corpus and was
-saved.
+* `NEW`: an input reached behavior not yet represented in the *corpus* (the
+  set of interesting inputs the engine retains across mutations) and was saved.
 * `REDUCE`: a smaller input preserved previously found behavior.
-* `cov`: covered edges or blocks.
+* `cov`: covered *edges or blocks* — the compiled branch transitions and basic
+  blocks reached so far.
 * `corp`: number and total byte size of in-memory corpus entries.
 * `exec/s`: target executions per second.
-* `rss`: current process memory use.
+* `rss`: resident set size — how much physical memory the process currently
+  holds.
 * `DONE`: the run reached its time or iteration limit.
 
-Coverage growth shows that the fuzzer is exploring. A plateau is a
-reason to inspect the target, generator, seeds, and dictionary, not
-proof that the code has no bugs. Very low `exec/s`, steadily growing
-`rss`, or repeated timeouts usually calls for a narrower target or
-tighter bounds.
+Steady coverage growth shows that the engine is discovering new paths. A
+plateau is a prompt to inspect the target, generator, seeds, and dictionary,
+not proof that the code is bug-free. Very low `exec/s`, steadily rising `rss`,
+or repeated timeouts usually call for a narrower slice of the code or tighter
+input bounds.
 
 == Maintain a corpus
 
-A corpus is a collection of small binary inputs that collectively reach
-useful code. It is not a directory of every attempted input. Use a
-stable corpus directory across campaigns:
+Keep three kinds of inputs distinct so your suite stays small, purposeful, and
+easy to maintain:
+
+* *Seeds* are a small, deliberate set of `Fuzz.example` values or curated seed
+  files that steer exploration toward meaningful shapes and corner cases. A few
+  purposeful seeds biasing a typed generator alongside a strong correctness
+  oracle cover far more ground than a large table of hand-written golden test
+  cases.
+* *The corpus* is the evolving directory of binary inputs that coverage
+  feedback keeps across runs because each entry reaches new behavior. It is
+  not a log of every attempted input, and it can grow to thousands of files in
+  an hour.
+* *Pinned regressions* are `Fuzz.saved` witnesses (and ordinary `expect` tests)
+  kept in version control so fixed bugs and critical edge cases always run on
+  every `check`, independent of corpus reduction.
+
+Pass a persistent corpus directory when running campaigns:
 
 [source,sh]
 ----
 TARGET run quality/corpus/my-target --time=3600 --max-input-size=4096
 ----
 
-The campaign writes every new input it keeps into that directory, thousands
-in an hour. Point it at a directory under version control only when you mean
-to commit what it finds; otherwise use one under `.roc-star/` or a CI cache,
-and keep the seeds you want in a separate, reviewed directory.
+The campaign writes every new input it keeps into that directory. Point it at a
+version-controlled directory only when you intend to review and commit what it
+finds; otherwise use a working directory under `.roc-star/` or a CI cache, and
+keep reviewed seeds in a separate directory such as `quality/corpus/<target>/`.
 
-Declare a few small `Fuzz.example` values that reach meaningfully different
-behavior; they become encoded corpus seeds that the fuzzer can mutate. Use
-`Fuzz.saved` for original entropy or encoded witnesses. Both forms reach the
-same property, and their binary bytes need not resemble the value printed by
-`show`. Check manually created seeds with the target executable.
-
-Reduce a large corpus into a new, initially empty directory while
-preserving coverage:
+Reduce a large corpus into a new, initially empty directory while preserving
+coverage:
 
 [source,sh]
 ----
 TARGET reduce-corpus quality/corpus/my-target quality/corpus/my-target-small
 ----
 
-For a target with xref:observations.adoc#campaign-goals[goals], the reduced corpus
-still holds an input for every goal the original reached.
+For a target with xref:observations.adoc#campaign-goals[goals], the reduced
+corpus still retains an input for every goal the original reached.
 
-Keep valuable seeds and fixed crash inputs with the target in version
-control. Use a deliberate directory such as `fuzz/corpus/<target>/`,
-document why each seed matters, and replay it in tests. Generated
-`.roc-star/` directories are ignored at every depth; keep evolving
-campaign corpora in local storage or CI caches, and preserve findings as
-CI artifacts until reduced to regressions. `.roc-star/` grows quickly
-during exploration (a gigabyte or more in minutes of fuzzing a large target):
-delete old runs under `.roc-star/reports/` and reduce corpora you keep. Run them after code changes
-so the target does not silently stop compiling or exercising the
-intended behavior.
+Generated `.roc-star/` directories are ignored at every depth and can grow
+quickly during long exploration (a gigabyte or more on a busy target). Delete
+old directories under `.roc-star/reports/` and reduce corpora you plan to keep.
+Re-run retained seeds and regressions after code changes so targets do not
+silently fall out of date.
 
-Dictionaries are most effective when recognizable bytes flow fairly
-directly into a parser. They may help less when a structural generator
-heavily transforms the raw input.
+Dictionaries help most when recognizable byte sequences flow fairly directly
+into a parser; they help less when a structural generator heavily transforms
+the raw bytes.
 
-Changing a generator can change the typed values produced by entropy witnesses.
-Encoded witnesses use the format parser instead. Keep the relevant generator,
-parser and input type stable when practical, and use `show` to check saved inputs
-after a change. Preserve original bytes when storage shape matters.
+Changing a generator can change the typed value decoded from an entropy
+witness, whereas encoded witnesses depend on the binary codec and input type.
+Use `show` to inspect saved inputs after a type or generator change; see
+xref:internals.adoc#binary-inputs-and-witness-identity[Binary inputs and witness identity]
+for how witnesses are framed and preserved.
 
+== Know what counts as a failure
+
+Coverage feedback tells the engine which inputs reach new code paths; it does
+not know whether the program returned the right answer. Your *correctness
+oracle* — the property you write, together with any trace rules, budgets, or
+baselines attached to the target — decides whether an execution passed or
+failed.
+
+roc-star treats all of the following as failures or non-passing outcomes:
+
+* explicit Roc `crash` and failed `expect` calls inside the property or code
+  under test;
+* per-input timeouts (`--timeout`) and process memory-limit or out-of-memory
+  failures (`--memory-limit`);
+* memory leaks caught by the invocation leak check (unless `--no-detect-leaks`
+  is set);
+* logical trace-rule violations (`Star.forbidden!`, `Star.before!`,
+  `Star.count!`) or invalid observation metrics;
+* allocation baseline exceedances, or declared examples whose revision or input
+  digest changed since the last `accept`;
+* xref:performance.adoc#performance-budgets[performance budget violations]
+  declared with `Target.with_budget` or passed with `--max-METRIC` /
+  `--max-METRIC-per-byte`;
+* growth-ceiling failures (`--max-growth` during exploration, or `max_growth`
+  on a `Bench` workload); and
+* `inconclusive` runs: exploration with zero accepted inputs, or a campaign
+  that fails to reach every declared xref:observations.adoc#grade-goals[goal]
+  (unless `--allow-unreached-goals` is passed).
+
+A wrong answer that breaks none of these checks looks like a pass. As you learn
+the domain, tighten the oracle — adding invariants, model comparisons, trace
+rules, or budgets — rather than relying on longer runs of a weak property.
+
+[#diagnose-an-unstable-failure]
 == Diagnose an unstable failure
 
-Always replay a saved failure in a fresh process. If it does not
-reproduce, investigate:
+Always replay a saved failure in a fresh process. If it does not reproduce,
+investigate:
 
 * a generator or target change that altered the typed value or property;
 * a different or truncated raw input file;
@@ -143,41 +173,28 @@ reproduce, investigate:
 * a compiler or runtime defect.
 
 Treat the failure as actionable once its conditions are understood and,
-ideally, it reproduces from a clean process.
-
-== Know what counts as a failure
-
-Coverage feedback tells the engine which inputs explore new behavior; it
-does not tell the runner whether a result is correct. The property in
-the target is the correctness oracle.
-
-roc-star saves explicit Roc `crash` and failed `expect` calls, per-input
-timeouts, and process memory-limit failures. A wrong answer that does
-not break the target's property is invisible to the fuzzer, which is why
-choosing a strong property matters more than simply calling the function
-under test.
+ideally, it reproduces cleanly from a fresh process.
 
 == Prepare a long campaign
 
 Before committing substantial CPU time, check that:
 
-* the target tests one named behavior with a meaningful property;
-* invalid input returns normally unless invalid input crashing is the
-bug;
+* the target tests one named behavior with a meaningful correctness oracle;
+* invalid input returns normally unless crashing on invalid input is the bug;
 * the generator creates useful values without excessive rejection;
 * input sizes and allocations are bounded;
 * every generated input terminates or is caught by the timeout;
-* a one-minute run gains coverage without immediate hangs or memory
-growth;
-* a deliberate temporary `crash` is saved, shown, replayed, and
-minimized as expected; and
-* the corpus and fixed failures have a clear place in the repository and
-CI.
+* a one-minute run gains coverage without immediate hangs or memory growth;
+* a deliberate temporary `crash` is saved, shown, replayed, and minimized as
+  expected; and
+* the corpus, seeds, and fixed regressions have a clear home in the repository
+  and CI.
 
+[#hand-the-results-to-a-coding-agent]
 == Hand the results to a coding agent
 
-When a coding agent runs the target, changes the code and runs it again, add
-`--agent`, or set `ROC_STAR_AGENT=1` in the agent's environment:
+When a coding agent runs a target, edits code, and runs it again, add `--agent`
+or set `ROC_STAR_AGENT=1` in the environment:
 
 [source,sh]
 ----
@@ -186,83 +203,142 @@ TARGET explore --time=60 --agent
 TARGET replay FAILURE --agent
 ----
 
-The command then prints one Markdown report on standard output in place of its
-usual console output; standard error is used only when the command itself
-fails. The files it writes and its exit code are the same as without the flag.
-Every report has the same shape:
+The command prints one compact Markdown report on standard output in place of
+its usual console output; standard error is used only when the command itself
+fails. The files it writes and its exit code are unchanged. Every report uses
+the same structure:
 
-* `# roc-star COMMAND: TARGET`, then a `verdict:` line with the outcome and the
-  exit code;
-* `## Findings`, most important first: a failing example or exploration input
-  with its failure message, saved witness, decoded value and the command that
-  reproduces it; allocation values above the baseline, or examples it no
-  longer describes, with the example, region and values; or the goals a
-  campaign never reached;
-* `## Limits`, one line for each thing the result cannot show;
-* `## Next commands`, with the command that re-runs this one and the path of
-  `report.json` and its format, and, when allocations fell below the baseline,
-  the `accept` that tightens it.
+* `# roc-star COMMAND: TARGET`, followed by a `verdict:` line with the outcome
+  and exit code;
+* `## Findings`, most important first: a failing example or exploration witness
+  with its failure message, saved path, decoded value, and reproduction
+  command; allocation observations above baseline or examples no longer covered
+  by the baseline; or declared goals the campaign never reached;
+* `## Limits`, one line for each thing the result cannot establish; and
+* `## Next commands`, with the re-run command, the path and format of
+  `report.json`, and — when allocations fell below baseline — the `accept`
+  command that tightens it.
 
-`accept`, `run`, `minimize`, `reduce-corpus` and the performance commands
-`profile`, `bench` and `cost` take the flag too;
+`accept`, `run`, `minimize`, `reduce-corpus`, and the performance commands
+`profile`, `bench`, and `cost` all accept `--agent`;
 xref:performance.adoc#let-a-coding-agent-iterate[Let a coding agent iterate]
-shows a bench report. Commands that already print
-data, such as `show`, `measure` and `examples`, ignore it.
+shows a benchmark report. Commands that already emit structured data (`show`,
+`measure`, `examples`) ignore it.
 
+[#command-reference]
 == Command reference
+
+=== Global flags
+
+These flags apply before or alongside a subcommand on any target executable:
+
+[cols="2,3",options="header"]
+|===
+|Flag |Meaning
+|`--target=NAME` |Select one named target from a `Star.suite` executable.
+|`--list-targets` |List every independently selectable target and its kind.
+|`--agent` |Print one compact Markdown report on stdout for a coding agent (same as `ROC_STAR_AGENT=1`); see <<hand-the-results-to-a-coding-agent>>.
+|`--help`, `-h` |Print usage information for the executable or a subcommand (`TARGET bench --help`, `TARGET suite --help`, `TARGET profile --help`).
+|===
+
+=== Commands
 
 [cols="2,3",options="header"]
 |===
 |Command |Behavior
-|`TARGET` or `TARGET run [CORPUS] [OPTIONS]` |Check examples and baseline, then explore, with one report.
-|`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare its allocations with the baseline's ceilings.
-|`TARGET accept [OPTIONS]` |Record the complete valid allocation observations as ceilings, lowering accepted values; refuse to raise one without `--allow-increase`.
-|`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently.
-|`TARGET examples` |List names, revisions and input digests.
-|`TARGET show INPUT` |Display the decoded representative.
-|`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor.
+|`TARGET` or `TARGET run [CORPUS] [OPTIONS]` |Check declared examples and allocation baselines, then explore, producing one report.
+|`TARGET check [OPTIONS]` |Run each declared example once in a fresh process and compare its allocations against the baseline's ceilings.
+|`TARGET accept [OPTIONS]` |Record complete, valid allocation observations as baseline ceilings, lowering accepted values; refuse to raise a ceiling without `--allow-increase`.
+|`TARGET explore [CORPUS] [OPTIONS]` |Run coverage-guided exploration independently (requires a `--fuzz` build).
+|`TARGET examples` |List declared example names, revisions, and input digests.
+|`TARGET show INPUT` |Display the decoded human-readable representative of a saved input.
+|`TARGET replay INPUT [--detailed]` |Reproduce one input under the supervisor, optionally capturing a detailed logical trace.
 |`TARGET measure INPUT` |Print one input's named allocation observations as JSON.
-|`TARGET retain INPUT --name NAME --output DIR` |Keep original bytes and print a source declaration.
-|`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing finding within the campaign budget.
-|`TARGET reduce-corpus INPUT OUTPUT` |Retain coverage-relevant inputs in OUTPUT.
-|`TARGET bench [WORKLOAD...] [OPTIONS]` |Measure `Bench` workloads; see xref:performance.adoc#run-a-bench[Run a bench].
-|`TARGET profile [PATH...] [OPTIONS]` |Profile CPU and allocations over examples and saved inputs; see xref:performance.adoc#profile-saved-inputs[Profile saved inputs].
-|`TARGET raw ...` |Advanced libFuzzer controls.
+|`TARGET retain INPUT --name NAME --output DIR` |Copy original witness bytes into `DIR` and print a `Fuzz.saved` source declaration.
+|`TARGET minimize INPUT OUTPUT [OPTIONS]` |Minimize a reproducing failure or cost witness within the campaign budget.
+|`TARGET reduce-corpus INPUT OUTPUT [OPTIONS]` |Retain coverage- and goal-relevant inputs from `INPUT` into an absent or empty `OUTPUT` directory.
+|`TARGET bench [WORKLOAD...] [OPTIONS]` |Measure `Bench` workloads for timing, hardware counters, allocations, CPU profiles, and growth; see xref:performance.adoc#run-a-bench[Run a bench].
+|`TARGET profile [PATH...] [OPTIONS]` |Profile CPU, allocations, and coverage over declared examples and saved inputs; see xref:performance.adoc#profile-saved-inputs[Profile saved inputs].
+|`TARGET cost [PATH...] [--runs=N]` |Measure the performance cost of saved inputs (defaults to `.roc-star/worst`).
+|`TARGET suite [OPTIONS]` |Run a `Star.suite` in series (Solve, Model, Fuzz, Profile, Bench) and store all evidence in one SQLite database; see xref:performance.adoc#inspect-a-suite-report[Run a suite and open its report].
+|`TARGET serve RESULTS.sqlite [--port=N] [--no-open]` |Serve a saved SQLite suite report over `127.0.0.1` in a browser.
+|`TARGET raw [LIBFUZZER_ARG...]` |Pass flags directly to the embedded libFuzzer engine; see xref:internals.adoc#use-the-libfuzzer-interface[Use the libFuzzer interface].
 |===
 
-Friendly execution options include:
+=== Campaign and reporting options
 
 [cols="2,3",options="header"]
 |===
 |Option |Meaning
-|`--time=N` |Exploration budget in seconds; default 60, 0 unbounded.
-|`--runs=N` |Exploration execution bound.
-|`--timeout=N` |Invocation deadline in seconds; default 10.
+|`--time=N` |Campaign budget in seconds; default `60` (`0` is unbounded for `run` and `explore`).
+|`--runs=N` |Stop exploration after `N` attempted executions (also sets repeat count for `cost`).
+|`--timeout=N` |Per-invocation deadline in seconds; default `10` (for `suite`, sets the per-target deadline).
 |`--max-input-size=N` |Bound corpus input bytes, from 1 byte through 2 MiB.
-|`--memory-limit=N` |Exploration process RSS limit in MiB.
-|`--dictionary=FILE` |Mutation tokens.
-|`--seed=N` |Exploration random seed; retain input bytes for reproduction.
-|`--report-dir=DIR` |Absent or empty destination for the complete report.
-|`--baseline=PATH` |Override `<declared-target-name>_baseline.json`.
-|`--profile=NAME` |Select the named baseline profile.
-|`--detailed` |Capture a detailed logical trace for replay.
-|`--no-detect-leaks` |Disable the broader invocation leak check.
-|`--allow-unreached-goals` |Report unreached goals without making the campaign inconclusive.
-|`--allow-increase` |`accept` only: also raise allocation ceilings that the observations exceed, and list them.
-|`--agent` |Print one Markdown report for a coding agent; see <<hand-the-results-to-a-coding-agent>>.
+|`--memory-limit=N` |Process RSS limit in MiB.
+|`--dictionary=FILE` |Mutation token dictionary file.
+|`--seed=N` |Exploration random seed; keep witness bytes for reproduction.
+|`--report-dir=DIR` |Absent or empty directory for the complete quality report.
+|`--baseline=PATH` |Override `<declared-target-name>_baseline.json` in the working directory.
+|`--profile=NAME` |Select the named baseline profile (default: `default`).
+|`--detailed` |Capture bounded logical traces during `replay`.
+|`--no-detect-leaks` |Disable the invocation-wide leak check.
+|`--allow-unreached-goals` |Report unreached declared goals without marking the campaign `inconclusive`.
+|`--allow-increase` |`accept` only: allow raising allocation ceilings that observations exceed, and list the increases.
+|`--print-final-stats` |Print final execution and resource counters at the end of exploration.
+|`--agent` |Emit one Markdown report on stdout for a coding agent.
 |===
 
-Provenance options are `--source-revision`, `--roc-version`,
-`--platform-release` and `--platform-sha256`, each supplied as `--name=value`.
-See xref:quality.adoc#read-the-evidence[Read the evidence] for the report these
-options are recorded in, and
-xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
-for `--baseline`, `--profile` and `--allow-increase`.
+=== Performance search and budget options
 
-Minimization and corpus reduction accept `--time`, `--runs`, `--timeout` and
-`--report-dir`. They default to a 60-second campaign budget and require a positive
+These options apply on `--fuzz` builds with `explore`, `run`, `suite` (for
+property members), and `minimize`:
+
+[cols="2,3",options="header"]
+|===
+|Option |Meaning
+|`--maximize=METRIC[,METRIC...]` |Steer exploration toward the costliest input. `METRIC` is `instructions`, `allocs`, `alloc-bytes`, `peak-live-bytes`, `realloc-moved-bytes`, `stack-bytes`, or `ns`, optionally `METRIC-per-byte`, or `all`.
+|`--per-byte` |Also maximize each selected metric divided by input byte length.
+|`--worst-dir=DIR` |Directory where the costliest witness per metric is kept (default: `.roc-star/worst`).
+|`--cost-feedback=off` |Record the worst inputs without steering mutations by cost (`on` is the default when maximizing).
+|`--max-METRIC=N`, `--max-METRIC-per-byte=N` |Fail any kept input whose cost exceeds `N`, replacing any declared `Target.with_budget` limit on the same metric for this run.
+|`--per-byte-floor=N` |Minimum byte divisor used for per-byte costs so tiny inputs are not dominated by fixed overhead (default: `32`).
+|`--max-growth=METRIC:EXPONENT` |Fail exploration if the worst input across input sizes grows faster than `size^EXPONENT`.
+|`--keep-cost=METRIC[:PERCENT]` |`minimize` only: shrink a cost witness while retaining at least `PERCENT` (default `90`) of its original cost.
+|===
+
+=== Suite and report server options
+
+These options apply to `suite`, `serve`, and the interactive `--serve` mode on
+`bench` and `profile` (run `TARGET bench --help` or `TARGET profile --help` for
+workload- and sampler-specific flags such as `--sizes`, `--max-size`,
+`--fail-on`, `--iterations`, and `--interval-us`):
+
+[cols="2,3",options="header"]
+|===
+|Option |Meaning
+|`--db=PATH` |`suite` only: path for the new SQLite evidence database (defaults to a generated filename in the working directory).
+|`--only=DISCIPLINES` |`suite` only: comma-separated subset of `solve`, `model`, `fuzz`, `profile`, and `bench`.
+|`--serve` |Start the local HTTP report server on `127.0.0.1` and open the interactive report (`suite`, `bench`, `profile`).
+|`--port=N` |TCP port for `serve` or `--serve`.
+|`--no-open` |Print the `http://127.0.0.1:...` URL without launching a browser.
+|`--sentinel` |`suite` only: re-measure the smallest benchmark case at the end of a sweep to check for timing drift.
+|`--shrink-findings` |`suite` on a `--fuzz` build: attempt to minimize captured campaign findings and keep smaller witnesses that reproduce the same finding kind.
+|`--source-dir=DIR` |Add a root directory for `.roc` source lookup in Bench and Profile views (repeatable).
+|===
+
+=== Provenance options and minimization rules
+
+Provenance options record build metadata in `report.json`: `--source-revision`,
+`--roc-version`, `--platform-release`, and `--platform-sha256`, each supplied
+as `--name=value`. See xref:quality.adoc#read-the-evidence[Read the evidence]
+for the report format, and
+xref:observations.adoc#allocation-ratchets[Hold allocations under a baseline]
+for `--baseline`, `--profile`, and `--allow-increase`.
+
+`minimize` and `reduce-corpus` accept `--time`, `--runs`, `--timeout`, and
+`--report-dir`. They default to a 60-second budget and require a positive
 `--time`; unbounded exploration remains available with `run --time=0` or
-`explore --time=0`. A successful minimization writes the best witness, including
-the unchanged original if no reduction was found. Failed minimization preserves
-an existing output. Corpus reduction requires an absent or empty output directory
-that does not overlap the input directory.
+`explore --time=0`. A successful `minimize` writes the best witness found,
+including the unchanged original if no smaller input reproduces; a failed
+minimization preserves any existing output file. `reduce-corpus` requires an
+absent or empty output directory that does not overlap the input directory.

@@ -29,7 +29,8 @@ const counters = @import("counters.zig");
 const model = @import("model.zig");
 const report = @import("report.zig");
 const unwind = @import("unwind.zig");
-const assets = @import("assets.zig");
+const suite_wire = @import("../suite_wire.zig");
+const bench_stats = @import("bench_stats.zig");
 const serve = @import("profile_serve.zig");
 const agent = @import("agent.zig");
 
@@ -66,6 +67,7 @@ pub const UnwindChoice = enum { auto, @"frame-pointers", tables };
 
 pub const Options = struct {
     paths: std.ArrayList([]const u8) = .empty,
+    probe_inputs_only: bool = false,
     time_s: ?f64 = null,
     iterations: ?u64 = null,
     output: []const u8 = ".roc-star/profile",
@@ -103,6 +105,18 @@ pub fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     writeFd(2, std.fmt.bufPrint(&buffer, fmt, args) catch "error");
     writeFd(2, "\n");
     std.c._exit(2);
+}
+
+extern "c" fn clock_getres(clock: std.c.clockid_t, resolution: *std.c.timespec) c_int;
+
+pub fn clockTickNs() ?f64 {
+    if (builtin.os.tag == .macos) {
+        if (timebase.denom == 0 and mach_timebase_info(&timebase) != 0) return null;
+        return @as(f64, @floatFromInt(timebase.numer)) / @as(f64, @floatFromInt(timebase.denom));
+    }
+    var ts: std.c.timespec = undefined;
+    if (clock_getres(.MONOTONIC, &ts) != 0) return null;
+    return @floatFromInt(ts.sec * std.time.ns_per_s + ts.nsec);
 }
 
 const MachTimebase = extern struct { numer: u32, denom: u32 };
@@ -171,7 +185,9 @@ fn parse(allocator: std.mem.Allocator, argc: usize, argv: [*][*:0]u8) !Options {
     var index: usize = 2;
     while (index < argc) : (index += 1) {
         const arg = std.mem.span(argv[index]);
-        if (std.mem.startsWith(u8, arg, "--time=")) {
+        if (suite_wire.active() and std.mem.eql(u8, arg, "--probe-inputs-only")) {
+            options.probe_inputs_only = true;
+        } else if (std.mem.startsWith(u8, arg, "--time=")) {
             options.time_s = std.fmt.parseFloat(f64, arg[7..]) catch fail("invalid --time: {s}", .{arg[7..]});
         } else if (std.mem.startsWith(u8, arg, "--iterations=")) {
             options.iterations = std.fmt.parseInt(u64, arg[13..], 10) catch fail("invalid --iterations: {s}", .{arg[13..]});
@@ -299,7 +315,7 @@ fn dumpStacks(path: []const u8, raw: *const capture.RawStacks, cpu: std.AutoArra
     }
 }
 
-const Batch = struct { ns: u64, runs: usize };
+const Batch = struct { ns: u64, runs: usize, samples: [metrics_repeats]u64 };
 
 /// Time `metrics_repeats` batches of K back-to-back runs of one input, K
 /// chosen so a batch lasts about `batch_target_ns`, and return the fastest
@@ -309,14 +325,15 @@ const Batch = struct { ns: u64, runs: usize };
 fn timeBatches(item: Item, single_ns: u64) Batch {
     const k: usize = @intCast(std.math.clamp(batch_target_ns / @max(single_ns, 50), 2, max_batch));
     const gpa = std.heap.c_allocator;
-    const targets = gpa.alloc(*abi.Target, k) catch return .{ .ns = single_ns, .runs = 1 };
+    const targets = gpa.alloc(*abi.Target, k) catch return .{ .ns = single_ns, .runs = 1, .samples = @splat(single_ns) };
     defer gpa.free(targets);
-    const lists = gpa.alloc(abi.RocListWith(u8, false), k) catch return .{ .ns = single_ns, .runs = 1 };
+    const lists = gpa.alloc(abi.RocListWith(u8, false), k) catch return .{ .ns = single_ns, .runs = 1, .samples = @splat(single_ns) };
     defer gpa.free(lists);
     var best: u64 = std.math.maxInt(u64);
+    var repeat_ns: [metrics_repeats]u64 = undefined;
     current_name = item.name;
     defer current_name = null;
-    for (0..metrics_repeats) |_| {
+    for (&repeat_ns) |*repeat| {
         for (0..k) |j| {
             targets[j] = host.held_target();
             lists[j] = host.make_input(item.bytes);
@@ -330,9 +347,11 @@ fn timeBatches(item: Item, single_ns: u64) Batch {
             _ = invoke(targets[j], host.selected, lists[j], false);
         }
         const t1 = nowNs();
-        best = @min(best, (t1 - t0) -| (r1 - r0));
+        const net = (t1 - t0) -| (r1 - r0);
+        repeat.* = (net + k / 2) / k;
+        best = @min(best, net);
     }
-    return .{ .ns = (best + k / 2) / k, .runs = k };
+    return .{ .ns = (best + k / 2) / k, .runs = k, .samples = repeat_ns };
 }
 
 fn functionStart(unwinder: *unwind.Unwinder, address: usize) ?usize {
@@ -477,8 +496,14 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         var best = first;
         var warm_min: u64 = std.math.maxInt(u64);
         var worst_instructions: u64 = 0;
-        for (1..metrics_repeats) |_| {
+        var ns_samples: [metrics_repeats]u64 = undefined;
+        var insns_samples: [metrics_repeats]u64 = undefined;
+        ns_samples[0] = first.ns;
+        insns_samples[0] = first.hw.instructions;
+        for (1..metrics_repeats) |repeat| {
             const again = runOnce(item, true);
+            ns_samples[repeat] = again.ns;
+            insns_samples[repeat] = again.hw.instructions;
             best.ns = @min(best.ns, again.ns);
             best.hw.instructions = @min(best.hw.instructions, again.hw.instructions);
             best.hw.cycles = @min(best.hw.cycles, again.hw.cycles);
@@ -489,6 +514,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
         if (best.ns < batch_threshold_ns) {
             const batch = timeBatches(item, best.ns);
             best.ns = batch.ns;
+            ns_samples = batch.samples;
             batched_inputs += 1;
             batch_max = @max(batch_max, batch.runs);
             if (debug_repeats) print("batch  {s} runs={d} ns={d}\n", .{ item.name, batch.runs, batch.ns });
@@ -504,8 +530,22 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
             hw_cold_excess_max = @max(hw_cold_excess_max, first.hw.instructions -| warm_min);
         }
         metrics_ns += best.ns;
+        var stat_scratch: [metrics_repeats]u64 = undefined;
+        const ns_summary = bench_stats.summarize(&ns_samples, &stat_scratch);
+        const insns_summary = bench_stats.summarize(&insns_samples, &stat_scratch);
         rows[i] = .{
             .name = item.name,
+            .source_kind = if (std.mem.startsWith(u8, item.name, "example/"))
+                "example"
+            else if (suite_wire.active() and std.mem.indexOf(u8, item.name, "/worst-witnesses/") != null)
+                "worst_witness"
+            else if (first.status == 0)
+                "corpus_accepted"
+            else
+                "corpus_rejected",
+            .ns_median = ns_summary.median,
+            .ns_iqr = ns_summary.q3 - ns_summary.q1,
+            .insns_median = if (counters.available) insns_summary.median else null,
             .size = item.bytes.len,
             .accepted = first.status == 0,
             .ns = best.ns,
@@ -522,6 +562,7 @@ pub fn profile(session: *Session, arena: std.mem.Allocator, workload: []const It
     if (!counters.available) for (rows) |*row| {
         row.instructions = null;
         row.cycles = null;
+        row.insns_median = null;
     };
 
     // Pass 2: CPU samples.
@@ -882,7 +923,7 @@ var last_summary: Summary = .{};
 /// files sorted by name), else `.roc-star/corpus` when it exists.
 fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]const u8) []Item {
     var items: std.ArrayList(Item) = .empty;
-    const examples = host.examples(arena) catch |err| fail("cannot prepare examples: {s}", .{@errorName(err)});
+    const examples = if (options.probe_inputs_only) &.{} else host.examples(arena) catch |err| fail("cannot prepare examples: {s}", .{@errorName(err)});
     for (examples) |example| {
         items.append(arena, .{ .name = std.fmt.allocPrint(arena, "example/{s}", .{example.name}) catch fail("out of memory", .{}), .bytes = example.bytes }) catch fail("out of memory", .{});
     }
@@ -895,7 +936,15 @@ fn loadWorkload(arena: std.mem.Allocator, options: *const Options, source: *[]co
         for (options.paths.items) |path| addPath(arena, &items, path) catch |err| fail("cannot read {s}: {s}", .{ path, @errorName(err) });
         source.* = std.mem.join(arena, " ", options.paths.items) catch "paths";
     }
-    if (items.items.len == 0) fail("no inputs: the target declares no examples and no corpus was given", .{});
+    if (items.items.len == 0) {
+        const message = "No saved inputs or declared examples are available for profiling.";
+        if (suite_wire.active()) {
+            suite_wire.emit(.profile_report, .{ .notes = &[_][]const u8{message} });
+            suite_wire.emit(.verdict, @as(u8, 1));
+            std.c._exit(1);
+        }
+        fail("no inputs: the target declares no examples and no corpus was given", .{});
+    }
     return items.items;
 }
 
@@ -917,19 +966,16 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
         .source = source,
     });
     const json = result.json;
+    if (suite_wire.active()) {
+        for (workload) |item| suite_wire.emitWitness(item.bytes, show(arena, item.bytes));
+        suite_wire.emitRaw(.profile_report, json);
+        std.c._exit(0);
+    }
 
     std.Io.Dir.createDirPath(.cwd(), io(), options.output) catch |err| fail("cannot create {s}: {s}", .{ options.output, @errorName(err) });
     const path = std.fs.path.join(arena, &.{ options.output, "profile.json" }) catch fail("out of memory", .{});
     quality.atomicWrite(arena, path, json) catch |err| fail("cannot write {s}: {s}", .{ path, @errorName(err) });
     report.write(gpa, options.output, json) catch |err| print("report: {s}\n", .{@errorName(err)});
-    const app_path = std.fs.path.join(arena, &.{ options.output, "profile.app.html" }) catch fail("out of memory", .{});
-    var app_written = false;
-    if (assets.embedded) {
-        if (assets.offlinePage(arena, json)) |page| {
-            quality.atomicWrite(arena, app_path, page) catch |err| print("report app: cannot write {s}: {s}\n", .{ app_path, @errorName(err) });
-            app_written = true;
-        } else |err| print("report app: {s}\n", .{@errorName(err)});
-    }
     if (agent.enabled and !options.serve) {
         var arguments: std.ArrayList([]const u8) = .empty;
         for (2..argc) |i| arguments.append(arena, std.mem.span(argv[i])) catch {};
@@ -944,7 +990,6 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     print("  cpu: {d} runs, {d} samples in Roc, {d} outside\n", .{ sum.cpu_runs, sum.samples, sum.outside });
     print("  allocations: {d} allocations, {d} bytes, peak live {d} bytes ({s} host counters)\n", .{ sum.allocs, sum.bytes, sum.peak, if (sum.matches) "matches" else "differs from" });
     print("  wrote {s}\n", .{path});
-    if (app_written) print("  report: {s} (open it in a browser; --serve for the live one)\n", .{app_path}) else if (!assets.embedded) print("  report app not embedded in this platform build: no {s} (see report/build.sh --embed)\n", .{app_path});
     if (options.serve) serve.run(.{
         .session = s,
         .options = &options,

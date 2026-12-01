@@ -26,7 +26,46 @@ Blast := [].{
 	}
 
 	blast : Circuit.Net, Scope, Term -> Try((Circuit.Net, Out, I32), Term.Fault)
-	blast = |net, scope, term| match term {
+	blast = |net, scope, term| {
+		before_count = net.count
+		before_attributed = match net.profile {
+			Tracked(profile) => profile.attributed
+			Untracked => 0
+		}
+		(next, value, defined) = build_term(net, scope, term)?
+		match next.profile {
+			Tracked(after) => {
+				# Children assigned their own clauses while building this term.
+				# A cached gate contributes zero when a later operator reuses it.
+				clauses = next.count - before_count - (after.attributed - before_attributed)
+				op = Term.operation(term)
+				if op.args.is_empty() {
+					Ok((next, value, defined))
+				} else {
+					ref_width = |index| match scope.frame.get(index) {
+						Ok((Word(wires), _)) => wires.len().to_u8_wrap()
+						_ => 1
+					}
+					width = match value {
+						Word(wires) => wires.len().to_u8_wrap()
+						Bit(_) => match op.args.first() {
+							Ok(first) => Term.report_width(first, ref_width)
+							Err(_) => 1
+						}
+					}
+					key = (op.name, width)
+					cost = after.ops.get(key) ?? { count: 0, clauses: 0 }
+					ops = after.ops.insert(key, { count: cost.count + 1, clauses: cost.clauses + clauses })
+					profile = Tracked({ attributed: after.attributed + clauses, ops })
+					Ok(({ ..next, profile }, value, defined))
+				}
+			}
+			Untracked => Ok((next, value, defined))
+		}
+	}
+
+	build_term : Circuit.Net, Scope, Term -> Try((Circuit.Net, Out, I32), Term.Fault)
+	build_term = |net, scope, term| match term {
 		Lit(_) => Err(Malformed)
 		Const(value, width) => Ok((net, Word(Circuit.constant(value, width.to_u64())), Circuit.yes))
 		Var(id, width) => match scope.inputs.get(id) {
