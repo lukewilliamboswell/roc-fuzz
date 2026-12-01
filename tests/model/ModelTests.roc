@@ -95,6 +95,7 @@ expect {
 		blamed: [],
 		reached: [{ rule: "reaches three", trace: [Up, Up, Up] }, { rule: "comes down from three", trace: [Up, Up, Up, Down] }],
 		unreached: [],
+		bounded_reason: None,
 	}
 }
 
@@ -142,6 +143,7 @@ expect Model.explore(stepped(3, 1), { depth: 10, key: whole }) == {
 	blamed: [],
 	reached: [{ rule: "reaches two", trace: [Up, Up] }, { rule: "comes down from the top", trace: [Up, Up, Up, Down] }],
 	unreached: ["goes up from five"],
+	bounded_reason: None,
 }
 
 # A step rule that fails is a violation like any other, with a shortest trace.
@@ -206,6 +208,7 @@ expect Model.explore(stepped(3, 12), { depth: 10, key: whole, blame: EveryRule }
 	blamed: ["stays below ten", "a step moves by one"],
 	reached: [],
 	unreached: ["reaches two", "comes down from the top", "goes up from five"],
+	bounded_reason: None,
 }
 
 # The trap, and the way out. A key of `n % 4` calls 0 and 4 the same state.
@@ -265,6 +268,7 @@ expect Model.explore(broken_start, { depth: 10, key: whole, blame: EveryRule }) 
 	blamed: ["stays below ten", "stays below twenty"],
 	reached: [],
 	unreached: ["reaches three"],
+	bounded_reason: None,
 }
 expect Model.walk(broken_start, [0, 0]) == { trace: [], state: 20, reached: [], verdict: Violated({ rule: "stays below ten" }) }
 expect Model.replay(broken_start, [Up]).verdict == Violated({ rule: "stays below ten" })
