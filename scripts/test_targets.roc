@@ -15,6 +15,7 @@ import cli.Path
 import cli.Stdout
 import weaver.Cli
 import weaver.Opt
+import src/BuildOptions
 import src/CliValues
 import src/Files
 import src/Project
@@ -65,8 +66,9 @@ main! = |raw_args| {
 	selected = select_targets(cli_options.selected, cli_options.path_prefix, inventory)?
 	notes = SkipNotes.load!(Path.join(suite_root, "tests/targets.json"))?
 	suites = TargetSuites.load!(Path.join(suite_root, "tests/targets.json"))?
+	build_options = BuildOptions.load!(Path.join(suite_root, "tests/targets.json"))?
 	outcomes = load_outcomes!(Path.join(suite_root, "tests/targets.json"), inventory, suites)?
-	settings = { suites, outcomes, max_total_time: cli_options.max_total_time, verbose: cli_options.verbose, campaign: cli_options.campaign_dir }
+	settings = { suites, build_options, outcomes, max_total_time: cli_options.max_total_time, verbose: cli_options.verbose, campaign: cli_options.campaign_dir }
 	roc = Script.roc!()?
 	Env.with_temp_dir!(
 		|work| {
@@ -335,7 +337,8 @@ run_step! = |stage, settings, roc, item, work|
 		Test => run_quiet!(settings.verbose, roc, ["test", Path.to_os_str(item.path)], 0)
 		Build => {
 			Path.create_all!(Path.join(work, "executables"))?
-			run_quiet!(settings.verbose, roc, ["build", "--fuzz", Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(executable_path(work, item))}")], 0)?
+			extra_args = BuildOptions.extra_args(settings.build_options, item.name).map(OsStr.from_str)
+			run_quiet!(settings.verbose, roc, ["build", "--fuzz"].concat(extra_args).concat([Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(executable_path(work, item))}")]), 0)?
 			# A successful link must retain the nightly's executable ASLR.
 			# Seed and fuzz stages also exercise startup after relocation.
 			if Project.host_target!()? == X64Musl {
@@ -350,7 +353,7 @@ run_step! = |stage, settings, roc, item, work|
 			run_quiet!(settings.verbose, executable, ["show", Path.to_os_str(seed)], 0)?
 			run_quiet!(settings.verbose, executable, ["replay", Path.to_os_str(seed)], expected_code(item))
 		}
-		Measure => measure_step!(roc, item, work)
+		Measure => measure_step!(roc, item, work, settings.build_options)
 		Quality => quality_step!(item, work, expected_for(settings.outcomes, item.name))
 		Fuzz => fuzz_step!(settings, item, work)
 	}
@@ -519,7 +522,7 @@ tail = |output| {
 
 ## Measure the actual property, requiring a completed observation inventory.
 ## Instrumented and ordinary builds must observe the same allocator statistics.
-measure_step! = |roc, item, work| {
+measure_step! = |roc, item, work, build_options| {
 	seed = seed_path!(item, work)?
 	directory = Path.join(Path.join(work, "measure"), item.name)
 	Path.create_all!(directory)?
@@ -549,7 +552,8 @@ measure_step! = |roc, item, work| {
 			}
 			plain = Path.join(Path.join(work, "plain"), item.name)
 			Path.create_all!(Path.join(work, "plain"))?
-			run_quiet!(Bool.False, roc, ["build", Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(plain)}")], 0)?
+			extra_args = BuildOptions.extra_args(build_options, item.name).map(OsStr.from_str)
+			run_quiet!(Bool.False, roc, ["build"].concat(extra_args).concat([Path.to_os_str(item.path), OsStr.from_str("--output=${Path.display(plain)}")]), 0)?
 			from_plain = Script.command(Path.to_os_str(plain)).output!(["measure", Path.to_os_str(seed)], directory)?
 			if from_plain.status != Exited(0) or from_plain.stdout_bytes != measured.stdout_bytes {
 				return Err(StepFailed("allocation observations differ when built without --fuzz"))

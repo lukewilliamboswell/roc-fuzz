@@ -1069,5 +1069,13 @@
         "goals": "unreached"
       }
     }
+  ],
+  "build_options": [
+    {
+      "name": "slidingWindow",
+      "args": [
+        "--specialize=no"
+      ]
+    }
   ]
 }
