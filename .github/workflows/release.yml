@@ -457,8 +457,26 @@ jobs:
       - name: Unpack the examples archive
         run: blueprint run release-examples -- --operation unpack --archive .release/assets/*.zip --output .release/example-suite
 
-      # An empty package cache, so the bundle is fetched and verified and not
-      # found from an earlier run.
+      # Populate only the external dependencies. The bundle under test is
+      # absent from both fresh caches and must still be fetched and verified.
+      - name: Fetch pinned release test dependencies
+        env:
+          BUNDLE_TEST_CACHE: ${{ runner.temp }}/roc-release-cache
+          SHARED_TEST_CACHE: ${{ runner.temp }}/roc-shared-archive-cache
+        run: |
+          retry_fetch() {
+            for delay in 2 5; do
+              if "$@"; then
+                return 0
+              fi
+              sleep "$delay"
+            done
+            "$@"
+          }
+
+          XDG_CACHE_HOME="$BUNDLE_TEST_CACHE" retry_fetch blueprint tasks
+          XDG_CACHE_HOME="$SHARED_TEST_CACHE" retry_fetch roc deps platform/main.roc
+
       - name: Run the archived examples against the bundle
         env:
           ROC_STAR_SUITE_ROOT: .release/example-suite
