@@ -48,9 +48,9 @@
 ##   or truncates silently, so model such code with the `_wrap` forms.
 ## - A `Uint` is a row of bits, and the forms above read it as an unsigned
 ##   number. The `_signed` forms (`lt_signed`, `plus_signed`,
-##   `plus_overflows_signed`, `to_width_signed`, ...) read the same bits as a
-##   two's complement integer, which is what `I8` to `I64` are, and crash
-##   where those crash. There is no signed division or remainder.
+##   `plus_overflows_signed`, `div_signed`, `rem_signed`, `to_width_signed`,
+##   ...) read the same bits as a two's complement integer, which is what `I8`
+##   to `I64` are, and crash where those crash (including `INT_MIN // -1`).
 ## - `Solve.all`, `Solve.any`, `implies` and `Solve.if_else` evaluate left to
 ##   right and stop early like `and`, `or` and `if`. A guard written first
 ##   protects what follows: `b.neq(0).implies((a // b).lte(a))` never divides
@@ -74,11 +74,9 @@
 ## $highest = Solve.if_else(item.gt($highest), item, $highest).shared()
 ## ```
 ##
-## Shared terms are told apart by a 64-bit fingerprint of their structure. Two
-## different shared terms with the same fingerprint would be taken for one,
-## silently. Nothing checks for it, because checking would mean walking the
-## terms that sharing exists to avoid walking. With a thousand shared terms
-## the chance is about one in 10^13.
+## Shared terms are told apart by a 128-bit fingerprint of their structure and
+## scope. `let` bindings in the expression DSL lower non-literal shared terms
+## into topological `Given` scopes automatically.
 ##
 ## ## How long a question takes
 ##
