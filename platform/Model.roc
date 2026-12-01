@@ -1,5 +1,8 @@
 import Fuzz
+import Health
+import Solve
 import Star
+import SymbolicModel
 import Target
 import Telemetry
 
@@ -459,7 +462,7 @@ Model := [].{
 		name: config.name,
 		kind: ModelExplore,
 		run!: || explore_report!(config),
-	})
+	}).with_paired_target(config.paired_target_name)
 
 	## Canonical multiset counts for symmetric finite-state actors (ordered by
 	## `tag_index : a -> U64`, given `tag_count : U64`), returning a hashable
@@ -754,7 +757,7 @@ Model := [].{
 		examples,
 		generator: Fuzz.raw_bytes,
 		test!: |bytes| {
-			run = walk(machine, bytes)
+			run = walk_run_with_diagnostic!(machine, bytes, Bool.False)
 			fuzz_coverage!(Walk, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)
@@ -857,21 +860,417 @@ Model := [].{
 			report = step_report(machine, state)
 			match report.verdict {
 				Outside(_) => {
-					fuzz_coverage!(Outside, 0)
+					fuzz_coverage!(Outside, report.outside_index)
 					Fuzz.reject
 				}
 				Preserved(found) => {
 					fuzz_coverage!(Step, report.steps)
 					kept!(found.reached)
 				}
-				other => {
+				Broken(found) => {
 					fuzz_coverage!(Step, report.steps)
-					crash "${Str.inspect(other)} from ${Str.inspect(state)}"
+					after_text = match report.after {
+						Some(after) => Str.inspect(after)
+						None => ""
+					}
+					Health.breadcrumb!(
+						"step_target_failure",
+						[
+							{ key: "kind", value: "Broken" },
+							{ key: "broken_rule", value: found.rule },
+							{ key: "state", value: Str.inspect(state) },
+							{ key: "event", value: Str.inspect(found.event) },
+							{ key: "after", value: after_text },
+						],
+					)
+					crash "${Str.inspect(report.verdict)} from ${Str.inspect(state)}"
+				}
+				Stuck(found) => {
+					fuzz_coverage!(Step, report.steps)
+					Health.breadcrumb!(
+						"step_target_failure",
+						[
+							{ key: "kind", value: "Stuck" },
+							{ key: "broken_rule", value: found.rule },
+							{ key: "state", value: Str.inspect(state) },
+							{ key: "event", value: "" },
+							{ key: "after", value: "" },
+						],
+					)
+					crash "${Str.inspect(report.verdict)} from ${Str.inspect(state)}"
 				}
 			}
 		},
 		show: |state| Str.inspect({ state, step: step_from(machine, state) }),
 	}).with_goals(goals(machine))
+
+	# -- Spec quality: mutant oracle validation ------------------------------
+
+	## A deliberately broken variant of a machine, used to test whether a
+	## model's rules and search options actually detect the fault.
+	Mutant(state, event) : {
+		name : Str,
+		machine : Machine(state, event),
+	}
+
+	## How a mutant was caught by the model's rules.
+	Kill(event) : [
+		Violated({ rule : Str, trace : List(event), blamed : List(Str) }),
+		Deadlock({ rule : Str, trace : List(event), blamed : List(Str) }),
+		Stranded({ rule : Str, trace : List(event), blamed : List(Str) }),
+		Unfulfilled({ rule : Str, stem : List(event), cycle : List(event), blamed : List(Str) }),
+		GoalUnreached({ rule : Str, extent : Extent }),
+	]
+
+	## Outcome for one mutant under [`check_mutants`](#Model.check_mutants).
+	MutantResult(event) : {
+		name : Str,
+		outcome : [
+			Killed(Kill(event)),
+			Survived({ extent : Extent, states : U64, depth : U64 }),
+		],
+		states : U64,
+		steps : U64,
+	}
+
+	## Summary of testing a specification against a list of named mutants.
+	## `all_killed` is `Bool.True` only when the baseline holds and every
+	## mutant is killed.
+	MutantReport(event) : {
+		baseline : Report(event),
+		baseline_ok : Bool,
+		results : List(MutantResult(event)),
+		killed : U64,
+		survived : List(Str),
+		all_killed : Bool,
+	}
+
+	## Verify that `baseline` holds and that every named mutant in `mutants`
+	## fails under the same search `options`, recording the shortest
+	## counterexample trace (and blamed rules) for each killed mutant.
+	check_mutants : Machine(state, event), List(Mutant(state, event)), Options(state, event, key) -> MutantReport(event)
+		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	check_mutants = |baseline, mutants, options| {
+		base_report = explore(baseline, options)
+		baseline_ok = match base_report.verdict {
+			Holds(_) => Bool.True
+			_ => Bool.False
+		}
+		var $results = List.with_capacity(mutants.len())
+		var $killed = 0.U64
+		var $survived = []
+		for mutant in mutants {
+			report = explore(mutant.machine, options)
+			outcome = match report.verdict {
+				Holds(extent) => {
+					$survived = $survived.append(mutant.name)
+					Survived({ extent, states: report.states, depth: report.depth })
+				}
+				Violated({ rule, trace }) => {
+					$killed = $killed + 1
+					Killed(Violated({ rule, trace, blamed: report.blamed }))
+				}
+				Deadlock({ rule, trace }) => {
+					$killed = $killed + 1
+					Killed(Deadlock({ rule, trace, blamed: report.blamed }))
+				}
+				Stranded({ rule, trace }) => {
+					$killed = $killed + 1
+					Killed(Stranded({ rule, trace, blamed: report.blamed }))
+				}
+				Unfulfilled({ rule, stem, cycle }) => {
+					$killed = $killed + 1
+					Killed(Unfulfilled({ rule, stem, cycle, blamed: report.blamed }))
+				}
+				Unreached({ rule, extent }) => {
+					$killed = $killed + 1
+					Killed(GoalUnreached({ rule, extent }))
+				}
+			}
+			$results = $results.append({
+				name: mutant.name,
+				outcome,
+				states: report.states,
+				steps: report.steps,
+			})
+		}
+		{
+			baseline: base_report,
+			baseline_ok,
+			results: $results,
+			killed: $killed,
+			survived: $survived,
+			all_killed: baseline_ok and $survived.is_empty(),
+		}
+	}
+
+	## The shortest counterexample trace that killed the named mutant, if it
+	## was killed by a safety, deadlock, reachability or liveness violation.
+	mutant_trace : MutantReport(event), Str -> Try(List(event), [NotFound, Survived, GoalOnly])
+	mutant_trace = |report, name| match report.results.find_first(|entry| entry.name == name) {
+		Err(_) => Err(NotFound)
+		Ok(entry) => match entry.outcome {
+			Survived(_) => Err(Survived)
+			Killed(Violated({ trace, .. })) => Ok(trace)
+			Killed(Deadlock({ trace, .. })) => Ok(trace)
+			Killed(Stranded({ trace, .. })) => Ok(trace)
+			Killed(Unfulfilled({ stem, cycle, .. })) => Ok(stem.concat(cycle))
+			Killed(GoalUnreached(_)) => Err(GoalOnly)
+		}
+	}
+
+	## A mutant-check report in plain words.
+	explain_mutants : MutantReport(event) -> Str
+	explain_mutants = |report| {
+		total = report.results.len().to_str()
+		killed = report.killed.to_str()
+		if !report.baseline_ok {
+			"Baseline failed before mutant validation could trust the spec (${explain(report.baseline)})."
+		} else if report.survived.is_empty() {
+			"All ${killed} of ${total} mutants killed. Baseline: ${explain(report.baseline)}"
+		} else {
+			"Spec quality failure: ${report.survived.len().to_str()} of ${total} mutants survived (${quoted(report.survived)}); ${killed} killed."
+		}
+	}
+
+	## Configuration for [`mutants_target`](#Model.mutants_target).
+	MutantsTarget(state, event, key) := {
+		name : Str,
+		baseline : Machine(state, event),
+		mutants : List(Mutant(state, event)),
+		options : Options(state, event, key),
+		show_state : state -> Str,
+		show_event : event -> Str,
+		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
+		events : List(event) ?? [],
+		seconds_per_mutant : U64 ?? 5,
+		paired_target_name : Str ?? "",
+	}
+
+	## Suite target checking a model's oracle against named mutated machines,
+	## running the baseline first and each mutant in an isolated subtarget.
+	mutants_target : MutantsTarget(state, event, key) -> Target
+		where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+	mutants_target = |config| {
+		validate_mutant_names(config.mutants)
+		Target.new_mutants({
+			name: config.name,
+			kind: ModelMutants,
+			baseline: || explore_target({
+				name: "${config.name}::baseline",
+				machine: config.baseline,
+				options: config.options,
+				show_state: config.show_state,
+				show_event: config.show_event,
+				state_fields: config.state_fields,
+				events: config.events,
+				paired_target_name: config.paired_target_name,
+			}),
+			mutants: config.mutants.map(
+				|mutant| {
+					name: mutant.name,
+					target: || explore_target({
+						name: "${config.name}::${mutant.name}",
+						machine: mutant.machine,
+						options: config.options,
+						show_state: config.show_state,
+						show_event: config.show_event,
+						state_fields: config.state_fields,
+						events: config.events,
+						paired_target_name: config.paired_target_name,
+					}),
+				},
+			),
+			seconds_per_mutant: config.seconds_per_mutant,
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	# -- Symbolic verification (`Solve`-backed proofs and BMC) ----------------
+
+	## One guarded symbolic transition. Construct with [`symbolic_action`](#Model.symbolic_action)
+	## for unit events or [`symbolic_action_with`](#Model.symbolic_action_with) for parameterized events.
+	SymbolicAction(state, event) : SymbolicModel.Action(state, event)
+
+	## Configuration for [`symbolic_action_with`](#Model.symbolic_action_with).
+	SymbolicActionConfig(state, event) : SymbolicModel.ActionConfig(state, event)
+
+	## Options for [`prove_inductive`](#Model.prove_inductive).
+	InductiveOptions : SymbolicModel.InductiveOptions
+
+	## Options for [`bmc`](#Model.bmc).
+	BmcOptions : SymbolicModel.BmcOptions
+
+	## Options for [`prove_k_inductive`](#Model.prove_k_inductive).
+	KInductiveOptions : SymbolicModel.KInductiveOptions
+
+	## Options for [`find_goal`](#Model.find_goal).
+	GoalOptions : SymbolicModel.GoalOptions
+
+	## Symbolic state machine sharing `Rule(state, event, Solve.Claim)` with
+	## concrete `Model` machines.
+	SymbolicMachine(state, event) : {
+		vars : Solve.Vars(state),
+		init : state,
+		same : state, state -> Solve.Claim,
+		choose : Solve.Claim, state, state -> state,
+		share : state -> state,
+		actions : List(SymbolicAction(state, event)),
+		rules : List(Rule(state, event, Solve.Claim)),
+	}
+
+	## Problem returned when a symbolic machine or `Solve` query is invalid or unsolvable.
+	SymbolicProblem : SymbolicModel.Problem
+
+	## Result of [`prove_inductive`](#Model.prove_inductive).
+	InductionVerdict(state, event) : SymbolicModel.InductionVerdict(state, event)
+
+	## Result of [`bmc`](#Model.bmc).
+	BmcVerdict(state, event) : SymbolicModel.BmcVerdict(state, event)
+
+	## Result of [`prove_k_inductive`](#Model.prove_k_inductive).
+	KInductionVerdict(state, event) : SymbolicModel.KInductionVerdict(state, event)
+
+	## Result of [`find_goal`](#Model.find_goal).
+	GoalVerdict(state, event) : SymbolicModel.GoalVerdict(state, event)
+
+	## Symbolic rules partitioned by kind.
+	SortedRules(state, event, truth) : SymbolicModel.SortedRules(state, event, truth)
+
+	## Partition a rule list into symbolic rule buckets and unsupported temporal rules.
+	sort_rules : List(Rule(state, event, truth)) -> SortedRules(state, event, truth)
+	sort_rules = |rules| {
+		var $always = []
+		var $goals = []
+		var $rest = []
+		var $step_always = []
+		var $step_goals = []
+		var $unsupported = []
+		var $id = 0
+		for rule in rules {
+			match rule {
+				Always(name, test) => {
+					$always = $always.append({ id: $id, name, test })
+				}
+				Sometimes(name, test) => {
+					$goals = $goals.append({ id: $id, name, test })
+				}
+				AtRest(name, test) => {
+					$rest = $rest.append({ id: $id, name, test })
+				}
+				StepAlways(name, test) => {
+					$step_always = $step_always.append({ id: $id, name, test })
+				}
+				StepSometimes(name, test) => {
+					$step_goals = $step_goals.append({ id: $id, name, test })
+				}
+				AlwaysReachable(name, _) => {
+					$unsupported = $unsupported.append({ name, kind: "always_reachable" })
+				}
+				Eventually(name, _) => {
+					$unsupported = $unsupported.append({ name, kind: "eventually" })
+				}
+				LeadsTo(name, _, _) => {
+					$unsupported = $unsupported.append({ name, kind: "leads_to" })
+				}
+				WeaklyFair(name, _) => {
+					$unsupported = $unsupported.append({ name, kind: "weakly_fair" })
+				}
+				StronglyFair(name, _) => {
+					$unsupported = $unsupported.append({ name, kind: "strongly_fair" })
+				}
+			}
+			$id = $id + 1
+		}
+		{ always: $always, goals: $goals, rest: $rest, step_always: $step_always, step_goals: $step_goals, unsupported: $unsupported }
+	}
+
+	## Build a unit symbolic action with a constant tag `event`, `guard`, and `step`.
+	symbolic_action : event, (state -> Solve.Claim), (state -> state) -> SymbolicAction(state, event)
+	symbolic_action = SymbolicModel.action
+
+	## Build a parameterized symbolic action with declared `event` variables,
+	## `guard`, `step`, and optional `progress_witness` for `at_rest` checks.
+	symbolic_action_with : SymbolicActionConfig(state, event) -> SymbolicAction(state, event)
+	symbolic_action_with = SymbolicModel.action_with
+
+	## Prove `always`, `step_always`, and `at_rest` rules by 1-step induction across
+	## the full symbolic state space within a total conflict `budget`.
+	prove_inductive : SymbolicMachine(state, event), InductiveOptions -> Try(InductionVerdict(state, event), SymbolicProblem)
+	prove_inductive = |machine, cfg| SymbolicModel.prove_inductive(lower_machine(machine), cfg)
+
+	## Bounded model checking from `init` up to `depth` symbolic steps within a total conflict `budget`.
+	bmc : SymbolicMachine(state, event), BmcOptions -> Try(BmcVerdict(state, event), SymbolicProblem)
+	bmc = |machine, cfg| SymbolicModel.bmc(lower_machine(machine), cfg)
+
+	## Prove safety and `at_rest` by k-step simple-path induction for `k = 1..=max_k`.
+	prove_k_inductive : SymbolicMachine(state, event), KInductiveOptions -> Try(KInductionVerdict(state, event), SymbolicProblem)
+	prove_k_inductive = |machine, cfg| SymbolicModel.prove_k_inductive(lower_machine(machine), cfg)
+
+	## Find a shortest concrete trace up to `depth` reaching the named `sometimes`
+	## or `step_sometimes` goal.
+	find_goal : SymbolicMachine(state, event), Str, GoalOptions -> Try(GoalVerdict(state, event), SymbolicProblem)
+	find_goal = |machine, goal_name, cfg| SymbolicModel.find_goal(lower_machine(machine), goal_name, cfg)
+
+	## Configuration for [`prove_inductive_target`](#Model.prove_inductive_target).
+	ProveInductiveTarget(state, event) := {
+		name : Str,
+		machine : SymbolicMachine(state, event),
+		show_state : state -> Str,
+		show_event : event -> Str,
+		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
+		budget : U64 ?? Solve.default_budget,
+		paired_target_name : Str ?? "",
+	}
+
+	## Configuration for [`bmc_target`](#Model.bmc_target).
+	BmcTarget(state, event) := {
+		name : Str,
+		machine : SymbolicMachine(state, event),
+		depth : U64,
+		show_state : state -> Str,
+		show_event : event -> Str,
+		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
+		budget : U64 ?? Solve.default_budget,
+		paired_target_name : Str ?? "",
+	}
+
+	## Configuration for [`prove_k_inductive_target`](#Model.prove_k_inductive_target).
+	ProveKInductiveTarget(state, event) := {
+		name : Str,
+		machine : SymbolicMachine(state, event),
+		max_k : U64,
+		show_state : state -> Str,
+		show_event : event -> Str,
+		state_fields : state -> List({ key : Str, value : Str }) ?? no_fields,
+		budget : U64 ?? Solve.default_budget,
+		paired_target_name : Str ?? "",
+	}
+
+	## Run symbolic 1-step induction as a suite verification target.
+	prove_inductive_target : ProveInductiveTarget(state, event) -> Target
+	prove_inductive_target = |config| Target.new_verification({
+		name: config.name,
+		kind: ModelExplore,
+		run!: || run_prove_inductive_target!(config),
+	}).with_paired_target(config.paired_target_name)
+
+	## Run symbolic bounded model checking as a suite verification target.
+	## Passing within `depth` exits with status `4` (`passed_bounded`).
+	bmc_target : BmcTarget(state, event) -> Target
+	bmc_target = |config| Target.new_verification({
+		name: config.name,
+		kind: ModelExplore,
+		run!: || run_bmc_target!(config),
+	}).with_paired_target(config.paired_target_name)
+
+	## Run k-step simple-path induction as a suite verification target.
+	prove_k_inductive_target : ProveKInductiveTarget(state, event) -> Target
+	prove_k_inductive_target = |config| Target.new_verification({
+		name: config.name,
+		kind: ModelExplore,
+		run!: || run_prove_k_inductive_target!(config),
+	}).with_paired_target(config.paired_target_name)
 }
 
 DedupId(key) : [ExactId(key), FpId((U64, U64))]
@@ -989,13 +1388,415 @@ Advance(state, event, key) : {
 	result : [More(SearchState(state, event, key)), Done(Model.Report(event))],
 }
 
+BatchAcc(state, event, key) : {
+	activity : Activity(key),
+	revisited : U64,
+	self_loops : U64,
+	deadlocks : U64,
+	index : Index(key),
+	graph : List(Visited(event)),
+	liveness : List(LivenessNode(event)),
+	found : List({ id : U64, rule : Str, trace : List(event) }),
+	state_goals : List(Held(state)),
+	step_goals : List(Held(Model.Transition(state, event))),
+	seen : Seen(key),
+	sleep_info : Dict(key, SleepEntry(event)),
+	deepest : U64,
+	steps : U64,
+	budget_stopped : Bool,
+	next : List(SearchNode(state, event, key)),
+}
+
+NodeAcc(event) : {
+	moved : Bool,
+	out : List(U64),
+	liveness_out : List(LivenessEdge(event)),
+	wf_enabled : List(U64),
+	sf_enabled : List(U64),
+	cur_sleep : List(event),
+	slept_events : List(event),
+}
+
+init_batch_acc : SearchState(state, event, key), Activity(key) -> BatchAcc(state, event, key)
+init_batch_acc = |search, activity| {
+	activity,
+	revisited: 0,
+	self_loops: 0,
+	deadlocks: 0,
+	index: search.index,
+	graph: search.graph,
+	liveness: search.liveness,
+	found: search.found,
+	state_goals: search.state_goals,
+	step_goals: search.step_goals,
+	seen: search.seen,
+	sleep_info: search.sleep_info,
+	deepest: search.deepest,
+	steps: search.steps,
+	budget_stopped: search.budget_stopped,
+	next: [],
+}
+
+prepare_node : BatchAcc(state, event, key), SearchNode(state, event, key), Bool, Bool, U64, U64 -> { batch : BatchAcc(state, event, key), nacc : NodeAcc(event) }
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+prepare_node = |batch, node, collect, por_active, wf_words, sf_words| {
+	(node_sleep, next_sleep_info) = if por_active {
+		match node.id_key {
+			ExactId(k) => {
+				s = match batch.sleep_info.get(k) {
+					Ok(info) => info.sleep
+					Err(_) => node.sleep
+				}
+				(s, batch.sleep_info.insert(k, { id: node.id, sleep: s, expanded: Bool.True }))
+			}
+			FpId(_) => (node.sleep, batch.sleep_info)
+		}
+	} else {
+		([], batch.sleep_info)
+	}
+	next_activity = if collect {
+		{ ..batch.activity, expanded: batch.activity.expanded + 1 }
+	} else {
+		batch.activity
+	}
+	{
+		batch: { ..batch, activity: next_activity, sleep_info: next_sleep_info },
+		nacc: {
+			moved: Bool.False,
+			out: [],
+			liveness_out: [],
+			wf_enabled: bs_empty(wf_words),
+			sf_enabled: bs_empty(sf_words),
+			cur_sleep: node_sleep,
+			slept_events: [],
+		},
+	}
+}
+
+record_enabled_activity : BatchAcc(state, event, key), List(event), (event -> Str) -> BatchAcc(state, event, key)
+record_enabled_activity = |batch, enabled, show_event| {
+	# A display name identifies an event in the matrix. Count it once
+	# per source state even when several parameterized events share it.
+	var $activity = batch.activity
+	var $names = Set.empty()
+	for event in enabled {
+		name = show_event(event)
+		if !$names.contains(name) {
+			$activity = record_enabled($activity, name)
+			$names = $names.insert(name)
+		}
+	}
+	{ ..batch, activity: $activity }
+}
+
+process_transition : BatchAcc(state, event, key), NodeAcc(event), Model.Options(state, event, key), Sorted(state, event), SearchNode(state, event, key), event, state, U64, Bool, (state -> Str), (event -> Str), U64, Bool, Bool, Bool, Bool, (event, event -> Bool) -> [Continue({ batch : BatchAcc(state, event, key), nacc : NodeAcc(event) }), DoneAdvance(Advance(state, event, key))]
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+process_transition = |batch, nacc, options, rules, node, event, after, count, collect, show_state, show_event, search_level, every, track_reachable, track_liveness, por_active, indep_fn| {
+	next_steps = batch.steps + 1
+	(after_id, exact_after) = make_dedup_id(options.key, options.dedup, after)
+	next_moved = nacc.moved or !dedup_id_eq(after_id, node.id_key)
+	new = !dedup_contains(batch.seen, after_id)
+	(next_activity, next_revisited, next_self_loops) = if collect {
+		sl = if dedup_id_eq(after_id, node.id_key) {
+			batch.self_loops + 1
+		} else {
+			batch.self_loops
+		}
+		rev = if !dedup_id_eq(after_id, node.id_key) and !new {
+			batch.revisited + 1
+		} else {
+			batch.revisited
+		}
+		act = record_transition(batch.activity, node, after, after_id, new, dedup_len(batch.seen), show_state, show_event(event), search_level + 1)
+		(act, rev, sl)
+	} else {
+		(batch.activity, batch.revisited, batch.self_loops)
+	}
+	look = new or every
+	step = { before: node.state, event, after }
+	state_broken = if (look) first_broken(rules.always, after) else Fine
+	either_broken = match state_broken {
+		Fine => first_broken(rules.step_always, step)
+		Broken(rule) => Broken(rule)
+	}
+	match either_broken {
+		Broken(rule) => {
+			blamed = match options.blame {
+				FirstRule => [rule]
+				EveryRule => every_broken(rules.always, after).concat(every_broken(rules.step_always, step))
+			}
+			return DoneAdvance({
+				activity: next_activity,
+				revisited: next_revisited,
+				self_loops: next_self_loops,
+				deadlocks: batch.deadlocks,
+				next_count: batch.next.len() + (
+					if new {
+						1
+					} else {
+						0
+					}
+				),
+				result: Done({
+					verdict: Violated({ rule, trace: node.trace.append(event) }),
+					states: if (new) dedup_len(batch.seen) + 1 else dedup_len(batch.seen),
+					depth: search_level + 1,
+					steps: next_steps,
+					blamed,
+					reached: witnesses(batch.found, count),
+					unreached: waiting(batch.state_goals, batch.step_goals),
+					bounded_reason: None,
+				}),
+			})
+		}
+		Fine => {}
+	}
+	state_hits = if look {
+		(
+			if collect {
+				rules.goals
+			} else {
+				batch.state_goals
+			}
+		).keep_if(|wanted| (wanted.test)(after))
+	} else {
+		[]
+	}
+	step_hits = (
+		if collect {
+			rules.step_goals
+		} else {
+			batch.step_goals
+		}
+	).keep_if(|wanted| (wanted.test)(step))
+	final_activity = if collect {
+		hits = state_hits.map(|met| (met.id, met.name)).concat(step_hits.map(|met| (met.id, met.name)))
+		record_goal_hits(next_activity, show_event(event), hits)
+	} else {
+		next_activity
+	}
+	var $found = batch.found
+	var $state_goals = batch.state_goals
+	var $step_goals = batch.step_goals
+	if !state_hits.is_empty() {
+		hit_ids = state_hits.map(|met| met.id)
+		trace = node.trace.append(event)
+		$found = $found.concat($state_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
+		$state_goals = $state_goals.drop_if(|met| hit_ids.contains(met.id))
+	}
+	if !step_hits.is_empty() {
+		hit_ids = step_hits.map(|met| met.id)
+		trace = node.trace.append(event)
+		$found = $found.concat($step_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
+		$step_goals = $step_goals.drop_if(|met| hit_ids.contains(met.id))
+	}
+	var $index = batch.index
+	var $graph = batch.graph
+	var $liveness = batch.liveness
+	var $out = nacc.out
+	var $liveness_out = nacc.liveness_out
+	var $wf_enabled = nacc.wf_enabled
+	var $sf_enabled = nacc.sf_enabled
+	if track_reachable or track_liveness {
+		to_id = if new {
+			next_id = dedup_len(batch.seen)
+			$index = index_insert($index, after_id, next_id)
+			if track_reachable {
+				$graph = $graph.append({ trace: node.trace.append(event), next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(after)) })
+			}
+			if track_liveness {
+				$liveness = $liveness.append(make_liveness_node(node.trace.append(event), rules.liveness, after))
+			}
+			next_id
+		} else {
+			match index_get($index, after_id) {
+				Ok(existing) => existing
+				Err(_) => 0
+			}
+		}
+		if track_reachable {
+			$out = $out.append(to_id)
+		}
+		if track_liveness {
+			edge_wf = bs_from_tests(rules.weakly_fair, event)
+			edge_sf = bs_from_tests(rules.strongly_fair, event)
+			$wf_enabled = bs_or($wf_enabled, edge_wf)
+			$sf_enabled = bs_or($sf_enabled, edge_sf)
+			$liveness_out = $liveness_out.append({ event, to: to_id, wf_taken: edge_wf, sf_taken: edge_sf })
+		}
+	}
+	var $seen = batch.seen
+	var $sleep_info = batch.sleep_info
+	var $next = batch.next
+	var $deepest = batch.deepest
+	var $cur_sleep = nacc.cur_sleep
+	if por_active {
+		child_sleep = $cur_sleep.keep_if(|slept| indep_fn(slept, event))
+		$cur_sleep = $cur_sleep.append(event)
+		match exact_after {
+			Ok(ak) => {
+				if new {
+					id = dedup_len($seen)
+					$seen = dedup_insert($seen, after_id)
+					$sleep_info = $sleep_info.insert(ak, { id, sleep: child_sleep, expanded: Bool.False })
+					$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: child_sleep })
+					$deepest = search_level + 1
+				} else {
+					match $sleep_info.get(ak) {
+						Ok(info) => {
+							inter = info.sleep.keep_if(|e| list_contains(child_sleep, e))
+							if inter.len() < info.sleep.len() {
+								$sleep_info = $sleep_info.insert(ak, { id: info.id, sleep: inter, expanded: Bool.False })
+								if info.expanded {
+									$next = $next.append({ state: after, id_key: after_id, id: info.id, trace: node.trace.append(event), sleep: inter })
+								}
+							}
+						}
+						Err(_) => {}
+					}
+				}
+			}
+			Err(_) => {}
+		}
+	} else if new {
+		id = dedup_len($seen)
+		$seen = dedup_insert($seen, after_id)
+		$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: [] })
+		$deepest = search_level + 1
+	}
+	Continue({
+		batch: {
+			activity: final_activity,
+			revisited: next_revisited,
+			self_loops: next_self_loops,
+			deadlocks: batch.deadlocks,
+			index: $index,
+			graph: $graph,
+			liveness: $liveness,
+			found: $found,
+			state_goals: $state_goals,
+			step_goals: $step_goals,
+			seen: $seen,
+			sleep_info: $sleep_info,
+			deepest: $deepest,
+			steps: next_steps,
+			budget_stopped: batch.budget_stopped,
+			next: $next,
+		},
+		nacc: {
+			moved: next_moved,
+			out: $out,
+			liveness_out: $liveness_out,
+			wf_enabled: $wf_enabled,
+			sf_enabled: $sf_enabled,
+			cur_sleep: $cur_sleep,
+			slept_events: nacc.slept_events,
+		},
+	})
+}
+
+finalize_node : BatchAcc(state, event, key), NodeAcc(event), SearchNode(state, event, key), Bool, Bool, Bool, Bool -> BatchAcc(state, event, key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+finalize_node = |batch, nacc, node, tracking, track_reachable, track_liveness, collect| {
+	var $graph = batch.graph
+	var $liveness = batch.liveness
+	if tracking {
+		at = match index_get(batch.index, node.id_key) {
+			Ok(existing) => existing
+			Err(_) => 0
+		}
+		if track_reachable {
+			match $graph.get(at) {
+				Ok(stepped_from) => {
+					$graph = $graph.set(at, { ..stepped_from, next: nacc.out, stepped: Bool.True }) ?? $graph
+				}
+				Err(_) => {}
+			}
+		}
+		if track_liveness {
+			match $liveness.get(at) {
+				Ok(stepped_from) => {
+					$liveness = $liveness.set(at, { ..stepped_from, edges: nacc.liveness_out, stepped: Bool.True, wf_enabled: nacc.wf_enabled, sf_enabled: nacc.sf_enabled }) ?? $liveness
+				}
+				Err(_) => {}
+			}
+		}
+	}
+	next_activity = if collect and !nacc.moved and batch.activity.small {
+		{ ..batch.activity, resting: batch.activity.resting.insert(node.id) }
+	} else {
+		batch.activity
+	}
+	{ ..batch, graph: $graph, liveness: $liveness, activity: next_activity }
+}
+
+check_node_rest : BatchAcc(state, event, key), NodeAcc(event), Sorted(state, event), Model.Options(state, event, key), SearchNode(state, event, key), U64 -> [ContinueRest(BatchAcc(state, event, key)), DoneRest(Advance(state, event, key))]
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher]
+check_node_rest = |batch, nacc, rules, options, node, count| {
+	if !rules.rest.is_empty() and !nacc.moved {
+		match first_broken(rules.rest, node.state) {
+			Broken(rule) => {
+				next_deadlocks = batch.deadlocks + 1
+				blamed = match options.blame {
+					FirstRule => [rule]
+					EveryRule => every_broken(rules.rest, node.state)
+				}
+				DoneRest({
+					activity: batch.activity,
+					revisited: batch.revisited,
+					self_loops: batch.self_loops,
+					deadlocks: next_deadlocks,
+					next_count: batch.next.len(),
+					result: Done({
+						verdict: Deadlock({ rule, trace: node.trace }),
+						states: dedup_len(batch.seen),
+						depth: batch.deepest,
+						steps: batch.steps,
+						blamed,
+						reached: witnesses(batch.found, count),
+						unreached: waiting(batch.state_goals, batch.step_goals),
+						bounded_reason: None,
+					}),
+				})
+			}
+			Fine => ContinueRest(batch)
+		}
+	} else {
+		ContinueRest(batch)
+	}
+}
+
+finish_advance : BatchAcc(state, event, key), Sorted(state, event), U64 -> Advance(state, event, key)
+finish_advance = |batch, rules, next_level| {
+	activity: batch.activity,
+	revisited: batch.revisited,
+	self_loops: batch.self_loops,
+	deadlocks: batch.deadlocks,
+	next_count: batch.next.len(),
+	result: More({
+		rules,
+		index: batch.index,
+		graph: batch.graph,
+		liveness: batch.liveness,
+		found: batch.found,
+		state_goals: batch.state_goals,
+		step_goals: batch.step_goals,
+		seen: batch.seen,
+		sleep_info: batch.sleep_info,
+		frontier: batch.next,
+		level: next_level,
+		deepest: batch.deepest,
+		steps: batch.steps,
+		budget_stopped: batch.budget_stopped,
+	}),
+}
+
 advance_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key), Activity(key), Bool, (state -> Str), (event -> Str) -> Advance(state, event, key)
 	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
 advance_search = |machine, options, search, activity, collect, show_state, show_event| {
 	rules = search.rules
 	count = machine.rules.len()
 	every = options.verify == EveryStep or is_fingerprint128(options.dedup)
-	key = options.key
 	track_reachable = !rules.reachable.is_empty()
 	track_liveness = !rules.liveness.is_empty()
 	tracking = track_reachable or track_liveness
@@ -1006,310 +1807,129 @@ advance_search = |machine, options, search, activity, collect, show_state, show_
 		Active(fn) => (Bool.True, fn)
 		_ => (Bool.False, |_, _| Bool.False)
 	}
-	var $activity = activity
-	var $revisited = 0
-	var $self_loops = 0
-	var $deadlocks = 0
-	var $index = search.index
-	var $graph = search.graph
-	var $liveness = search.liveness
-	var $found = search.found
-	var $state_goals = search.state_goals
-	var $step_goals = search.step_goals
-	var $seen = search.seen
-	var $sleep_info = search.sleep_info
-	var $deepest = search.deepest
-	var $steps = search.steps
-	var $budget_stopped = search.budget_stopped
-	var $next = []
+	var $batch = init_batch_acc(search, activity)
 	for node in search.frontier {
-		if dedup_len($seen) >= options.max_states {
-			$budget_stopped = Bool.True
+		if dedup_len($batch.seen) >= options.max_states {
+			$batch = { ..$batch, budget_stopped: Bool.True }
 			break
 		}
-		node_sleep = if por_active {
-			match node.id_key {
-				ExactId(k) => {
-					s = match $sleep_info.get(k) {
-						Ok(info) => info.sleep
-						Err(_) => node.sleep
-					}
-					$sleep_info = $sleep_info.insert(k, { id: node.id, sleep: s, expanded: Bool.True })
-					s
-				}
-				FpId(_) => node.sleep
-			}
-		} else {
-			[]
-		}
-		if collect {
-			$activity = { ..$activity, expanded: $activity.expanded + 1 }
-		}
-		var $moved = Bool.False
-		var $out = []
-		var $liveness_out = []
-		var $wf_enabled = bs_empty(wf_words)
-		var $sf_enabled = bs_empty(sf_words)
-		var $cur_sleep = node_sleep
-		var $slept_events = []
+		prepared = prepare_node($batch, node, collect, por_active, wf_words, sf_words)
+		$batch = prepared.batch
+		var $nacc = prepared.nacc
 		enabled = (machine.enabled)(node.state)
 		if collect {
-			# A display name identifies an event in the matrix. Count it once
-			# per source state even when several parameterized events share it.
-			var $names = Set.empty()
-			for event in enabled {
-				name = show_event(event)
-				if !$names.contains(name) {
-					$activity = record_enabled($activity, name)
-					$names = $names.insert(name)
-				}
-			}
+			$batch = record_enabled_activity($batch, enabled, show_event)
 		}
 		for event in enabled {
-			if por_active and list_contains($cur_sleep, event) {
-				$slept_events = $slept_events.append(event)
+			if por_active and list_contains($nacc.cur_sleep, event) {
+				$nacc = { ..$nacc, slept_events: $nacc.slept_events.append(event) }
 			} else {
 				after = (machine.step)(node.state, event)
-				$steps = $steps + 1
-				(after_id, exact_after) = make_dedup_id(key, options.dedup, after)
-				if !$moved and !dedup_id_eq(after_id, node.id_key) {
-					$moved = Bool.True
-				}
-				new = !dedup_contains($seen, after_id)
-				if collect {
-					if dedup_id_eq(after_id, node.id_key) {
-						$self_loops = $self_loops + 1
-					} else if !new {
-						$revisited = $revisited + 1
+				match process_transition($batch, $nacc, options, rules, node, event, after, count, collect, show_state, show_event, search.level, every, track_reachable, track_liveness, por_active, indep_fn) {
+					Continue(updated) => {
+						$batch = updated.batch
+						$nacc = updated.nacc
 					}
-					$activity = record_transition($activity, node, after, after_id, new, dedup_len($seen), show_state, show_event(event), search.level + 1)
-				}
-				look = new or every
-				step = { before: node.state, event, after }
-				state_broken = if (look) first_broken(rules.always, after) else Fine
-				either_broken = match state_broken {
-					Fine => first_broken(rules.step_always, step)
-					Broken(rule) => Broken(rule)
-				}
-				match either_broken {
-					Broken(rule) => {
-						blamed = match options.blame {
-							FirstRule => [rule]
-							EveryRule => every_broken(rules.always, after).concat(every_broken(rules.step_always, step))
-						}
-						return {
-							activity: $activity,
-							revisited: $revisited,
-							self_loops: $self_loops,
-							deadlocks: $deadlocks,
-							next_count: $next.len() + (
-								if new {
-									1
-								} else {
-									0
-								}
-							),
-							result: Done({
-								verdict: Violated({ rule, trace: node.trace.append(event) }),
-								states: if (new) dedup_len($seen) + 1 else dedup_len($seen),
-								depth: search.level + 1,
-								steps: $steps,
-								blamed,
-								reached: witnesses($found, count),
-								unreached: waiting($state_goals, $step_goals),
-								bounded_reason: None,
-							}),
-						}
-					}
-					Fine => {}
-				}
-				state_hits = if look {
-					(
-						if collect {
-							rules.goals
-						} else {
-							$state_goals
-						}
-					).keep_if(|wanted| (wanted.test)(after))
-				} else {
-					[]
-				}
-				step_hits = (
-					if collect {
-						rules.step_goals
-					} else {
-						$step_goals
-					}
-				).keep_if(|wanted| (wanted.test)(step))
-				if collect {
-					hits = state_hits.map(|met| (met.id, met.name)).concat(step_hits.map(|met| (met.id, met.name)))
-					$activity = record_goal_hits($activity, show_event(event), hits)
-				}
-				if !state_hits.is_empty() {
-					hit_ids = state_hits.map(|met| met.id)
-					trace = node.trace.append(event)
-					$found = $found.concat($state_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
-					$state_goals = $state_goals.drop_if(|met| hit_ids.contains(met.id))
-				}
-				if !step_hits.is_empty() {
-					hit_ids = step_hits.map(|met| met.id)
-					trace = node.trace.append(event)
-					$found = $found.concat($step_goals.keep_if(|met| hit_ids.contains(met.id)).map(|met| { id: met.id, rule: met.name, trace }))
-					$step_goals = $step_goals.drop_if(|met| hit_ids.contains(met.id))
-				}
-				if tracking {
-					to_id = if new {
-						next_id = dedup_len($seen)
-						$index = index_insert($index, after_id, next_id)
-						if track_reachable {
-							$graph = $graph.append({ trace: node.trace.append(event), next: [], stepped: Bool.False, meets: rules.reachable.map(|wanted| (wanted.test)(after)) })
-						}
-						if track_liveness {
-							$liveness = $liveness.append(make_liveness_node(node.trace.append(event), rules.liveness, after))
-						}
-						next_id
-					} else {
-						match index_get($index, after_id) {
-							Ok(existing) => existing
-							Err(_) => 0
-						}
-					}
-					if track_reachable {
-						$out = $out.append(to_id)
-					}
-					if track_liveness {
-						edge_wf = bs_from_tests(rules.weakly_fair, event)
-						edge_sf = bs_from_tests(rules.strongly_fair, event)
-						$wf_enabled = bs_or($wf_enabled, edge_wf)
-						$sf_enabled = bs_or($sf_enabled, edge_sf)
-						$liveness_out = $liveness_out.append({ event, to: to_id, wf_taken: edge_wf, sf_taken: edge_sf })
-					}
-				}
-				if por_active {
-					child_sleep = $cur_sleep.keep_if(|slept| indep_fn(slept, event))
-					$cur_sleep = $cur_sleep.append(event)
-					match exact_after {
-						Ok(ak) => {
-							if new {
-								id = dedup_len($seen)
-								$seen = dedup_insert($seen, after_id)
-								$sleep_info = $sleep_info.insert(ak, { id, sleep: child_sleep, expanded: Bool.False })
-								$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: child_sleep })
-								$deepest = search.level + 1
-							} else {
-								match $sleep_info.get(ak) {
-									Ok(info) => {
-										inter = info.sleep.keep_if(|e| list_contains(child_sleep, e))
-										if inter.len() < info.sleep.len() {
-											$sleep_info = $sleep_info.insert(ak, { id: info.id, sleep: inter, expanded: Bool.False })
-											if info.expanded {
-												$next = $next.append({ state: after, id_key: after_id, id: info.id, trace: node.trace.append(event), sleep: inter })
-											}
-										}
-									}
-									Err(_) => {}
-								}
-							}
-						}
-						Err(_) => {}
-					}
-				} else if new {
-					id = dedup_len($seen)
-					$seen = dedup_insert($seen, after_id)
-					$next = $next.append({ state: after, id_key: after_id, id, trace: node.trace.append(event), sleep: [] })
-					$deepest = search.level + 1
+					DoneAdvance(done) => return done
 				}
 			}
 		}
-		if por_active and !$moved and (rests or (collect and $activity.small)) {
-			for slept_ev in $slept_events {
-				if !$moved {
+		if por_active and !$nacc.moved and (rests or (collect and $batch.activity.small)) {
+			for slept_ev in $nacc.slept_events {
+				if !$nacc.moved {
 					after = (machine.step)(node.state, slept_ev)
-					(after_id, _) = make_dedup_id(key, options.dedup, after)
+					(after_id, _) = make_dedup_id(options.key, options.dedup, after)
 					if !dedup_id_eq(after_id, node.id_key) {
-						$moved = Bool.True
+						$nacc = { ..$nacc, moved: Bool.True }
 					}
 				}
 			}
 		}
-		if tracking {
-			at = match index_get($index, node.id_key) {
-				Ok(existing) => existing
-				Err(_) => 0
+		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, collect)
+		match check_node_rest($batch, $nacc, rules, options, node, count) {
+			ContinueRest(updated) => {
+				$batch = updated
 			}
-			if track_reachable {
-				match $graph.get(at) {
-					Ok(stepped_from) => {
-						$graph = $graph.set(at, { ..stepped_from, next: $out, stepped: Bool.True }) ?? $graph
-					}
-					Err(_) => {}
-				}
-			}
-			if track_liveness {
-				match $liveness.get(at) {
-					Ok(stepped_from) => {
-						$liveness = $liveness.set(at, { ..stepped_from, edges: $liveness_out, stepped: Bool.True, wf_enabled: $wf_enabled, sf_enabled: $sf_enabled }) ?? $liveness
-					}
-					Err(_) => {}
-				}
-			}
-		}
-		if collect and !$moved and $activity.small {
-			$activity = { ..$activity, resting: $activity.resting.insert(node.id) }
-		}
-		if rests and !$moved {
-			match first_broken(rules.rest, node.state) {
-				Broken(rule) => {
-					$deadlocks = $deadlocks + 1
-					blamed = match options.blame {
-						FirstRule => [rule]
-						EveryRule => every_broken(rules.rest, node.state)
-					}
-					return {
-						activity: $activity,
-						revisited: $revisited,
-						self_loops: $self_loops,
-						deadlocks: $deadlocks,
-						next_count: $next.len(),
-						result: Done({
-							verdict: Deadlock({ rule, trace: node.trace }),
-							states: dedup_len($seen),
-							depth: $deepest,
-							steps: $steps,
-							blamed,
-							reached: witnesses($found, count),
-							unreached: waiting($state_goals, $step_goals),
-							bounded_reason: None,
-						}),
-					}
-				}
-				Fine => {}
-			}
+			DoneRest(done) => return done
 		}
 	}
-	{
-		activity: $activity,
-		revisited: $revisited,
-		self_loops: $self_loops,
-		deadlocks: $deadlocks,
-		next_count: $next.len(),
-		result: More({
-			rules,
-			index: $index,
-			graph: $graph,
-			liveness: $liveness,
-			found: $found,
-			state_goals: $state_goals,
-			step_goals: $step_goals,
-			seen: $seen,
-			sleep_info: $sleep_info,
-			frontier: $next,
-			level: search.level + 1,
-			deepest: $deepest,
-			steps: $steps,
-			budget_stopped: $budget_stopped,
-		}),
+	finish_advance($batch, rules, search.level + 1)
+}
+
+## Effectful BFS frontier step for suite exploration: writes tag-28 `"MSNP"`
+## crash snapshots into shared memory immediately before user callbacks run.
+advance_search_report! : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key), Activity(key), (state -> Str), (event -> Str) => Advance(state, event, key)
+	where [key.is_eq : key, key -> Bool, key.to_hash : key, Hasher -> Hasher, event.is_eq : event, event -> Bool]
+advance_search_report! = |machine, options, search, activity, show_state, show_event| {
+	rules = search.rules
+	count = machine.rules.len()
+	every = options.verify == EveryStep or is_fingerprint128(options.dedup)
+	track_reachable = !rules.reachable.is_empty()
+	track_liveness = !rules.liveness.is_empty()
+	tracking = track_reachable or track_liveness
+	wf_words = bs_word_count(rules.weakly_fair.len())
+	sf_words = bs_word_count(rules.strongly_fair.len())
+	rests = !rules.rest.is_empty()
+	(por_active, indep_fn) = match resolve_por(options, rules) {
+		Active(fn) => (Bool.True, fn)
+		_ => (Bool.False, |_, _| Bool.False)
 	}
+	var $batch = init_batch_acc(search, activity)
+	for node in search.frontier {
+		if dedup_len($batch.seen) >= options.max_states {
+			$batch = { ..$batch, budget_stopped: Bool.True }
+			break
+		}
+		prepared = prepare_node($batch, node, Bool.True, por_active, wf_words, sf_words)
+		$batch = prepared.batch
+		var $nacc = prepared.nacc
+		state_str = show_state(node.state)
+		trace_str = join_trace_lines(node.trace, show_event, msnp_trace_cap)
+		depth = node.trace.len()
+		emit_msnp!(1, depth, state_str, "", trace_str)
+		enabled = (machine.enabled)(node.state)
+		$batch = record_enabled_activity($batch, enabled, show_event)
+		for event in enabled {
+			if por_active and list_contains($nacc.cur_sleep, event) {
+				$nacc = { ..$nacc, slept_events: $nacc.slept_events.append(event) }
+			} else {
+				ev_str = show_event(event)
+				emit_msnp!(2, depth, state_str, ev_str, trace_str)
+				after = (machine.step)(node.state, event)
+				emit_msnp!(3, depth, show_state(after), ev_str, trace_str)
+				match process_transition($batch, $nacc, options, rules, node, event, after, count, Bool.True, show_state, show_event, search.level, every, track_reachable, track_liveness, por_active, indep_fn) {
+					Continue(updated) => {
+						$batch = updated.batch
+						$nacc = updated.nacc
+					}
+					DoneAdvance(done) => return done
+				}
+			}
+		}
+		if por_active and !$nacc.moved and (rests or $batch.activity.small) {
+			for slept_ev in $nacc.slept_events {
+				if !$nacc.moved {
+					emit_msnp!(2, depth, state_str, show_event(slept_ev), trace_str)
+					after = (machine.step)(node.state, slept_ev)
+					(after_id, _) = make_dedup_id(options.key, options.dedup, after)
+					if !dedup_id_eq(after_id, node.id_key) {
+						$nacc = { ..$nacc, moved: Bool.True }
+					}
+				}
+			}
+		}
+		$batch = finalize_node($batch, $nacc, node, tracking, track_reachable, track_liveness, Bool.True)
+		if rests and !$nacc.moved {
+			emit_msnp!(3, depth, state_str, "", trace_str)
+		}
+		match check_node_rest($batch, $nacc, rules, options, node, count) {
+			ContinueRest(updated) => {
+				$batch = updated
+			}
+			DoneRest(done) => return done
+		}
+	}
+	finish_advance($batch, rules, search.level + 1)
 }
 
 finish_search : Model.Machine(state, event), Model.Options(state, event, key), SearchState(state, event, key) -> Model.Report(event)
@@ -1494,6 +2114,7 @@ explore_report! = |config| {
 	rules = sorted(machine.rules)
 	emit_search_notes!(options, rules)
 	init_activity = empty_activity(options.dedup)
+	emit_msnp!(0, 0, (config.show_state)(machine.init), "", "")
 	var $search = match seed_search(machine, options) {
 		Ok(search) => search
 		Err(report) => {
@@ -1515,7 +2136,7 @@ explore_report! = |config| {
 	while $search.level < options.depth and !$search.frontier.is_empty() and !$search.budget_stopped and dedup_len($search.seen) < options.max_states {
 		level = $search.level
 		count = $search.frontier.len()
-		advanced = advance_search(machine, options, $search, $activity, Bool.True, config.show_state, config.show_event)
+		advanced = advance_search_report!(machine, options, $search, $activity, config.show_state, config.show_event)
 		$activity = advanced.activity
 		frontier_row!(level, count, advanced.revisited, advanced.self_loops, advanced.deadlocks)
 		match advanced.result {
@@ -1608,6 +2229,33 @@ Failure(event) : [NoFailure, Failure({ rule : Str, trace : List(event), stem_len
 
 RuleRole : [Check, Goal, Assumption]
 
+rule_meta : Model.Rule(state, event, truth) -> (Str, Str, RuleRole)
+rule_meta = |rule| match rule {
+	Always(label, _) => ("always", label, Check)
+	StepAlways(label, _) => ("step_always", label, Check)
+	AtRest(label, _) => ("at_rest", label, Check)
+	AlwaysReachable(label, _) => ("always_reachable", label, Check)
+	Eventually(label, _) => ("eventually", label, Check)
+	LeadsTo(label, _, _) => ("leads_to", label, Check)
+	WeaklyFair(label, _) => ("weakly_fair", label, Assumption)
+	StronglyFair(label, _) => ("strongly_fair", label, Assumption)
+	Sometimes(label, _) => ("sometimes", label, Goal)
+	StepSometimes(label, _) => ("step_sometimes", label, Goal)
+}
+
+emit_rule_row! : Str, Str, Str, Str, Bool, Str => {}
+emit_rule_row! = |name, kind, verdict, hit_count, blamed, trace_id| Telemetry.row!(
+	3,
+	[
+		("name", Telemetry.string(name)),
+		("rule_kind", Telemetry.string(kind)),
+		("verdict", Telemetry.string(verdict)),
+		("hit_count", hit_count),
+		("blamed", Telemetry.boolean(blamed)),
+		("shortest_trace_id", trace_id),
+	],
+)
+
 report_rules! : Model.ExploreTarget(state, event, key), Model.Report(event), Failure(event), Str, Dict(U64, U64) => {}
 report_rules! = |config, report, failure, result, goal_hits| {
 	match failure {
@@ -1622,18 +2270,7 @@ report_rules! = |config, report, failure, result, goal_hits| {
 	var $rule_index = 0
 	var $trace_index = 2.U64
 	for rule in config.machine.rules {
-		(kind, name, role) = match rule {
-			Always(label, _) => ("always", label, Check)
-			StepAlways(label, _) => ("step_always", label, Check)
-			AtRest(label, _) => ("at_rest", label, Check)
-			AlwaysReachable(label, _) => ("always_reachable", label, Check)
-			Eventually(label, _) => ("eventually", label, Check)
-			LeadsTo(label, _, _) => ("leads_to", label, Check)
-			WeaklyFair(label, _) => ("weakly_fair", label, Assumption)
-			StronglyFair(label, _) => ("strongly_fair", label, Assumption)
-			Sometimes(label, _) => ("sometimes", label, Goal)
-			StepSometimes(label, _) => ("step_sometimes", label, Goal)
-		}
+		(kind, name, role) = rule_meta(rule)
 		blamed = report.blamed.contains(name)
 		(primary, failed) = match failure {
 			Failure(issue) => (issue.rule == name, Bool.True)
@@ -1671,17 +2308,7 @@ report_rules! = |config, report, failure, result, goal_hits| {
 				("held", "null", "null")
 			}
 		}
-		Telemetry.row!(
-			3,
-			[
-				("name", Telemetry.string(name)),
-				("rule_kind", Telemetry.string(kind)),
-				("verdict", Telemetry.string(verdict)),
-				("hit_count", hit_count),
-				("blamed", Telemetry.boolean(blamed)),
-				("shortest_trace_id", trace_id),
-			],
-		)
+		emit_rule_row!(name, kind, verdict, hit_count, blamed, trace_id)
 		$rule_index = $rule_index + 1
 	}
 }
@@ -1761,6 +2388,24 @@ report_trace! = |config, trace_id, rule, purpose, trace, triggered, stem_len, is
 	}
 }
 
+emit_trace_step_row! : U64, Str, Str, U64, Str, Str, List(Field), Str, List(Field), List(Str), List(Str), List(Str) => {}
+emit_trace_step_row! = |trace_id, purpose, rule, index, event, before_sum, before_fields, after_sum, after_fields, enabled, disabled, triggered| Telemetry.row!(
+	5,
+	[
+		("trace_id", trace_id.to_str()),
+		("trace_purpose", Telemetry.string(purpose)),
+		("rule_name", Telemetry.string(rule)),
+		("step_idx", index.to_str()),
+		("event_name", event),
+		("state_before_json", state_json(before_sum, before_fields)),
+		("state_after_json", state_json(after_sum, after_fields)),
+		("diff_json", state_diff(before_fields, after_fields)),
+		("enabled_events_json", json_words(enabled)),
+		("disabled_events_json", json_words(disabled)),
+		("rules_triggered_json", json_words(triggered)),
+	],
+)
+
 trace_row! : Model.ExploreTarget(state, event, key), U64, Str, Str, U64, Str, state, state, List(Str) => {}
 trace_row! = |config, trace_id, rule, purpose, index, event, before, after, triggered| {
 	before_fields = (config.state_fields)(before)
@@ -1772,21 +2417,19 @@ trace_row! = |config, trace_id, rule, purpose, index, event, before, after, trig
 		(config.machine.enabled)(before).map(config.show_event)
 	}
 	disabled = config.events.map(config.show_event).drop_if(|name| enabled.contains(name))
-	Telemetry.row!(
-		5,
-		[
-			("trace_id", trace_id.to_str()),
-			("trace_purpose", Telemetry.string(purpose)),
-			("rule_name", Telemetry.string(rule)),
-			("step_idx", index.to_str()),
-			("event_name", event),
-			("state_before_json", state_json((config.show_state)(before), before_fields)),
-			("state_after_json", state_json((config.show_state)(after), after_fields)),
-			("diff_json", state_diff(before_fields, after_fields)),
-			("enabled_events_json", json_words(enabled)),
-			("disabled_events_json", json_words(disabled)),
-			("rules_triggered_json", json_words(triggered)),
-		],
+	emit_trace_step_row!(
+		trace_id,
+		purpose,
+		rule,
+		index,
+		event,
+		(config.show_state)(before),
+		before_fields,
+		(config.show_state)(after),
+		after_fields,
+		enabled,
+		disabled,
+		triggered,
 	)
 }
 
@@ -1905,15 +2548,17 @@ reachable_ids = |start, edges| {
 	$visited
 }
 
-step_report : Model.Machine(state, event), state -> { verdict : Model.StepVerdict(event), steps : U64 }
+step_report : Model.Machine(state, event), state -> { verdict : Model.StepVerdict(event), steps : U64, outside_index : U64, after : [None, Some(state)] }
 	where [state.is_eq : state, state -> Bool]
 step_report = |machine, state| {
 	rules = sorted(machine.rules)
-	match first_broken(rules.always, state) {
-		Broken(rule) => {
+	match first_broken_indexed(rules.always, state) {
+		Broken({ index, rule }) => {
 			return {
 				verdict: Outside({ rule: rule }),
 				steps: 0,
+				outside_index: index,
+				after: None,
 			}
 		}
 		Fine => {}
@@ -1932,7 +2577,7 @@ step_report = |machine, state| {
 		}
 		match either_broken {
 			Broken(rule) => {
-				return { verdict: Broken({ rule, event }), steps: $steps }
+				return { verdict: Broken({ rule, event }), steps: $steps, outside_index: 0, after: Some(next) }
 			}
 			Fine => {}
 		}
@@ -1947,12 +2592,26 @@ step_report = |machine, state| {
 				return {
 					verdict: Stuck({ rule: rule }),
 					steps: $steps,
+					outside_index: 0,
+					after: None,
 				}
 			}
 			Fine => {}
 		}
 	}
-	{ verdict: Preserved({ events: $steps, reached: $reached }), steps: $steps }
+	{ verdict: Preserved({ events: $steps, reached: $reached }), steps: $steps, outside_index: 0, after: None }
+}
+
+first_broken_indexed : List(Held(subject)), subject -> [Fine, Broken({ index : U64, rule : Str })]
+first_broken_indexed = |rules, subject| {
+	var $idx = 0
+	for rule in rules {
+		if !(rule.test)(subject) {
+			return Broken({ index: $idx, rule: rule.name })
+		}
+		$idx = $idx + 1
+	}
+	Fine
 }
 
 ## Pack the mode and path length into the hosted event tag. An empty payload
@@ -3320,4 +3979,599 @@ expect {
 		AutoDisabled(reasons) => reasons.len() == 2
 		_ => Bool.False
 	}
+}
+
+# -- Mutant target name validation -------------------------------------------
+
+validate_mutant_names : List(Model.Mutant(state, event)) -> {}
+validate_mutant_names = |mutants| {
+	var $seen = Set.empty()
+	for mutant in mutants {
+		if mutant.name.is_empty() or mutant.name == "baseline" {
+			crash "Model.mutants_target: mutant names must be non-empty and cannot be \"baseline\""
+		}
+		if $seen.contains(mutant.name) {
+			crash "Model.mutants_target: duplicate mutant name \"${mutant.name}\""
+		}
+		$seen = $seen.insert(mutant.name)
+	}
+}
+
+# -- Crash snapshot encoding (`MSNP`, telemetry tag 28) -----------------------
+
+msnp_state_cap : U64
+msnp_state_cap = 8192
+
+msnp_event_cap : U64
+msnp_event_cap = 1024
+
+msnp_trace_cap : U64
+msnp_trace_cap = 53248
+
+cap_utf8_bytes : Str, U64 -> List(U8)
+cap_utf8_bytes = |text, limit| {
+	bytes = text.to_utf8()
+	if bytes.len() <= limit {
+		return bytes
+	}
+	if limit == 0 {
+		return []
+	}
+	var $end = limit
+	if (bytes.get($end) ?? 0).bitwise_and(0xC0) == 0x80 {
+		while $end > 0 {
+			$end = $end - 1
+			if (bytes.get($end) ?? 0).bitwise_and(0xC0) != 0x80 {
+				break
+			}
+		}
+	}
+	bytes.take_first($end)
+}
+
+write_le_u32 : U64 -> List(U8)
+write_le_u32 = |value| {
+	n = U64.min(value, 4_294_967_295).to_u32_wrap()
+	[
+		n.bitwise_and(0xFF).to_u8_wrap(),
+		n.shr_wrap(8).bitwise_and(0xFF).to_u8_wrap(),
+		n.shr_wrap(16).bitwise_and(0xFF).to_u8_wrap(),
+		n.shr_wrap(24).bitwise_and(0xFF).to_u8_wrap(),
+	]
+}
+
+append_trace_line : Str, Str, U64 -> Str
+append_trace_line = |existing, next_event, cap| {
+	if Str.count_utf8_bytes(existing) >= cap {
+		return existing
+	}
+	if existing.is_empty() {
+		next_event
+	} else {
+		"${existing}\n${next_event}"
+	}
+}
+
+join_trace_lines : List(event), (event -> Str), U64 -> Str
+join_trace_lines = |trace, show_event, cap| {
+	var $out = ""
+	for ev in trace {
+		$out = append_trace_line($out, show_event(ev), cap)
+		if Str.count_utf8_bytes($out) >= cap {
+			break
+		}
+	}
+	$out
+}
+
+msnp_bytes : U8, U64, Str, Str, Str -> List(U8)
+msnp_bytes = |phase, depth, state_text, event_text, trace_text| {
+	state_slice = cap_utf8_bytes(state_text, msnp_state_cap)
+	event_slice = cap_utf8_bytes(event_text, msnp_event_cap)
+	trace_slice = cap_utf8_bytes(trace_text, msnp_trace_cap)
+	[77, 83, 78, 80, phase]
+		.concat(write_le_u32(depth))
+		.concat(write_le_u32(state_slice.len()))
+		.concat(write_le_u32(event_slice.len()))
+		.concat(write_le_u32(trace_slice.len()))
+		.concat(state_slice)
+		.concat(event_slice)
+		.concat(trace_slice)
+}
+
+emit_msnp! : U8, U64, Str, Str, Str => {}
+emit_msnp! = |phase, depth, state_text, event_text, trace_text| {
+	Telemetry.emit!(28, msnp_bytes(phase, depth, state_text, event_text, trace_text))
+}
+
+## Execute `walk_target` either on the allocation-free hot loop (`diagnostic == Bool.False`)
+## or emitting tag-28 `"MSNP"` (`phase = 4`) pre-step snapshots (`diagnostic == Bool.True`).
+walk_run_with_diagnostic! : Model.Machine(state, event), List(U8), Bool => Model.Run(state, event)
+	where [state.is_eq : state, state -> Bool]
+walk_run_with_diagnostic! = |machine, bytes, diagnostic| {
+	if !diagnostic {
+		return Model.walk(machine, bytes)
+	}
+	rules = sorted(machine.rules)
+	var $state = machine.init
+	var $trace = []
+	var $trace_str = ""
+	emit_msnp!(4, 0, Str.inspect($state), "", $trace_str)
+	var $reached = reached(rules.goals, $state, [])
+	match first_broken(rules.always, $state) {
+		Broken(rule) => {
+			return { trace: $trace, state: $state, reached: $reached, verdict: Violated({ rule: rule }) }
+		}
+		Fine => {}
+	}
+	for byte in bytes {
+		state_str = Str.inspect($state)
+		depth = $trace.len()
+		emit_msnp!(4, depth, state_str, "", $trace_str)
+		options = (machine.enabled)($state)
+		count = options.len()
+		if count == 0 {
+			break
+		}
+		event = match options.get(byte.to_u64() % count) {
+			Ok(ev) => ev
+			Err(_) => {
+				break
+			}
+		}
+		ev_str = Str.inspect(event)
+		emit_msnp!(4, depth, state_str, ev_str, $trace_str)
+		after = (machine.step)($state, event)
+		step = { before: $state, event, after }
+		emit_msnp!(4, depth, Str.inspect(after), ev_str, $trace_str)
+		$state = after
+		$trace = $trace.append(event)
+		$trace_str = append_trace_line($trace_str, ev_str, msnp_trace_cap)
+		either_broken = match first_broken(rules.always, $state) {
+			Fine => first_broken(rules.step_always, step)
+			Broken(rule) => Broken(rule)
+		}
+		match either_broken {
+			Broken(rule) => {
+				return { trace: $trace, state: $state, reached: $reached, verdict: Violated({ rule: rule }) }
+			}
+			Fine => {}
+		}
+		$reached = reached(rules.step_goals, step, reached(rules.goals, $state, $reached))
+	}
+	if !rules.rest.is_empty() {
+		state_str = Str.inspect($state)
+		depth = $trace.len()
+		emit_msnp!(4, depth, state_str, "", $trace_str)
+		options = (machine.enabled)($state)
+		var $moved = Bool.False
+		for ev in options {
+			ev_str = Str.inspect(ev)
+			emit_msnp!(4, depth, state_str, ev_str, $trace_str)
+			if (machine.step)($state, ev) != $state {
+				$moved = Bool.True
+				break
+			}
+		}
+		if !$moved {
+			emit_msnp!(4, depth, state_str, "", $trace_str)
+			match first_broken(rules.rest, $state) {
+				Broken(rule) => {
+					return { trace: $trace, state: $state, reached: $reached, verdict: Deadlock({ rule: rule }) }
+				}
+				Fine => {}
+			}
+		}
+	}
+	{ trace: $trace, state: $state, reached: $reached, verdict: Completed }
+}
+
+# -- Symbolic target orchestration & telemetry -------------------------------
+
+lower_machine : Model.SymbolicMachine(state, event) -> SymbolicModel.Machine(state, event)
+lower_machine = |machine| {
+	vars: machine.vars,
+	init: machine.init,
+	same: machine.same,
+	choose: machine.choose,
+	share: machine.share,
+	actions: machine.actions,
+	rules: Model.sort_rules(machine.rules),
+}
+
+run_prove_inductive_target! : Model.ProveInductiveTarget(state, event) => U8
+run_prove_inductive_target! = |config| {
+	lowered = lower_machine(config.machine)
+	match SymbolicModel.prove_inductive_with_metrics(lowered, config.budget) {
+		Err(problem) => report_symbolic_problem!(config, "symbolic_inductive", "null", "null", lowered.actions.len(), problem)
+		Ok(res) => {
+			(cx_rule, cx_states, cx_trace) = match res.counterexample {
+				Counterexample(cx) => (cx.rule, cx.states, cx.trace)
+				NoCounterexample => ("", [], [])
+			}
+			(verdict, status, extent, bounded_reason, max_depth, actions_checked, rule_verdict, blamed_rule) = match res.verdict {
+				Proved(r) => ("Proved", 0, Telemetry.string("Proved"), "null", "1", r.actions_checked, "held", None)
+				BaseViolated(v) => ("BaseViolated", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				BaseCrashes(v) => ("BaseCrashes", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				BaseDeadlock(v) => ("BaseDeadlock", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				NotInductive(v) => ("NotInductive", 1, "null", "null", "1", lowered.actions.len(), "unchecked", Some(v.rule))
+				StepCrashes(v) => (
+					"StepCrashes",
+					2,
+					"null",
+					"null",
+					"1",
+					lowered.actions.len(),
+					"unchecked",
+					match v.origin {
+						Rule(name) => Some(name)
+						Guard | Step => None
+					},
+				)
+				Stuck(v) => ("Stuck", 2, "null", "null", "0", lowered.actions.len(), "unchecked", Some(v.rule))
+				WeakProgressWitness(_) => ("WeakProgressWitness", 1, "null", "null", "0", lowered.actions.len(), "unchecked", None)
+				GaveUp(_) => ("GaveUp", 1, "null", Telemetry.string("budget"), "null", lowered.actions.len(), "unchecked", None)
+			}
+			report_symbolic_run!({
+				mode: "symbolic_inductive",
+				verdict,
+				status,
+				extent,
+				bounded_reason,
+				depth_limit: "null",
+				max_depth_reached: max_depth,
+				k_bound: "1",
+				actions_checked,
+				paired_target_name: config.paired_target_name,
+				rule_verdict,
+				blamed_rule,
+				cx_rule,
+				cx_states,
+				cx_trace,
+				rules: config.machine.rules,
+				claims: res.claims,
+				same: config.machine.same,
+				show_state: config.show_state,
+				show_event: config.show_event,
+				state_fields: config.state_fields,
+			})
+		}
+	}
+}
+
+run_bmc_target! : Model.BmcTarget(state, event) => U8
+run_bmc_target! = |config| {
+	lowered = lower_machine(config.machine)
+	depth_limit = Telemetry.unsigned(config.depth)
+	match SymbolicModel.bmc_with_metrics(lowered, config.depth, config.budget) {
+		Err(problem) => report_symbolic_problem!(config, "symbolic_bmc", depth_limit, "null", lowered.actions.len(), problem)
+		Ok(res) => {
+			(verdict, status, extent, bounded_reason, max_depth, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
+				Holds(r) => ("Holds", 4, Telemetry.string("Bounded"), Telemetry.string("max_steps"), r.depth.to_str(), "bounded", None, "", [], [])
+				Violated(v) => ("Violated", 2, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Deadlock(v) => ("Deadlock", 2, "null", "null", v.depth.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Crashes(v) => ("Crashes", 2, "null", "null", v.depth.to_str(), "unchecked", None, "crash", v.states, v.trace)
+				WeakProgressWitness(v) => ("WeakProgressWitness", 1, "null", "null", v.depth.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
+				GaveUp(v) => ("GaveUp", 1, "null", Telemetry.string("budget"), v.depth.to_str(), "unchecked", None, "", [], [])
+			}
+			report_symbolic_run!({
+				mode: "symbolic_bmc",
+				verdict,
+				status,
+				extent,
+				bounded_reason,
+				depth_limit,
+				max_depth_reached: max_depth,
+				k_bound: "null",
+				actions_checked: lowered.actions.len(),
+				paired_target_name: config.paired_target_name,
+				rule_verdict,
+				blamed_rule,
+				cx_rule,
+				cx_states,
+				cx_trace,
+				rules: config.machine.rules,
+				claims: res.claims,
+				same: config.machine.same,
+				show_state: config.show_state,
+				show_event: config.show_event,
+				state_fields: config.state_fields,
+			})
+		}
+	}
+}
+
+run_prove_k_inductive_target! : Model.ProveKInductiveTarget(state, event) => U8
+run_prove_k_inductive_target! = |config| {
+	lowered = lower_machine(config.machine)
+	depth_limit = Telemetry.unsigned(config.max_k)
+	match SymbolicModel.prove_k_inductive_with_metrics(lowered, config.max_k, config.budget) {
+		Err(problem) => report_symbolic_problem!(config, "symbolic_k_inductive", depth_limit, depth_limit, lowered.actions.len(), problem)
+		Ok(res) => {
+			(verdict, status, extent, bounded_reason, max_depth, k_bound, rule_verdict, blamed_rule, cx_rule, cx_states, cx_trace) = match res.verdict {
+				Proved(r) => ("Proved", 0, Telemetry.string("Proved"), "null", r.k.to_str(), r.k.to_str(), "held", None, "", [], [])
+				Violated(v) => ("Violated", 2, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Deadlock(v) => ("Deadlock", 2, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				Crashes(v) => ("Crashes", 2, "null", "null", v.depth.to_str(), (v.depth + 1).to_str(), "unchecked", None, "crash", v.states, v.trace)
+				NotInductive(v) => ("NotInductive", 1, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				InductiveCrashes(v) => ("InductiveCrashes", 2, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "crash", v.states, v.trace)
+				Stuck(v) => ("Stuck", 2, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", Some(v.rule), v.rule, v.states, v.trace)
+				WeakProgressWitness(v) => ("WeakProgressWitness", 1, "null", "null", v.k.to_str(), v.k.to_str(), "unchecked", None, "progress_witness", v.states, v.trace)
+				GaveUp(v) => ("GaveUp", 1, "null", Telemetry.string("budget"), v.k.to_str(), v.k.to_str(), "unchecked", None, "", [], [])
+			}
+			report_symbolic_run!({
+				mode: "symbolic_k_inductive",
+				verdict,
+				status,
+				extent,
+				bounded_reason,
+				depth_limit,
+				max_depth_reached: max_depth,
+				k_bound,
+				actions_checked: lowered.actions.len(),
+				paired_target_name: config.paired_target_name,
+				rule_verdict,
+				blamed_rule,
+				cx_rule,
+				cx_states,
+				cx_trace,
+				rules: config.machine.rules,
+				claims: res.claims,
+				same: config.machine.same,
+				show_state: config.show_state,
+				show_event: config.show_event,
+				state_fields: config.state_fields,
+			})
+		}
+	}
+}
+
+report_symbolic_problem! : { name : Str, machine : Model.SymbolicMachine(state, event), show_state : state -> Str, show_event : event -> Str, state_fields : state -> List(Field), budget : U64, paired_target_name : Str, .. }, Str, Str, Str, U64, SymbolicModel.Problem => U8
+report_symbolic_problem! = |config, mode, depth_limit, k_bound, actions_checked, problem| {
+	Telemetry.row!(11, [("claim_index", "0")])
+	Telemetry.row!(
+		7,
+		[
+			("claim_index", "0"),
+			("name", Telemetry.string("validate_machine")),
+			("query_kind", Telemetry.string(mode)),
+			("verdict", Telemetry.string("Problem")),
+			("conflict_budget", Telemetry.unsigned(config.budget)),
+			("error_message", Telemetry.string(Str.inspect(problem))),
+		],
+	)
+	report_symbolic_run!({
+		mode,
+		verdict: "Error",
+		status: 3,
+		extent: "null",
+		bounded_reason: "null",
+		depth_limit,
+		max_depth_reached: "null",
+		k_bound,
+		actions_checked,
+		paired_target_name: config.paired_target_name,
+		rule_verdict: "unchecked",
+		blamed_rule: None,
+		cx_rule: "",
+		cx_states: [],
+		cx_trace: [],
+		rules: config.machine.rules,
+		claims: [],
+		same: config.machine.same,
+		show_state: config.show_state,
+		show_event: config.show_event,
+		state_fields: config.state_fields,
+	})
+}
+
+report_symbolic_run! : {
+	mode : Str,
+	verdict : Str,
+	status : U8,
+	extent : Str,
+	bounded_reason : Str,
+	depth_limit : Str,
+	max_depth_reached : Str,
+	k_bound : Str,
+	actions_checked : U64,
+	paired_target_name : Str,
+	rule_verdict : Str,
+	blamed_rule : [None, Some(Str)],
+	cx_rule : Str,
+	cx_states : List(state),
+	cx_trace : List(event),
+	rules : List(Model.Rule(state, event, Solve.Claim)),
+	claims : List(SymbolicModel.ClaimMetric),
+	same : state, state -> Solve.Claim,
+	show_state : state -> Str,
+	show_event : event -> Str,
+	state_fields : state -> List(Field),
+} => U8
+report_symbolic_run! = |info| {
+	var $claim_idx = 0
+	for claim in info.claims {
+		Telemetry.row!(11, [("claim_index", $claim_idx.to_str())])
+		Telemetry.row!(
+			7,
+			[
+				("claim_index", $claim_idx.to_str()),
+				("name", Telemetry.string(claim.name)),
+				("query_kind", Telemetry.string(claim.query_kind)),
+				("verdict", Telemetry.string(claim.verdict)),
+				("conflict_budget", Telemetry.unsigned(claim.budget)),
+				("input_bits", claim.bits.to_str()),
+				("solver_variables", claim.vars.to_str()),
+				("clauses", claim.clauses.to_str()),
+				("conflicts", claim.effort.conflicts.to_str()),
+				("decisions", claim.effort.decisions.to_str()),
+				("propagations", claim.effort.propagations.to_str()),
+				("restarts", claim.effort.restarts.to_str()),
+			],
+		)
+		$claim_idx = $claim_idx + 1
+	}
+	Telemetry.row!(
+		1,
+		[
+			("mode", Telemetry.string(info.mode)),
+			("verdict", Telemetry.string(info.verdict)),
+			("extent", info.extent),
+			("bounded_reason", info.bounded_reason),
+			("depth_limit", info.depth_limit),
+			("max_depth_reached", info.max_depth_reached),
+			("k_bound", info.k_bound),
+			("actions_checked", info.actions_checked.to_str()),
+			("paired_target_name", Telemetry.string(info.paired_target_name)),
+		],
+	)
+	has_trace = !info.cx_states.is_empty()
+	if has_trace {
+		safe_show = |st| match (info.same)(st, st).eval() {
+			Ok(_) => (info.show_state)(st)
+			Err(_) => "<crashed>"
+		}
+		safe_fields = |st| match (info.same)(st, st).eval() {
+			Ok(_) => (info.state_fields)(st)
+			Err(_) => []
+		}
+		s0 = info.cx_states.get(0) ?? crash "non-empty cx_states"
+		sum0 = safe_show(s0)
+		f0 = safe_fields(s0)
+		triggers0 = if info.cx_trace.is_empty() {
+			[info.cx_rule]
+		} else {
+			[]
+		}
+		emit_trace_step_row!(1, "counterexample", info.cx_rule, 0, "null", sum0, f0, sum0, f0, [], [], triggers0)
+		var $prev_sum = sum0
+		var $prev_fields = f0
+		var $step_idx = 0
+		while $step_idx < info.cx_trace.len() {
+			ev = info.cx_trace.get($step_idx) ?? crash "valid cx_trace index"
+			next_state = info.cx_states.get($step_idx + 1) ?? s0
+			next_sum = safe_show(next_state)
+			next_fields = safe_fields(next_state)
+			hits = if $step_idx + 1 == info.cx_trace.len() {
+				[info.cx_rule]
+			} else {
+				[]
+			}
+			emit_trace_step_row!(1, "counterexample", info.cx_rule, $step_idx + 1, Telemetry.string((info.show_event)(ev)), $prev_sum, $prev_fields, next_sum, next_fields, [], [], hits)
+			$prev_sum = next_sum
+			$prev_fields = next_fields
+			$step_idx = $step_idx + 1
+		}
+	}
+	for rule in info.rules {
+		(kind, name, role) = rule_meta(rule)
+		is_blamed = match info.blamed_rule {
+			Some(target) => target == name
+			None => Bool.False
+		}
+		(verdict, hit_count, trace_id) = match role {
+			Assumption => ("assumption", "null", "null")
+			Goal => ("unchecked", "null", "null")
+			Check => if is_blamed {
+				(
+					"violated",
+					"1",
+					if has_trace {
+						"1"
+					} else {
+						"null"
+					},
+				)
+			} else {
+				(info.rule_verdict, "null", "null")
+			}
+		}
+		emit_rule_row!(name, kind, verdict, hit_count, is_blamed, trace_id)
+	}
+	info.status
+}
+
+# -- Crash-snapshot (`MSNP`) & step_target attribution unit tests ------------
+
+expect cap_utf8_bytes("A€B", 4) == "A€".to_utf8()
+expect cap_utf8_bytes("A€", 3) == "A".to_utf8()
+expect cap_utf8_bytes("A€", 2) == "A".to_utf8()
+expect cap_utf8_bytes("A€", 1) == "A".to_utf8()
+expect cap_utf8_bytes("€A", 2) == []
+
+expect {
+	encoded = msnp_bytes(2, 0x01020304, "st", "ev", "e0\ne1")
+	expected = [
+		77,
+		83,
+		78,
+		80,
+		2,
+		0x04,
+		0x03,
+		0x02,
+		0x01,
+		2,
+		0,
+		0,
+		0,
+		2,
+		0,
+		0,
+		0,
+		5,
+		0,
+		0,
+		0,
+		115,
+		116,
+		101,
+		118,
+		101,
+		48,
+		10,
+		101,
+		49,
+	]
+	encoded == expected
+}
+
+expect {
+	over_state = Str.repeat("x", 9000)
+	over_event = Str.repeat("y", 1500)
+	over_trace = Str.repeat("z", 55000)
+	encoded = msnp_bytes(4, 7, over_state, over_event, over_trace)
+	encoded.len() == 21 + msnp_state_cap + msnp_event_cap + msnp_trace_cap
+}
+
+expect {
+	two_rules : Model.Machine(U64, [Up])
+	two_rules = {
+		init: 0,
+		enabled: |_| [Up],
+		step: |n, _| n + 1,
+		rules: [
+			Model.sometimes("g", |n| n == 1),
+			Model.always("first", |n| n < 10),
+			Model.always("second", |n| n % 2 == 0),
+			Model.at_rest("no stall", |n| n == 0),
+		],
+	}
+	r0 = step_report(two_rules, 11)
+	r1 = step_report(two_rules, 3)
+	r_broken = step_report(two_rules, 8)
+	stall_machine : Model.Machine(U64, [Up])
+	stall_machine = {
+		init: 0,
+		enabled: |_| [],
+		step: |n, _| n,
+		rules: [Model.always("first", |n| n < 10), Model.at_rest("no stall", |n| n == 0)],
+	}
+	r_stuck = step_report(stall_machine, 4)
+	r0.outside_index == 0
+		and r1.outside_index == 1
+		and r_broken.verdict == Broken({ rule: "second", event: Up })
+		and r_broken.after == Some(9)
+		and r_stuck.verdict == Stuck({ rule: "no stall" })
+		and r_stuck.after == None
 }
