@@ -457,25 +457,12 @@ jobs:
       - name: Unpack the examples archive
         run: blueprint run release-examples -- --operation unpack --archive .release/assets/*.zip --output .release/example-suite
 
-      # Populate only the external dependencies. The bundle under test is
-      # absent from both fresh caches and must still be fetched and verified.
-      - name: Fetch pinned release test dependencies
+      # Fetch Blueprint's configuration dependencies while the bundle cache
+      # is fresh. Test-bundle still fetches and verifies the bundle itself.
+      - name: Fetch pinned Blueprint configuration dependencies
         env:
-          BUNDLE_TEST_CACHE: ${{ runner.temp }}/roc-release-cache
-          SHARED_TEST_CACHE: ${{ runner.temp }}/roc-shared-archive-cache
-        run: |
-          retry_fetch() {
-            for delay in 2 5; do
-              if "$@"; then
-                return 0
-              fi
-              sleep "$delay"
-            done
-            "$@"
-          }
-
-          XDG_CACHE_HOME="$BUNDLE_TEST_CACHE" retry_fetch blueprint tasks
-          XDG_CACHE_HOME="$SHARED_TEST_CACHE" retry_fetch roc deps platform/main.roc
+          XDG_CACHE_HOME: ${{ runner.temp }}/roc-release-cache
+        run: blueprint tasks || { sleep 2; blueprint tasks; } || { sleep 5; blueprint tasks; }
 
       - name: Run the archived examples against the bundle
         env:
@@ -492,8 +479,6 @@ jobs:
         env:
           RP_REPOSITORY: ${{ github.repository }}
           RP_NAME: roc-star
-          RP_COMPILER: roc
-          XDG_CACHE_HOME: ${{ runner.temp }}/roc-shared-archive-cache
           RP_OUTPUT: ${{ github.workspace }}/.release/shared-suite
           RP_DIRECTORY: ${{ runner.temp }}/shared-suite-evidence
           SHARED_TESTER: ${{ steps.shared-suite.outputs.executable }}
@@ -501,7 +486,33 @@ jobs:
           mkdir -p "$RP_OUTPUT"
           cp .release/assets/*.zip "$RP_OUTPUT/"
           cp .release/test-bundles/*.tar.zst "$RP_OUTPUT/"
-          "$SHARED_TESTER" test-archive
+          # The shared tester creates its own package cache and runs the
+          # compiler against the loopback bundle. Retry only download errors.
+          compiler="$RUNNER_TEMP/roc-retry-package-download"
+          cat > "$compiler" <<'BASH'
+          #!/usr/bin/env bash
+          set -eu
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+
+          for delay in 1 3; do
+            if "$ROC_STAR_TEST_COMPILER" "$@" 2>"$errors"; then
+              cat "$errors" >&2
+              exit 0
+            else
+              status=$?
+            fi
+            cat "$errors" >&2
+            if ! grep -qF 'package download failed' "$errors" ||
+               ! grep -qxF 'Error: DownloadFailed.' "$errors"; then
+              exit "$status"
+            fi
+            sleep "$delay"
+          done
+          "$ROC_STAR_TEST_COMPILER" "$@"
+          BASH
+          chmod +x "$compiler"
+          RP_COMPILER="$compiler" ROC_STAR_TEST_COMPILER="$(command -v roc)" "$SHARED_TESTER" test-archive
 
       - name: Preserve shared archive test evidence
         if: always()
