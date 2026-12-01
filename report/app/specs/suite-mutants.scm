@@ -1,0 +1,17 @@
+(test "Mutant target detail loads summary and per-mutant results via SQL"
+  (setup (initial-location "/#/mutants/7?token=abcd"))
+  (steps
+    (stub-http "suite overview" :url "/api/suite" :status 200 :body "{\"run_meta\":[{\"os\":\"macos\",\"arch\":\"aarch64\",\"status\":\"findings\"}],\"targets\":[{\"target_id\":4,\"name\":\"QueueSpec\",\"kind\":\"model_explore\",\"status\":\"verified\"},{\"target_id\":7,\"name\":\"QueueMutants\",\"kind\":\"model_mutants\",\"status\":\"finding\",\"summary_line\":\"1/2 mutants killed (1 survived, first weak_guard)\"}],\"notes\":[]}")
+    (run-effect 1)
+    (stub-http "mutants sql" :url "/api/sql" :status 200 :body "{\"columns\":[\"mode\",\"baseline_ok\",\"baseline_status\",\"baseline_duration_ms\",\"total_mutants\",\"killed_mutants\",\"survived_mutants\",\"crashed_mutants\",\"errored_mutants\",\"mutation_score_pct\",\"seconds_per_mutant\",\"paired_target_id\",\"paired_target_name\",\"paired_target_kind\",\"slot\",\"mutant_name\",\"outcome\",\"kill_kind\",\"primary_rule\",\"phase\",\"states_visited\",\"steps_checked\",\"mutant_duration_ms\",\"witness_text\",\"error_message\"],\"rows\":[[\"model_mutants\",1,\"Holds\",12,2,1,1,0,0,50.0,null,4,\"QueueSpec\",\"model_explore\",1,\"skip_step\",\"Killed\",\"Violated\",\"FIFO\",\"model\",5,8,15,\"[Enqueue]\",null],[\"model_mutants\",1,\"Holds\",12,2,1,1,0,0,50.0,null,4,\"QueueSpec\",\"model_explore\",2,\"weak_guard\",\"Survived\",null,null,\"model\",6,9,14,null,null]],\"elapsed_ms\":1,\"truncated\":false}")
+    (run-effect 2)
+    (expect-text (test-id "suite-target-title") "QueueMutants")
+    (expect-text (test-id "mutants-score") "50.0% (1/2)")
+    (expect-text (test-id "mutants-baseline") "Passed (Holds)")
+    (expect-visible (test-id "mutants-survivor-warning"))
+    (expect-visible (text "QueueSpec"))
+    (expect-visible (text "skip_step"))
+    (expect-visible (text "weak_guard"))
+    (expect-visible (text "✓ Killed"))
+    (expect-visible (text "! Survived"))
+  ))
