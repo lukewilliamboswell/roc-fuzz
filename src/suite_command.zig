@@ -18,14 +18,17 @@ extern "c" fn fileno(file: *std.c.FILE) c_int;
 pub const Kind = enum {
     solve,
     model_explore,
+    model_mutants,
     fuzz,
+    fuzz_mutants,
     profile,
     bench_workload,
     bench_scenario,
 
     fn filterName(self: Kind) []const u8 {
         return switch (self) {
-            .model_explore => "model",
+            .model_explore, .model_mutants => "model",
+            .fuzz, .fuzz_mutants => "fuzz",
             .bench_workload, .bench_scenario => "bench",
             else => @tagName(self),
         };
@@ -343,6 +346,7 @@ fn runMember(a: Allocator, exe: []const u8, scratch: []const u8, member: Member,
     try args.appendSlice(a, &.{ exe, "__suite_worker" });
     switch (member.kind) {
         .solve, .model_explore => try args.appendSlice(a, &.{ "__suite_verify", selector }),
+        .model_mutants, .fuzz_mutants => return .{ .status = .@"error", .summary = "mutant orchestration requires the Wave 2 suite supervisor" },
         .fuzz => {
             try args.appendSlice(a, &.{ if (instrumented) "run" else "check", selector, "--detailed", try std.fmt.allocPrint(a, "--report-dir={s}", .{report_dir}) });
             if (instrumented) {

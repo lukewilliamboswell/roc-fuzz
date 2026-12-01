@@ -979,13 +979,13 @@ fn agentSummary(arena: Allocator, out: *Out, json: []const u8, info: AgentInfo) 
         var it = paths.object.iterator();
         while (it.next()) |entry| {
             const text = sources.text(entry.key_ptr.*) orelse continue;
-            if (std.mem.startsWith(u8, text, "app ")) app = string(entry.value_ptr.*) orelse app;
+            if (std.mem.startsWith(u8, text, "app ") or std.mem.startsWith(u8, text, "app[")) app = string(entry.value_ptr.*) orelse app;
         }
     };
     // A fresh path: macOS can kill a process whose binary was replaced in
     // place while the old one is cached.
     const fresh = agent.freshPath(arena, info.executable);
-    out.print("- rebuild after a change, to a fresh path: `roc build {s} {s} --output={s}`\n", .{ if (instrumented) "--fuzz --debug" else "--debug", agent.shellWord(arena, app), agent.shellWord(arena, fresh) });
+    out.print("- rebuild after a change, to a fresh path: `roc build --debug {s} --output={s}`\n", .{ agent.shellWord(arena, app), agent.shellWord(arena, fresh) });
     out.print("- re-run: `{s}` (with the new path after a rebuild)\n", .{rerun.items});
     out.print("- full report: `{s}` (format roc-star-profile/0; frames, stacks, per-input metrics, sources)\n", .{info.json_path});
 }
@@ -1067,4 +1067,28 @@ test "number formatting" {
     try std.testing.expectEqualStrings("12,345", fmtCount(&b, 12345));
     try std.testing.expectEqualStrings("1.5 KiB", fmtBytes(&b, 1536));
     try std.testing.expectEqualStrings("quadratic", shapeOf(1.98));
+}
+
+test "agent summary never recommends --fuzz in rebuild command even on instrumented profile" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out = Out{ .arena = arena };
+    const json =
+        \\{"schema":"roc-star-profile/0","target":"t","instrumented":true,"debug_info":true,
+        \\"frames":[{"name":"work","module":"App","line":10,"kind":"roc"}],
+        \\"stacks":[[0]],
+        \\"sources":{"App":"app [target] { pf: \"...\" }\nwork = 1"},
+        \\"source_paths":{"App":"App.roc"},
+        \\"profiles":{"cpu":{"unit":"samples","total":10,"weights":[[0,10]]}},
+        \\"inputs":[]}
+    ;
+    try agentSummary(arena, &out, json, .{
+        .executable = "./target-fuzz",
+        .arguments = &.{},
+        .json_path = "profile.json",
+    });
+    const text = out.buf.items;
+    try std.testing.expect(std.mem.indexOf(u8, text, "roc build --debug App.roc --output=./target-fuzz-next") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "roc build --fuzz") == null);
 }

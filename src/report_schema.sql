@@ -1,7 +1,7 @@
--- roc-star-db/1, one suite execution per database.
+-- roc-star-db/2, one suite execution per database.
 CREATE TABLE run_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    schema_version TEXT NOT NULL CHECK (schema_version = 'roc-star-db/1'),
+    schema_version TEXT NOT NULL CHECK (schema_version = 'roc-star-db/2'),
     started_at_utc TEXT NOT NULL,
     finished_at_utc TEXT,
     status TEXT NOT NULL,
@@ -51,7 +51,7 @@ CREATE TABLE targets (
     target_id INTEGER PRIMARY KEY,
     seq_order INTEGER NOT NULL UNIQUE CHECK (seq_order >= 1),
     name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('solve', 'model_explore', 'fuzz', 'bench_workload', 'bench_scenario', 'profile')),
+    kind TEXT NOT NULL CHECK (kind IN ('solve', 'model_explore', 'model_mutants', 'fuzz', 'fuzz_mutants', 'bench_workload', 'bench_scenario', 'profile')),
     module_hint TEXT,
     status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'running', 'verified', 'passed_bounded', 'improved', 'inconclusive', 'finding', 'error')),
@@ -79,6 +79,16 @@ CREATE TABLE notes (
     severity TEXT NOT NULL, -- info | caveat | warning | error
     code TEXT NOT NULL,
     message TEXT NOT NULL
+);
+
+CREATE TABLE worker_notes (
+    note_id INTEGER PRIMARY KEY,
+    target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'caveat', 'warning', 'error')),
+    code TEXT NOT NULL,
+    trust_level TEXT NOT NULL DEFAULT 'full' CHECK (trust_level IN ('full', 'caveat', 'degraded')),
+    message TEXT NOT NULL,
+    details_json TEXT
 );
 
 CREATE TABLE frames (
@@ -432,6 +442,12 @@ CREATE TABLE model_runs (
     outside_rejects INTEGER,
     trace_len_p50 REAL,
     trace_len_max INTEGER,
+    cycle_start_step INTEGER,
+    bounded_reason TEXT,
+    k_bound INTEGER,
+    actions_checked INTEGER,
+    por_disabled_reason TEXT,
+    dedup_mode TEXT,
     paired_target_id INTEGER REFERENCES targets(target_id)
 );
 
@@ -527,7 +543,14 @@ CREATE TABLE solve_claims (
     propagations INTEGER,
     restarts INTEGER,
     assumptions_json TEXT,
-    error_message TEXT
+    error_message TEXT,
+    certified INTEGER NOT NULL DEFAULT 0,
+    proof_steps INTEGER,
+    unsat_core_json TEXT,
+    dropped_hypotheses_json TEXT,
+    vacuous INTEGER NOT NULL DEFAULT 0,
+    expect_mode TEXT,
+    diagnostic_json TEXT
 );
 
 CREATE TABLE solve_variables (
@@ -626,6 +649,45 @@ CREATE TABLE profile_coverage_functions (
     PRIMARY KEY (target_id, probe_seq, frame_id)
 );
 
+-- ================= MUTANT TABLES =================
+
+CREATE TABLE mutant_summaries (
+    target_id INTEGER PRIMARY KEY REFERENCES targets(target_id),
+    mode TEXT NOT NULL,
+    baseline_ok INTEGER NOT NULL DEFAULT 0,
+    baseline_status TEXT,
+    baseline_duration_ms INTEGER,
+    total_mutants INTEGER NOT NULL DEFAULT 0,
+    killed_mutants INTEGER NOT NULL DEFAULT 0,
+    survived_mutants INTEGER NOT NULL DEFAULT 0,
+    crashed_mutants INTEGER NOT NULL DEFAULT 0,
+    errored_mutants INTEGER NOT NULL DEFAULT 0,
+    mutation_score_pct REAL,
+    seconds_per_mutant INTEGER,
+    paired_target_id INTEGER REFERENCES targets(target_id)
+);
+
+CREATE TABLE mutant_results (
+    mutant_id INTEGER PRIMARY KEY,
+    target_id INTEGER NOT NULL REFERENCES targets(target_id),
+    slot INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    kill_kind TEXT,
+    primary_rule TEXT,
+    blamed_rules_json TEXT,
+    trace_len INTEGER,
+    states_visited INTEGER,
+    steps_checked INTEGER,
+    duration_ms INTEGER,
+    phase TEXT,
+    witness_id INTEGER REFERENCES witnesses(witness_id),
+    witness_text TEXT,
+    error_message TEXT,
+    UNIQUE (target_id, slot),
+    UNIQUE (target_id, name)
+);
+
 -- ================= ERGONOMIC SQL VIEWS =================
 
 CREATE VIEW v_suite_overview AS
@@ -668,8 +730,185 @@ SELECT c.claim_id, c.target_id, t.name AS target_name, c.name AS claim_name, c.v
 FROM solve_claims c
 JOIN targets t ON t.target_id = c.target_id;
 
+CREATE VIEW spec_mutants AS
+SELECT m.mutant_id, m.target_id, m.slot, m.name AS mutant_name, m.name,
+       m.outcome, m.kill_kind, m.primary_rule, m.blamed_rules_json,
+       m.trace_len, m.states_visited, m.steps_checked, m.duration_ms,
+       m.phase, m.witness_id, m.witness_text, m.error_message
+FROM mutant_results m;
+
+CREATE VIEW v_spec_mutation_score AS
+SELECT t.target_id, t.name AS target_name, t.kind,
+       coalesce(s.baseline_ok, 1) AS baseline_ok,
+       coalesce(s.total_mutants, count(m.mutant_id)) AS total_mutants,
+       coalesce(s.killed_mutants, coalesce(sum(CASE WHEN m.outcome IN ('Killed', 'KilledByCrash') THEN 1 ELSE 0 END), 0)) AS killed_mutants,
+       coalesce(s.survived_mutants, coalesce(sum(CASE WHEN m.outcome = 'Survived' THEN 1 ELSE 0 END), 0)) AS survived_mutants,
+       coalesce(s.crashed_mutants, coalesce(sum(CASE WHEN m.outcome = 'KilledByCrash' THEN 1 ELSE 0 END), 0)) AS crashed_mutants,
+       coalesce(
+           s.mutation_score_pct,
+           CASE
+               WHEN coalesce(s.total_mutants, count(m.mutant_id)) = 0 THEN NULL
+               ELSE ROUND(100.0 * coalesce(s.killed_mutants, sum(CASE WHEN m.outcome IN ('Killed', 'KilledByCrash') THEN 1 ELSE 0 END)) / coalesce(s.total_mutants, count(m.mutant_id)), 2)
+           END
+       ) AS mutation_score_pct
+FROM targets t
+LEFT JOIN mutant_summaries s ON s.target_id = t.target_id
+LEFT JOIN mutant_results m ON m.target_id = t.target_id
+WHERE t.kind IN ('model_mutants', 'fuzz_mutants')
+GROUP BY t.target_id;
+
+CREATE VIEW v_solve_bottlenecks AS
+SELECT c.claim_id, c.target_id, t.name AS target_name, c.name AS claim_name,
+       c.query_kind, c.verdict, c.certified, c.vacuous, c.expect_mode,
+       c.clauses, c.conflicts, c.conflict_budget,
+       b.op_name AS top_op_name,
+       b.width_bits AS top_op_width_bits,
+       b.op_count AS top_op_count,
+       b.clauses_added AS top_op_clauses,
+       ROUND(100.0 * b.clauses_added / NULLIF(c.clauses, 0), 2) AS clause_share_pct,
+       e.node_id AS fault_node_id,
+       e.label AS fault_label,
+       e.op_name AS fault_op_name,
+       c.unsat_core_json
+FROM solve_claims c
+JOIN targets t ON t.target_id = c.target_id
+LEFT JOIN solve_blast_ops b ON b.claim_id = c.claim_id
+    AND b.op_name <> 'query_and_domain'
+    AND NOT EXISTS (
+        SELECT 1 FROM solve_blast_ops b2
+        WHERE b2.claim_id = c.claim_id
+          AND b2.op_name <> 'query_and_domain'
+          AND (b2.clauses_added > b.clauses_added
+               OR (b2.clauses_added = b.clauses_added AND (b2.op_name < b.op_name OR (b2.op_name = b.op_name AND b2.width_bits < b.width_bits))))
+    )
+LEFT JOIN solve_eval_nodes e ON e.claim_id = c.claim_id
+    AND e.solution_index = 0
+    AND e.is_fault_origin = 1
+    AND NOT EXISTS (
+        SELECT 1 FROM solve_eval_nodes e2
+        WHERE e2.claim_id = c.claim_id AND e2.solution_index = 0 AND e2.is_fault_origin = 1 AND e2.node_id < e.node_id
+    );
+
+CREATE VIEW v_model_diagnostics AS
+SELECT m.target_id, t.name AS target_name, t.status, m.mode, m.verdict, m.extent,
+       m.bounded_reason, m.cycle_start_step, m.k_bound, m.actions_checked,
+       m.por_disabled_reason, m.dedup_mode,
+       m.depth_limit, m.max_depth_reached, m.total_states, m.total_steps,
+       m.outside_rejects,
+       (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.blamed = 1) AS blamed_rules_json,
+       (SELECT json_group_array(r.name) FROM model_rules r WHERE r.target_id = m.target_id AND r.verdict = 'unreached') AS unreached_rules_json,
+       (SELECT json_group_array(e.event_name) FROM model_events e WHERE e.target_id = m.target_id AND e.times_enabled = 0) AS dead_events_json,
+       (SELECT max(s.step_idx) FROM model_trace_steps s WHERE s.target_id = m.target_id AND s.trace_purpose IN ('counterexample', 'crash_trace', 'lasso_stem', 'lasso_cycle')) AS shortest_counterexample_len
+FROM model_runs m
+JOIN targets t ON t.target_id = m.target_id;
+
+CREATE VIEW v_fuzz_health AS
+SELECT t.target_id, t.name AS target_name, t.status, t.trust_level,
+       coalesce(lt.attempted, 0) AS attempted,
+       coalesce(lt.accepted, 0) AS accepted,
+       coalesce(lt.decode_rejected, 0) AS decode_rejected,
+       coalesce(lt.property_rejected, 0) AS property_rejected,
+       m.outside_rejects,
+       (SELECT count(*) FROM fuzz_goals g WHERE g.target_id = t.target_id AND g.required = 1) AS required_goals,
+       (SELECT count(*) FROM fuzz_goals g WHERE g.target_id = t.target_id AND g.required = 1 AND g.reached = 0) AS unreached_goals,
+       (SELECT json_group_array(g.name) FROM fuzz_goals g WHERE g.target_id = t.target_id AND g.required = 1 AND g.reached = 0) AS unreached_goal_names_json,
+       (SELECT count(*) FROM fuzz_findings f WHERE f.target_id = t.target_id) AS finding_count,
+       (SELECT group_concat(DISTINCT f.finding_kind) FROM fuzz_findings f WHERE f.target_id = t.target_id) AS finding_kinds
+FROM targets t
+LEFT JOIN fuzz_progress_ticks lt ON lt.target_id = t.target_id
+    AND lt.tick_idx = (SELECT max(tick_idx) FROM fuzz_progress_ticks p WHERE p.target_id = t.target_id)
+LEFT JOIN model_runs m ON m.target_id = t.target_id
+WHERE t.kind = 'fuzz';
+
+CREATE VIEW v_bench_health AS
+SELECT t.target_id, t.name AS target_name, t.kind, t.status, t.trust_level,
+       (SELECT count(*) FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage IS NOT NULL) AS failed_cases,
+       (SELECT max(g.max_growth_over) FROM bench_growth_fits g WHERE g.target_id = t.target_id) AS max_growth_over,
+       (SELECT max(CASE WHEN g.unsettled_reason IS NOT NULL THEN 1 ELSE 0 END) FROM bench_growth_fits g WHERE g.target_id = t.target_id) AS has_unsettled_fit,
+       (SELECT group_concat(DISTINCT g.unsettled_reason) FROM bench_growth_fits g WHERE g.target_id = t.target_id AND g.unsettled_reason IS NOT NULL) AS unsettled_reasons,
+       json_extract(t.validity_json, '$.machine_busy') AS machine_busy,
+       json_extract(t.validity_json, '$.sentinel_drift') AS sentinel_drift
+FROM targets t
+WHERE t.kind IN ('bench_workload', 'bench_scenario');
+
+CREATE VIEW v_repair_queue AS
+SELECT CASE t.status
+           WHEN 'error' THEN 1
+           WHEN 'finding' THEN 2
+           WHEN 'inconclusive' THEN 3
+           ELSE 4
+       END AS priority,
+       t.target_id, t.seq_order, t.name AS target_name, t.kind, t.status, t.trust_level,
+       CASE
+           WHEN t.kind = 'solve' AND EXISTS (
+               SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict IN ('Disagreement', 'InvalidProof')
+           ) THEN 'platform_defect'
+           WHEN t.kind = 'solve' AND EXISTS (
+               SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND (s.vacuous = 1 OR s.verdict IN ('Vacuous', 'Problem') OR (s.verdict = 'None' AND s.expect_mode = 'Satisfiable'))
+           ) THEN 'spec_or_invariant_defect'
+           WHEN t.kind = 'solve' AND EXISTS (
+               SELECT 1 FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict = 'GaveUp'
+           ) THEN 'resource_or_horizon_ceiling'
+           WHEN t.kind = 'solve' THEN 'code_defect'
+           WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND t.status = 'finding' THEN 'spec_or_invariant_defect'
+           WHEN t.kind = 'model_explore' AND EXISTS (
+               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.verdict IN ('Broken', 'Stuck')
+           ) THEN 'spec_or_invariant_defect'
+           WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' AND EXISTS (
+               SELECT 1 FROM model_runs m WHERE m.target_id = t.target_id AND m.extent = 'Bounded'
+           ) THEN 'search_or_generator_blind_spot'
+           WHEN t.kind = 'model_explore' AND t.status = 'inconclusive' THEN 'spec_or_invariant_defect'
+           WHEN t.kind = 'model_explore' AND t.status = 'passed_bounded' THEN 'resource_or_horizon_ceiling'
+           WHEN t.kind = 'model_explore' AND t.status IN ('verified', 'improved') AND EXISTS (
+               SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0
+           ) THEN 'spec_or_invariant_defect'
+           WHEN t.kind = 'model_explore' THEN 'code_defect'
+           WHEN t.kind = 'fuzz' AND t.status = 'inconclusive' THEN 'search_or_generator_blind_spot'
+           WHEN t.kind = 'fuzz' AND EXISTS (
+               SELECT 1 FROM fuzz_findings f WHERE f.target_id = t.target_id AND f.finding_kind IN ('timeout', 'oom')
+           ) THEN 'resource_or_horizon_ceiling'
+           WHEN t.kind = 'fuzz' AND t.status = 'finding' THEN 'code_defect'
+           WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
+               SELECT 1 FROM v_bench_health b WHERE b.target_id = t.target_id AND (b.machine_busy = 1 OR abs(coalesce(b.sentinel_drift, 0.0)) > 0.05)
+           ) THEN 'artifact_or_environment_drift'
+           WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
+               SELECT 1 FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage = 'setup'
+           ) THEN 'spec_or_invariant_defect'
+           WHEN t.kind IN ('bench_workload', 'bench_scenario') AND t.status = 'finding' THEN 'code_defect'
+           WHEN t.kind IN ('bench_workload', 'bench_scenario') THEN 'resource_or_horizon_ceiling'
+           WHEN EXISTS (
+               SELECT 1 FROM worker_notes wn WHERE wn.target_id = t.target_id AND wn.code IN ('fuzz_build_required', 'solve_certify_budget_exceeded')
+           ) OR EXISTS (
+               SELECT 1 FROM notes n WHERE n.target_id = t.target_id AND n.code = 'fuzz_build_required'
+           ) THEN 'artifact_or_environment_drift'
+           ELSE 'code_defect'
+       END AS repair_class,
+       CASE
+           WHEN t.kind IN ('model_mutants', 'fuzz_mutants') AND EXISTS (
+               SELECT 1 FROM v_spec_mutation_score ms WHERE ms.target_id = t.target_id AND ms.survived_mutants > 0
+           ) THEN 'survived_mutants'
+           WHEN t.kind = 'solve' THEN coalesce((SELECT s.verdict FROM solve_claims s WHERE s.target_id = t.target_id AND s.verdict NOT IN ('Proved', 'Found', 'Listed') ORDER BY s.claim_id LIMIT 1), t.status)
+           WHEN t.kind = 'model_explore' THEN coalesce((SELECT m.verdict FROM model_runs m WHERE m.target_id = t.target_id), t.status)
+           WHEN t.kind = 'fuzz' THEN coalesce((SELECT group_concat(DISTINCT f.finding_kind) FROM fuzz_findings f WHERE f.target_id = t.target_id), t.status)
+           WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
+               SELECT 1 FROM bench_cases c WHERE c.target_id = t.target_id AND c.probe_seq = 0 AND c.failed_stage IS NOT NULL
+           ) THEN 'bench_case_failed'
+           WHEN t.kind IN ('bench_workload', 'bench_scenario') AND EXISTS (
+               SELECT 1 FROM bench_growth_fits g WHERE g.target_id = t.target_id AND g.max_growth_over = 1
+           ) THEN 'max_growth_exceeded'
+           ELSE t.status
+       END AS failure_mode,
+       t.summary_line
+FROM targets t
+WHERE t.status IN ('error', 'finding', 'inconclusive', 'passed_bounded')
+   OR t.trust_level IN ('caveat', 'degraded')
+   OR (t.kind = 'model_explore' AND EXISTS (SELECT 1 FROM model_events e WHERE e.target_id = t.target_id AND e.times_enabled = 0))
+ORDER BY priority ASC, t.seq_order ASC;
+
 -- Index target and case slices that are not already covered by their primary key.
 CREATE INDEX idx_notes_target ON notes(target_id);
+CREATE INDEX idx_worker_notes_target ON worker_notes(target_id);
+CREATE INDEX idx_mutant_results_target ON mutant_results(target_id);
 CREATE INDEX idx_evidence_links_from ON evidence_links(from_target_id);
 CREATE INDEX idx_evidence_links_to ON evidence_links(to_target_id);
 CREATE INDEX idx_bench_fits_target ON bench_growth_fits(target_id);

@@ -2412,6 +2412,9 @@ fn printWorkload(out: *Out, table: *const model.Table, w: *const Workload) void 
         out.p("    {s:<16} {s}\n", .{ axisTitle(out.arena, a), if (a.fit) |f| (growthWords(out.arena, f, metricIndex(headlineName())) catch "?") else a.reason });
     }
     if (w.plan.max_growth) |c| out.p("  max_growth {s}: {s}\n", .{ c.words(out.arena), ceilingWords(out.arena, w) });
+    if (w.sentinel_drift) |drift| {
+        out.p("  sentinel drift: {s}{s}\n", .{ fmtDriftPct(out.arena, drift), if (@abs(drift) > 0.05) " (machine speed drifted over the run)" else "" });
+    }
     for (w.findings.items) |f| out.p("  finding: {s}\n", .{f});
     for (w.notes.items) |n| out.p("  note: {s}\n", .{n});
     if (w.top_sites.len > 0) {
@@ -2739,6 +2742,21 @@ fn emitSuiteCase(w: *const Workload, c: *Case, index: usize) !void {
     suite_wire.emitRaw(.bench_case, out.written());
 }
 
+fn worstSentinelDrift(workloads: []const Workload) ?f64 {
+    var worst: ?f64 = null;
+    for (workloads) |w| {
+        const drift = w.sentinel_drift orelse continue;
+        if (worst == null or @abs(drift) > @abs(worst.?)) worst = drift;
+    }
+    return worst;
+}
+
+fn fmtDriftPct(arena: std.mem.Allocator, drift: f64) []const u8 {
+    const pct_val = drift * 100;
+    const sign: []const u8 = if (pct_val > 0) "+" else "";
+    return std.fmt.allocPrint(arena, "{s}{d:.1}%", .{ sign, pct_val }) catch "?";
+}
+
 fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const Workload, o: *const Options, notes: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var j: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
@@ -2757,7 +2775,7 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
     try j.write(.{
         .machine_busy = busy != null,
         .busy_reasons_json = busy_measurements,
-        .sentinel_drift = if (workloads.len == 1) workloads[0].sentinel_drift else null,
+        .sentinel_drift = worstSentinelDrift(workloads),
     });
     // The empty region's cost, subtracted from every run's instructions and
     // cycles (time is not corrected).
@@ -2948,6 +2966,10 @@ fn buildJson(arena: std.mem.Allocator, table: *model.Table, workloads: []const W
                 try j.objectField("instances");
                 try j.write(w.instances);
             }
+        }
+        if (w.sentinel_drift) |drift| {
+            try j.objectField("sentinel_drift");
+            try j.write(drift);
         }
         try j.objectField("functions");
         try writeFunctions(&j, w.functions.items);
@@ -3414,8 +3436,15 @@ fn benchCommand(arena: std.mem.Allocator, ctx: *const AgentContext, workload: ?[
     return text.items;
 }
 
-fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []const Workload, ctx: *const AgentContext) void {
+const FailedCase = struct {
+    w: *const Workload,
+    c: *const Case,
+    message: []const u8,
+};
+
+fn formatAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []const Workload, ctx: *const AgentContext) agent.Doc {
     var doc = agent.Doc.init(arena);
+    var failed_cases: std.ArrayList(FailedCase) = .empty;
     var ranked: std.ArrayList(Ranked) = .empty;
     var major: usize = 0;
     var minor: usize = 0;
@@ -3423,6 +3452,11 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
     var waste: usize = 0;
     var worst_growth: ?Ranked = null;
     for (workloads) |*w| {
+        for (w.cases) |*c| {
+            if (c.failed) |message| {
+                failed_cases.append(arena, .{ .w = w, .c = c, .message = message }) catch {};
+            }
+        }
         var grows = false;
         for (w.ranked.items) |*f| {
             if (f.severity == .info and f.growth != null) continue;
@@ -3460,10 +3494,15 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         over_count += 1;
         over.print(arena, "{s}{s} ({s} grow {s} against {s}; max_growth {s})", .{ if (over.items.len == 0) "" else "; ", w.name, headlineName(), growPhrase(arena, w.ceiling.growth.?, null) catch "?", w.ceiling.axis, w.plan.max_growth.?.words(arena) }) catch {};
     }
-    if (over_count > 0) {
+    if (failed_cases.items.len > 0 and over_count > 0) {
+        doc.p("verdict: FAIL (exit {d}): {d} case{s} failed; {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", over_count, declared, over.items });
+    } else if (failed_cases.items.len > 0) {
+        const first_fail = failed_cases.items[0];
+        doc.p("verdict: FAIL (exit {d}): {d} case{s} failed (first: {s} / {s}: {s})\n", .{ ctx.exit_code, failed_cases.items.len, if (failed_cases.items.len == 1) "" else "s", first_fail.w.name, sizeLabel(arena, first_fail.c), first_fail.message });
+    } else if (over_count > 0) {
         doc.p("verdict: FAIL (exit {d}): {d} of {d} workloads with a declared max_growth grow faster: {s}\n", .{ ctx.exit_code, over_count, declared, over.items });
     }
-    const growth_label: []const u8 = if (over_count > 0) "growth" else "verdict";
+    const growth_label: []const u8 = if (over_count > 0 or failed_cases.items.len > 0) "growth" else "verdict";
     if (worst_growth) |worst| {
         doc.p("{s}: {d} major and {d} minor finding{s} of super-linear growth or a step in {d} of {d} workloads; worst: {s}: {s} grow {s}{s}\n", .{
             growth_label,                major,                                               minor,       if (major + minor == 1) "" else "s", growing, workloads.len, worst.w.name,
@@ -3473,7 +3512,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         doc.p("{s}: no {s}super-linear growth{s}; the findings below say where the time and the bytes go\n", .{ growth_label, if (over_count > 0) "other " else "", waste_words });
     } else doc.p("{s}: no {s}super-linear growth in {d} workload{s}\n", .{ growth_label, if (over_count > 0) "other " else "", workloads.len, if (workloads.len == 1) "" else "s" });
     if (over_count == 0 and declared > 0) doc.p("max_growth: the {d} declared ceiling{s} hold or could not be judged (see Workloads); growth within its ceiling is not a finding\n", .{ declared, if (declared == 1) "" else "s" });
-    if (ctx.exit_code != 0 and over_count == 0) doc.p("exit code: {d} (a case failed, or --fail-on=super-linear and a super-linear finding)\n", .{ctx.exit_code});
+    if (ctx.exit_code != 0 and over_count == 0 and failed_cases.items.len == 0) doc.p("exit code: {d} (a case failed, or --fail-on=super-linear and a super-linear finding)\n", .{ctx.exit_code});
     doc.p("build: {s}; debug info: {s}; instruction counts: {s}; measured in {d:.1} s\n", .{
         if (session.instrumented) "instrumented (--fuzz), numbers distorted" else "plain (no --fuzz)",
         if (table.debug_info) "yes" else "no",
@@ -3481,10 +3520,20 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         @as(f64, @floatFromInt(ctx.total_ns)) / 1e9,
     });
     if (busy) |b| doc.p("WARNING: {s}\n", .{b});
+    if (worstSentinelDrift(workloads)) |drift| if (@abs(drift) > 0.05) {
+        doc.p("WARNING: sentinel drift {s} (machine speed changed during the run)\n", .{fmtDriftPct(arena, drift)});
+    };
 
     doc.section("Findings");
-    if (ranked.items.len == 0) doc.raw("none\n");
-    for (ranked.items, 1..) |item, number| {
+    if (failed_cases.items.len == 0 and ranked.items.len == 0) doc.raw("none\n");
+    for (failed_cases.items, 1..) |fc, number| {
+        doc.p("### {d}. {s} / {s}: FAILED\n", .{ number, fc.w.name, sizeLabel(arena, fc.c) });
+        doc.p("- evidence: {s}\n", .{fc.message});
+        if (fc.c.runs > 0) doc.p("- completed runs before failure: {d}\n", .{fc.c.runs});
+        doc.p("- re-check: `{s}`\n", .{benchCommand(arena, ctx, fc.w.name)});
+    }
+    for (ranked.items, 0..) |item, rank_idx| {
+        const number = failed_cases.items.len + rank_idx + 1;
         const w = item.w;
         const f = item.f;
         const largest = &w.cases[w.largest orelse w.cases.len - 1];
@@ -3523,9 +3572,9 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
             doc.p("- evidence: {s} per run, {s} allocations, {s} requested at {s}\n", .{ caseValue(arena, largest, 0), caseValue(arena, largest, 3), caseValue(arena, largest, 4), sizeLabel(arena, largest) });
         }
         var earlier: ?usize = null;
-        for (ranked.items[0 .. number - 1], 1..) |prev, k| {
+        for (ranked.items[0..rank_idx], 0..) |prev, prev_idx| {
             if (sameBlame(prev.f.blame, f.blame)) {
-                earlier = k;
+                earlier = failed_cases.items.len + prev_idx + 1;
                 break;
             }
         }
@@ -3568,6 +3617,7 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
     for (workloads) |*w| {
         doc.p("### {s} ({s}, {d} case{s}{s})\n", .{ w.name, @tagName(w.kind), w.cases.len, if (w.cases.len == 1) "" else "s", workloadWords(arena, w) });
         if (w.plan.max_growth) |c| doc.p("max_growth {s}: {s}\n", .{ c.words(arena), ceilingWords(arena, w) });
+        if (w.sentinel_drift) |drift| doc.p("sentinel drift: {s}{s}\n", .{ fmtDriftPct(arena, drift), if (@abs(drift) > 0.05) " (machine speed drifted over the run)" else "" });
         for (w.axes.items) |a| {
             if (std.mem.eql(u8, a.name, w.axis) and w.axes.items.len == 1) continue;
             doc.p("- {s} {s}: {s}\n", .{ metricWords(headlineName()), axisTitle(arena, a), if (a.fit) |f| (growthWords(arena, f, metricIndex(headlineName())) catch "?") else a.reason });
@@ -3642,6 +3692,10 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         limits += 1;
     }
     for (workloads) |*w| {
+        if (w.sentinel_drift) |drift| if (@abs(drift) > 0.05) {
+            doc.p("- {s}: sentinel drift {s} (machine speed changed during the run)\n", .{ w.name, fmtDriftPct(arena, drift) });
+            limits += 1;
+        };
         for (w.cases) |*c| if (c.failed) |message| {
             doc.p("- {s} / {s}: FAILED, not measured: {s}\n", .{ w.name, sizeLabel(arena, c), message });
             limits += 1;
@@ -3711,11 +3765,16 @@ fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []
         if (std.mem.startsWith(u8, s.text, "app ") or std.mem.startsWith(u8, s.text, "app[")) app_source = s.path;
     };
     if (app_source) |path| {
-        const build = std.fmt.allocPrint(arena, "roc build {s} {s} --output={s}", .{ if (session.instrumented) "--fuzz --debug" else "--debug", agent.shellWord(arena, path), agent.shellWord(arena, agent.freshPath(arena, ctx.executable)) }) catch "";
+        const build = std.fmt.allocPrint(arena, "roc build --debug {s} --output={s}", .{ agent.shellWord(arena, path), agent.shellWord(arena, agent.freshPath(arena, ctx.executable)) }) catch "";
         doc.command("rebuild after a change, to a fresh path (macOS can kill a binary replaced in place)", build);
     } else doc.p("- rebuild after a change, to a fresh path (macOS can kill a binary replaced in place): `roc build --debug APP.roc --output={s}`\n", .{agent.shellWord(arena, agent.freshPath(arena, ctx.executable))});
     doc.command("re-run every workload", benchCommand(arena, ctx, null));
     doc.p("- full report: `{s}` (format {s}; per-case runs, profiles, stacks, sources); folded stacks: `{s}/`\n", .{ ctx.json_path, schema, ctx.folded_dir });
+    return doc;
+}
+
+fn printAgent(arena: std.mem.Allocator, table: *const model.Table, workloads: []const Workload, ctx: *const AgentContext) void {
+    var doc = formatAgent(arena, table, workloads, ctx);
     doc.emit();
 }
 
@@ -4550,6 +4609,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     var notes: std.ArrayList([]const u8) = .empty;
     notes.appendSlice(arena, table.notes.items) catch {};
     if (busy) |b| notes.append(arena, std.fmt.allocPrint(arena, "machine: {s}", .{b}) catch b) catch {};
+    if (worstSentinelDrift(workloads.items)) |drift| if (@abs(drift) > 0.05) {
+        notes.append(arena, std.fmt.allocPrint(arena, "machine: sentinel drift {s} between initial and end-of-run re-check", .{fmtDriftPct(arena, drift)}) catch "") catch {};
+    };
     for (skipped.items) |n| notes.append(arena, std.fmt.allocPrint(arena, "skipped: {s}", .{n}) catch n) catch {};
     const note = struct {
         fn add(list: *std.ArrayList([]const u8), a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
@@ -4644,6 +4706,9 @@ pub fn run(argc: usize, argv: [*][*:0]u8, adapter: Host) noreturn {
     }
     for (workloads.items) |*w| printWorkload(&out, table, w);
     if (busy) |b| out.p("\nWARNING: {s}\n", .{b});
+    if (worstSentinelDrift(workloads.items)) |drift| if (@abs(drift) > 0.05) {
+        out.p("\nWARNING: sentinel drift {s} (machine speed changed during the run)\n", .{fmtDriftPct(out.arena, drift)});
+    };
     out.p("\nmeasured in {d:.1} s; wrote {s}, {d} folded stack files in {s}", .{ @as(f64, @floatFromInt(total_ns)) / 1e9, json_path, folded_files, folded_dir });
     out.p("\n", .{});
     if (failed > 0) out.p("{d} case{s} FAILED and {s} not measured; see the FAILED rows above\n", .{ failed, if (failed == 1) "" else "s", if (failed == 1) "was" else "were" });
@@ -4688,3 +4753,131 @@ fn serveReport(arena: std.mem.Allocator, argc: usize, argv: [*][*:0]u8, workload
 }
 
 const print = profile_command.print;
+
+test "worstSentinelDrift selects largest magnitude drift across multiple workloads" {
+    const empty_workloads: []const Workload = &.{};
+    try std.testing.expectEqual(@as(?f64, null), worstSentinelDrift(empty_workloads));
+
+    const multi = [_]Workload{
+        .{ .index = 0, .name = "w0", .kind = .workload, .cases = &.{}, .sentinel_drift = 0.01 },
+        .{ .index = 1, .name = "w1", .kind = .workload, .cases = &.{}, .sentinel_drift = -0.14 },
+        .{ .index = 2, .name = "w2", .kind = .workload, .cases = &.{}, .sentinel_drift = 0.08 },
+    };
+    try std.testing.expectEqual(@as(?f64, -0.14), worstSentinelDrift(&multi));
+}
+
+test "formatAgent promotes failed cases, shows sentinel_drift across workloads, and omits --fuzz from rebuild" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var sess: profile_command.Session = undefined;
+    sess.instrumented = true;
+    sess.executable = "./bench-fuzz";
+    sess.source_dirs = &.{};
+    const prev_session = session;
+    session = &sess;
+    defer session = prev_session;
+
+    var src_map: model.SourceMap = .empty;
+    try src_map.put(arena, "App", .{ .path = "App.roc", .text = "app [target] { pf: \"...\" }\n" });
+    const prev_sources = bench_sources;
+    bench_sources = &src_map;
+    defer bench_sources = prev_sources;
+
+    const prev_busy = busy;
+    busy = null;
+    defer busy = prev_busy;
+
+    const table = try model.Table.create(arena, true);
+    defer table.deinit();
+
+    var cases0 = [_]Case{
+        .{ .label = "size 10", .group = "size 10", .size = 10, .bytes = &.{}, .runs = 10 },
+        .{ .label = "size 100", .group = "size 100", .size = 100, .bytes = &.{}, .runs = 0, .failed = "[roc crashed] out of memory" },
+    };
+    var cases1 = [_]Case{
+        .{ .label = "scenario", .group = "scenario", .size = null, .bytes = &.{}, .runs = 5 },
+    };
+
+    const f_site = Site{ .name = "work", .module = "App", .line = 12, .bytes = 512, .count = 10 };
+    const blamed_fn = [_]Blamed{.{
+        .row = .{
+            .frame = 0,
+            .name = "work",
+            .module = "App",
+            .kind = .roc,
+            .decl_line = 12,
+            .per_case = &.{},
+            .share_largest = 0.85,
+            .fit = null,
+        },
+        .part = 0.85,
+        .line = 12,
+        .path = &.{},
+    }};
+    var w0_ranked: std.ArrayList(Finding) = .empty;
+    try w0_ranked.append(arena, .{
+        .text = "waste",
+        .severity = .info,
+        .score = 3.0,
+        .metric = "",
+        .growth = null,
+        .profile = .alloc_bytes,
+        .blame = &.{},
+        .sites = &.{f_site},
+    });
+    try w0_ranked.append(arena, .{
+        .text = "hotspots",
+        .severity = .info,
+        .score = 2.0,
+        .metric = "",
+        .growth = null,
+        .profile = .cpu,
+        .blame = &blamed_fn,
+    });
+    try w0_ranked.append(arena, .{
+        .text = "alloc_hotspots",
+        .severity = .info,
+        .score = 1.0,
+        .metric = "",
+        .growth = null,
+        .profile = .alloc_bytes,
+        .blame = &blamed_fn,
+    });
+    const workloads = [_]Workload{
+        .{ .index = 0, .name = "w0", .kind = .workload, .cases = &cases0, .ranked = w0_ranked, .largest = 0, .sentinel_drift = 0.02 },
+        .{ .index = 1, .name = "w1", .kind = .scenario, .cases = &cases1, .sentinel_drift = 0.12 },
+    };
+
+    const doc = formatAgent(arena, table, &workloads, &.{
+        .executable = "./bench-fuzz",
+        .flags = &.{},
+        .json_path = "bench.json",
+        .folded_dir = "folded",
+        .notes = &.{},
+        .total_ns = 1_500_000_000,
+        .exit_code = 1,
+    });
+    const out = doc.buf.items;
+
+    try std.testing.expect(std.mem.indexOf(u8, out, "verdict: FAIL (exit 1): 1 case failed (first: w0 / n=100: [roc crashed] out of memory)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "WARNING: sentinel drift +12.0%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "### 1. w0 / n=100: FAILED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "- evidence: [roc crashed] out of memory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "### 2. w0: waste") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "### 3. w0: where the time goes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "### 4. w0: where the time goes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "the same functions as finding 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "sentinel drift: +12.0% (machine speed drifted over the run)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "roc build --debug App.roc --output=./bench-fuzz-next") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "roc build --fuzz") == null);
+
+    var console_out: Out = .{ .arena = arena };
+    printWorkload(&console_out, table, &workloads[1]);
+    try std.testing.expect(std.mem.indexOf(u8, console_out.buf.items, "sentinel drift: +12.0%") != null);
+
+    const o: Options = .{};
+    const json = try buildJson(arena, table, &workloads, &o, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"sentinel_drift\":0.12") != null);
+}

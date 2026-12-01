@@ -4,7 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("sqlite/bindings.zig");
 
-pub const schema_version = "roc-star-db/1";
+pub const schema_version = "roc-star-db/2";
+pub const supported_read_versions = [_][]const u8{ "roc-star-db/1", schema_version };
 pub const Error = error{
     DatabaseExists,
     DatabaseOpen,
@@ -101,7 +102,10 @@ pub const Database = struct {
         defer stmt.finalize();
         if (try stmt.step() != .row) return error.UnsupportedSchema;
         const version = stmt.column(0);
-        if (version != .text or !std.mem.eql(u8, version.text, schema_version)) return error.UnsupportedSchema;
+        const supported = for (supported_read_versions) |accepted| {
+            if (version == .text and std.mem.eql(u8, version.text, accepted)) break true;
+        } else false;
+        if (!supported) return error.UnsupportedSchema;
         return db;
     }
 
@@ -605,4 +609,148 @@ test "an invalid Solve claim records the problem with unavailable solver metrics
     try std.testing.expectEqualStrings("18446744073709551615", claim.column(1).text);
     try std.testing.expectEqual(Value.null_value, claim.column(2));
     try std.testing.expectEqual(Value.null_value, claim.column(3));
+}
+
+fn createRawSqlite(path: [:0]const u8) !Database {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c_uint, 0o600));
+    if (fd < 0) return error.DatabaseOpen;
+    _ = std.c.close(fd);
+    return Database.open(path, sqlite.open_readwrite);
+}
+
+test "openReadOnly accepts both roc-star-db/1 and roc-star-db/2 and rejects unknown versions" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+
+    const v1_path = try std.fs.path.joinZ(allocator, &.{ root, "v1.sqlite" });
+    defer allocator.free(v1_path);
+    {
+        const v1 = try createRawSqlite(v1_path);
+        defer v1.close();
+        try v1.exec(
+            \\CREATE TABLE run_meta (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version TEXT NOT NULL);
+            \\INSERT INTO run_meta (id, schema_version) VALUES (1, 'roc-star-db/1');
+        );
+    }
+    {
+        const reader = try Database.openReadOnly(v1_path);
+        defer reader.close();
+        const stmt = try reader.prepare("SELECT schema_version FROM run_meta WHERE id=1");
+        defer stmt.finalize();
+        try std.testing.expectEqual(.row, try stmt.step());
+        try std.testing.expectEqualStrings("roc-star-db/1", stmt.column(0).text);
+    }
+
+    const bad_path = try std.fs.path.joinZ(allocator, &.{ root, "v99.sqlite" });
+    defer allocator.free(bad_path);
+    {
+        const bad = try createRawSqlite(bad_path);
+        defer bad.close();
+        try bad.exec(
+            \\CREATE TABLE run_meta (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version TEXT NOT NULL);
+            \\INSERT INTO run_meta (id, schema_version) VALUES (1, 'roc-star-db/99');
+        );
+    }
+    try std.testing.expectError(error.UnsupportedSchema, Database.openReadOnly(bad_path));
+}
+
+test "v2 schema views query cleanly over mutant, solve, model, fuzz, and bench data" {
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try testPath(dir);
+    defer std.testing.allocator.free(path);
+    const db = try Database.create(path);
+    defer db.close();
+
+    try db.exec(
+        \\INSERT INTO targets(target_id,seq_order,name,kind,status,trust_level,validity_json) VALUES
+        \\  (1,1,'my-solve','solve','finding','caveat',NULL),
+        \\  (2,2,'my-model','model_explore','verified','full',NULL),
+        \\  (3,3,'my-mutants','model_mutants','finding','full',NULL),
+        \\  (4,4,'my-fuzz','fuzz','inconclusive','caveat',NULL),
+        \\  (5,5,'my-bench','bench_workload','verified','caveat','{"machine_busy":false,"sentinel_drift":0.09}');
+        \\INSERT INTO solve_claims(claim_id,target_id,name,query_kind,verdict,clauses,conflicts,conflict_budget,vacuous,expect_mode) VALUES
+        \\  (1,1,'c1','prove_when','Vacuous',50,10,1000,1,'Satisfiable');
+        \\INSERT INTO solve_blast_ops(claim_id,op_name,width_bits,op_count,clauses_added) VALUES
+        \\  (1,'times',64,1,40);
+        \\INSERT INTO solve_eval_nodes(claim_id,solution_index,node_id,parent_node_id,label,op_name,defined,is_fault_origin) VALUES
+        \\  (1,0,1,NULL,'guard','eq',1,1);
+        \\INSERT INTO model_runs(target_id,mode,verdict,extent,total_states,total_steps) VALUES
+        \\  (2,'bfs_search','Holds','Exhausted',4,8);
+        \\INSERT INTO model_events(target_id,event_name,times_enabled,times_taken,times_disabled,self_loops,rules_violated_json,rules_reached_json) VALUES
+        \\  (2,'Unused',0,0,4,0,'[]','[]');
+        \\INSERT INTO mutant_summaries(target_id,mode,baseline_ok,total_mutants,killed_mutants,survived_mutants,mutation_score_pct) VALUES
+        \\  (3,'model_mutants',1,2,1,1,50.0);
+        \\INSERT INTO mutant_results(target_id,slot,name,outcome,kill_kind) VALUES
+        \\  (3,1,'m1','Killed','Violated'),
+        \\  (3,2,'m2','Survived','Survived');
+        \\INSERT INTO worker_notes(target_id,severity,code,trust_level,message) VALUES
+        \\  (4,'caveat','high_rejection_rate','caveat','95% inputs rejected');
+        \\INSERT INTO fuzz_goals(target_id,name,required,reached,hit_inputs) VALUES
+        \\  (4,'rare-corner',1,0,0);
+    );
+
+    const reader = try Database.openReadOnly(path);
+    defer reader.close();
+
+    const score = try reader.prepareUserQuery("SELECT total_mutants,killed_mutants,survived_mutants,mutation_score_pct FROM v_spec_mutation_score");
+    defer score.finalize();
+    try std.testing.expectEqual(.row, try score.step());
+    try std.testing.expectEqual(@as(i64, 2), score.column(0).integer);
+    try std.testing.expectEqual(@as(i64, 1), score.column(1).integer);
+    try std.testing.expectEqual(@as(i64, 1), score.column(2).integer);
+    try std.testing.expectEqual(@as(f64, 50.0), score.column(3).real);
+
+    const mutants_view = try reader.prepareUserQuery("SELECT mutant_name,outcome FROM spec_mutants ORDER BY slot");
+    defer mutants_view.finalize();
+    try std.testing.expectEqual(.row, try mutants_view.step());
+    try std.testing.expectEqualStrings("m1", mutants_view.column(0).text);
+    try std.testing.expectEqualStrings("Killed", mutants_view.column(1).text);
+
+    const bottlenecks = try reader.prepareUserQuery("SELECT top_op_name,clause_share_pct,fault_label FROM v_solve_bottlenecks");
+    defer bottlenecks.finalize();
+    try std.testing.expectEqual(.row, try bottlenecks.step());
+    try std.testing.expectEqualStrings("times", bottlenecks.column(0).text);
+    try std.testing.expectEqual(@as(f64, 80.0), bottlenecks.column(1).real);
+    try std.testing.expectEqualStrings("guard", bottlenecks.column(2).text);
+
+    const model_diag = try reader.prepareUserQuery("SELECT dead_events_json FROM v_model_diagnostics");
+    defer model_diag.finalize();
+    try std.testing.expectEqual(.row, try model_diag.step());
+    try std.testing.expectEqualStrings("[\"Unused\"]", model_diag.column(0).text);
+
+    const fuzz_health = try reader.prepareUserQuery("SELECT unreached_goals,unreached_goal_names_json FROM v_fuzz_health");
+    defer fuzz_health.finalize();
+    try std.testing.expectEqual(.row, try fuzz_health.step());
+    try std.testing.expectEqual(@as(i64, 1), fuzz_health.column(0).integer);
+    try std.testing.expectEqualStrings("[\"rare-corner\"]", fuzz_health.column(1).text);
+
+    const bench_health = try reader.prepareUserQuery("SELECT sentinel_drift FROM v_bench_health");
+    defer bench_health.finalize();
+    try std.testing.expectEqual(.row, try bench_health.step());
+    try std.testing.expectEqual(@as(f64, 0.09), bench_health.column(0).real);
+
+    const queue = try reader.prepareUserQuery("SELECT target_name,repair_class,failure_mode FROM v_repair_queue ORDER BY seq_order");
+    defer queue.finalize();
+    try std.testing.expectEqual(.row, try queue.step());
+    try std.testing.expectEqualStrings("my-solve", queue.column(0).text);
+    try std.testing.expectEqualStrings("spec_or_invariant_defect", queue.column(1).text);
+    try std.testing.expectEqualStrings("Vacuous", queue.column(2).text);
+    try std.testing.expectEqual(.row, try queue.step());
+    try std.testing.expectEqualStrings("my-model", queue.column(0).text);
+    try std.testing.expectEqualStrings("spec_or_invariant_defect", queue.column(1).text);
+    try std.testing.expectEqual(.row, try queue.step());
+    try std.testing.expectEqualStrings("my-mutants", queue.column(0).text);
+    try std.testing.expectEqualStrings("spec_or_invariant_defect", queue.column(1).text);
+    try std.testing.expectEqualStrings("survived_mutants", queue.column(2).text);
+    try std.testing.expectEqual(.row, try queue.step());
+    try std.testing.expectEqualStrings("my-fuzz", queue.column(0).text);
+    try std.testing.expectEqualStrings("search_or_generator_blind_spot", queue.column(1).text);
+    try std.testing.expectEqual(.row, try queue.step());
+    try std.testing.expectEqualStrings("my-bench", queue.column(0).text);
+    try std.testing.expectEqualStrings("artifact_or_environment_drift", queue.column(1).text);
+    try std.testing.expectEqual(.done, try queue.step());
 }

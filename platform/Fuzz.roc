@@ -3,18 +3,19 @@ import Binary
 import Star
 import Target
 
-decode_input : Fuzz.Generator(a), List(U8) -> Try(a, [InvalidInput])
+decode_input : Fuzz.Generator(a), List(U8) -> Try(a, Binary.DecodeError)
 	where [a.Fuzz.Parseable(errs)]
 decode_input = |generator, input|
 	match Binary.form(input) {
 		Ok(Entropy(bytes)) => Ok(generator(Arbitrary.new(bytes)).value)
-		Ok(Encoded) => Binary.decode(input).map_err(|_| InvalidInput)
-		Err(_) => Err(InvalidInput)
+		Ok(Encoded) => Binary.decode(input)
+		Err(UnsupportedVersion(version)) => Err(UnsupportedVersion(version))
+		Err(MalformedInput) => Err(MalformedInput)
 	}
 
 # Sequence decoder ownership cleanup before the first scope effect. A pure
 # decoder's cursor drops may otherwise move past scope_start! into the region.
-prepare_input! : Fuzz.Generator(a), List(U8) => Try(a, [InvalidInput])
+prepare_input! : Fuzz.Generator(a), List(U8) => Try(a, Binary.DecodeError)
 	where [a.Fuzz.Parseable(errs)]
 prepare_input! = |generator, input| decode_input(generator, input)
 
@@ -97,17 +98,21 @@ Fuzz := [].{
 	## A named input that always runs during checking, regardless of coverage.
 	## Makers are called only while preparing corpus bytes; temporary typed
 	## values are released before the property executes in a fresh process.
-	Example(a) := [Typed({ name : Str, revision : Str, make : () -> a }), Saved({ name : Str, revision : Str, bytes : List(U8) })]
+	Example(a) := [Typed({ name : Str, revision : Str, make : () -> a }), Saved({ name : Str, revision : Str, bytes : List(U8), shown_sha256 : Str })]
 
 	## Declare a source-authored typed example. Use a zero-argument maker such
 	## as `make: || Input.{ bytes: [], radix: 10 }` to avoid retaining fixtures.
 	example : { name : Str, revision : Str, make : () -> a } -> Example(a)
 	example = |config| Typed(config)
 
-	## Declare a retained witness using its original bytes and recorded form.
+	## Configuration for [`saved`](#Fuzz.saved).
+	SavedExample := { name : Str, revision : Str, bytes : List(U8), shown_sha256 : Str ?? "" }
+
+	## Declare a retained witness using its original bytes, recorded form, and
+	## optional SHA-256 hex digest of its rendered output for drift checking.
 	## Logical rendering never replaces entropy or storage-sensitive artifacts.
-	saved : { name : Str, revision : Str, bytes : List(U8) } -> Example(a)
-	saved = |config| Saved(config)
+	saved : SavedExample -> Example(a)
+	saved = |config| Saved({ name: config.name, revision: config.revision, bytes: config.bytes, shown_sha256: config.shown_sha256 })
 
 	## Encode a logical value as a mutable corpus seed using platform format v1.
 	## Float encoding preserves signed zero, infinities and NaN equivalence; Roc
@@ -123,12 +128,36 @@ Fuzz := [].{
 	entropy : List(U8) -> List(U8)
 	entropy = |input| Binary.entropy(input)
 
+	## Configuration for [`target`](#Fuzz.target).
+	TargetSpec(a) := { name : Str, examples : List(Example(a)), test : a -> Outcome, show : a -> Str, paired_target_name : Str ?? "" }
+
+	## Configuration for [`target_with`](#Fuzz.target_with).
+	TargetWithSpec(a) := { name : Str, examples : List(Example(a)), generator : Generator(a), test : a -> Outcome, show : a -> Str, paired_target_name : Str ?? "" }
+
+	## Configuration for [`target_with!`](#Fuzz.target_with!).
+	TargetWithEffectSpec(a) := { name : Str, examples : List(Example(a)), generator : Generator(a), test! : a => Outcome, show : a -> Str, paired_target_name : Str ?? "" }
+
+	## Configuration for [`from_bytes!`](#Fuzz.from_bytes!).
+	FromBytesEffectSpec := { name : Str, examples : List(Example(List(U8))), test! : List(U8) => U8, paired_target_name : Str ?? "" }
+
+	## Configuration for [`from_bytes`](#Fuzz.from_bytes).
+	FromBytesSpec := { name : Str, examples : List(Example(List(U8))), test : List(U8) -> U8, paired_target_name : Str ?? "" }
+
+	## Configuration for [`mutants_target`](#Fuzz.mutants_target).
+	MutantsTargetSpec := {
+		name : Str,
+		baseline : Target,
+		mutants : List({ name : Str, target : Target }),
+		seconds_per_mutant : U64 ?? 5,
+		paired_target_name : Str ?? "",
+	}
+
 	## Build a fuzz target using the input type's statically dispatched generator.
 	##
 	## The input type must define `generator_for : FuzzEncoding -> Generator(a)`.
 	## For each fuzzer input, `target` generates one value, calls `test`, and uses
 	## `show` when a person asks the runner to render that saved input.
-	target : { name : Str, examples : List(Example(a)), test : a -> Outcome, show : a -> Str } -> Target
+	target : TargetSpec(a) -> Target
 		where [a.generator_for : FuzzEncoding -> Generator(a), a.Fuzz.Encodable, a.Fuzz.Parseable(errs)]
 	target = |config| {
 		Shape : a
@@ -139,6 +168,7 @@ Fuzz := [].{
 			generator,
 			test: config.test,
 			show: config.show,
+			paired_target_name: config.paired_target_name,
 		})
 	}
 
@@ -147,7 +177,7 @@ Fuzz := [].{
 	## This is useful for a one-off structural input that does not need a nominal
 	## `generator_for` method. Prefer [`target`](#Fuzz.target) when the input type owns
 	## its generation policy.
-	target_with : { name : Str, examples : List(Example(a)), generator : Generator(a), test : a -> Outcome, show : a -> Str } -> Target
+	target_with : TargetWithSpec(a) -> Target
 		where [a.Fuzz.Encodable, a.Fuzz.Parseable(errs)]
 	target_with = |config| {
 		property = config.test
@@ -157,6 +187,7 @@ Fuzz := [].{
 			generator: config.generator,
 			test!: |value| property(value),
 			show: config.show,
+			paired_target_name: config.paired_target_name,
 		})
 	}
 
@@ -165,7 +196,7 @@ Fuzz := [].{
 	## Use this when the property itself needs effects from `Star`, such as the
 	## allocation counters, for example to assert that a builtin mutates a
 	## uniquely owned value in place instead of reallocating.
-	target_with! : { name : Str, examples : List(Example(a)), generator : Generator(a), test! : a => Outcome, show : a -> Str } -> Target
+	target_with! : TargetWithEffectSpec(a) -> Target
 		where [a.Fuzz.Encodable, a.Fuzz.Parseable(errs)]
 	target_with! = |config| {
 		# Capture only the values each callback needs. Capturing config itself
@@ -174,11 +205,11 @@ Fuzz := [].{
 		generator = config.generator
 		property! = config.test!
 		show_value = config.show
-		Target.new({
+		built = Target.new({
 			name: config.name,
 			example_count: || declared_examples.len(),
 			example: |index| match declared_examples.get(index) {
-				Ok(Typed(declared)) => { name: declared.name, revision: declared.revision, bytes: Binary.encode((declared.make)()) }
+				Ok(Typed(declared)) => { name: declared.name, revision: declared.revision, bytes: Binary.encode((declared.make)()), shown_sha256: "" }
 				Ok(Saved(declared)) => declared
 				Err(_) => crash "example index is outside the declared inventory"
 			},
@@ -191,7 +222,9 @@ Fuzz := [].{
 							Reject => 2
 						}
 					}
-					Err(_) => 1
+					Err(MalformedInput) => 1
+					Err(BudgetExceeded) => 3
+					Err(UnsupportedVersion(_)) => 4
 				}
 			},
 			show: |input| {
@@ -201,10 +234,15 @@ Fuzz := [].{
 				}
 			},
 		})
+		if Str.is_empty(config.paired_target_name) {
+			built
+		} else {
+			built.with_paired_target(config.paired_target_name)
+		}
 	}
 
 	## Effectful sibling of [`from_bytes`](#Fuzz.from_bytes).
-	from_bytes! : { name : Str, examples : List(Example(List(U8))), test! : List(U8) => U8 } -> Target
+	from_bytes! : FromBytesEffectSpec -> Target
 	from_bytes! = |config| {
 		property! = config.test!
 		Fuzz.target_with!({
@@ -215,6 +253,7 @@ Fuzz := [].{
 				if (property!(input) == 0) Keep else Reject
 			},
 			show: |input| Str.inspect(input),
+			paired_target_name: config.paired_target_name,
 		})
 	}
 
@@ -222,7 +261,7 @@ Fuzz := [].{
 	##
 	## Zero keeps the input; a nonzero byte rejects it. A crash or failed expect
 	## remains a failure. New targets usually prefer typed inputs and examples.
-	from_bytes : { name : Str, examples : List(Example(List(U8))), test : List(U8) -> U8 } -> Target
+	from_bytes : FromBytesSpec -> Target
 	from_bytes = |config| {
 		property = config.test
 		Fuzz.target_with({
@@ -233,6 +272,43 @@ Fuzz := [].{
 				if (property(input) == 0) Keep else Reject
 			},
 			show: |input| Str.inspect(input),
+			paired_target_name: config.paired_target_name,
+		})
+	}
+
+	## Build a suite mutant oracle check target for fuzz properties.
+	mutants_target : MutantsTargetSpec -> Target
+	mutants_target = |config| {
+		if config.baseline.count() != 1 or config.baseline.kind() != Property {
+			crash "Fuzz.mutants_target baseline must be a single Fuzz property target"
+		}
+		var $seen = Set.empty()
+		for entry in config.mutants {
+			if Str.is_empty(entry.name) {
+				crash "Fuzz.mutants_target mutant names must be non-empty"
+			}
+			if $seen.contains(entry.name) {
+				crash "Fuzz.mutants_target mutant names must be unique"
+			}
+			$seen = $seen.insert(entry.name)
+			if entry.target.count() != 1 or entry.target.kind() != Property {
+				crash "Fuzz.mutants_target mutants must each be a single Fuzz property target"
+			}
+		}
+		base = config.baseline
+		wrapped = config.mutants.map(
+			|entry| {
+				mutant = entry.target
+				{ name: entry.name, target: || mutant }
+			},
+		)
+		Target.new_mutants({
+			name: config.name,
+			kind: FuzzMutants,
+			baseline: || base,
+			mutants: wrapped,
+			seconds_per_mutant: config.seconds_per_mutant,
+			paired_target_name: config.paired_target_name,
 		})
 	}
 
@@ -275,6 +351,38 @@ Fuzz := [].{
 		{ value: U64.to_u8_wrap(generated.value), state: generated.state }
 	}
 
+	## Generate any `U16` value.
+	u16 : Generator(U16)
+	u16 = |state| {
+		generated = state.u64_in_inclusive_range(0, 65535)
+		{ value: U64.to_u16_wrap(generated.value), state: generated.state }
+	}
+
+	## Generate a `U16` in the inclusive range from `low` through `high`.
+	##
+	## The generator crashes if `low` is greater than `high`.
+	u16_in : U16, U16 -> Generator(U16)
+	u16_in = |low, high| |state| {
+		generated = state.u64_in_inclusive_range(U16.to_u64(low), U16.to_u64(high))
+		{ value: U64.to_u16_wrap(generated.value), state: generated.state }
+	}
+
+	## Generate any `U32` value.
+	u32 : Generator(U32)
+	u32 = |state| {
+		generated = state.u64_in_inclusive_range(0, 4294967295)
+		{ value: U64.to_u32_wrap(generated.value), state: generated.state }
+	}
+
+	## Generate a `U32` in the inclusive range from `low` through `high`.
+	##
+	## The generator crashes if `low` is greater than `high`.
+	u32_in : U32, U32 -> Generator(U32)
+	u32_in = |low, high| |state| {
+		generated = state.u64_in_inclusive_range(U32.to_u64(low), U32.to_u64(high))
+		{ value: U64.to_u32_wrap(generated.value), state: generated.state }
+	}
+
 	## Generate any `U64` value.
 	u64 : Generator(U64)
 	u64 = |state| state.u64_in_inclusive_range(0, U64.highest)
@@ -284,6 +392,86 @@ Fuzz := [].{
 	## The generator crashes if `low` is greater than `high`.
 	u64_in : U64, U64 -> Generator(U64)
 	u64_in = |low, high| |state| state.u64_in_inclusive_range(low, high)
+
+	## Generate any `I8` value.
+	i8 : Generator(I8)
+	i8 = i8_in(I8.lowest, I8.highest)
+
+	## Generate an `I8` in the inclusive range from `low` through `high`.
+	##
+	## The generator crashes if `low` is greater than `high`.
+	i8_in : I8, I8 -> Generator(I8)
+	i8_in = |low, high| {
+		if low > high {
+			crash "i8_in requires low to be less than or equal to high"
+		}
+		|state| {
+			u_low = U8.bitwise_xor(I8.to_u8_wrap(low), 0x80).to_u64()
+			u_high = U8.bitwise_xor(I8.to_u8_wrap(high), 0x80).to_u64()
+			generated = state.u64_in_inclusive_range(u_low, u_high)
+			{ value: U8.to_i8_wrap(U8.bitwise_xor(U64.to_u8_wrap(generated.value), 0x80)), state: generated.state }
+		}
+	}
+
+	## Generate any `I16` value.
+	i16 : Generator(I16)
+	i16 = i16_in(I16.lowest, I16.highest)
+
+	## Generate an `I16` in the inclusive range from `low` through `high`.
+	##
+	## The generator crashes if `low` is greater than `high`.
+	i16_in : I16, I16 -> Generator(I16)
+	i16_in = |low, high| {
+		if low > high {
+			crash "i16_in requires low to be less than or equal to high"
+		}
+		|state| {
+			u_low = U16.bitwise_xor(I16.to_u16_wrap(low), 0x8000).to_u64()
+			u_high = U16.bitwise_xor(I16.to_u16_wrap(high), 0x8000).to_u64()
+			generated = state.u64_in_inclusive_range(u_low, u_high)
+			{ value: U16.to_i16_wrap(U16.bitwise_xor(U64.to_u16_wrap(generated.value), 0x8000)), state: generated.state }
+		}
+	}
+
+	## Generate any `I32` value.
+	i32 : Generator(I32)
+	i32 = i32_in(I32.lowest, I32.highest)
+
+	## Generate an `I32` in the inclusive range from `low` through `high`.
+	##
+	## The generator crashes if `low` is greater than `high`.
+	i32_in : I32, I32 -> Generator(I32)
+	i32_in = |low, high| {
+		if low > high {
+			crash "i32_in requires low to be less than or equal to high"
+		}
+		|state| {
+			u_low = U32.bitwise_xor(I32.to_u32_wrap(low), 0x8000_0000).to_u64()
+			u_high = U32.bitwise_xor(I32.to_u32_wrap(high), 0x8000_0000).to_u64()
+			generated = state.u64_in_inclusive_range(u_low, u_high)
+			{ value: U32.to_i32_wrap(U32.bitwise_xor(U64.to_u32_wrap(generated.value), 0x8000_0000)), state: generated.state }
+		}
+	}
+
+	## Generate any `I64` value.
+	i64 : Generator(I64)
+	i64 = i64_in(I64.lowest, I64.highest)
+
+	## Generate an `I64` in the inclusive range from `low` through `high`.
+	##
+	## The generator crashes if `low` is greater than `high`.
+	i64_in : I64, I64 -> Generator(I64)
+	i64_in = |low, high| {
+		if low > high {
+			crash "i64_in requires low to be less than or equal to high"
+		}
+		|state| {
+			u_low = U64.bitwise_xor(I64.to_u64_wrap(low), 0x8000_0000_0000_0000)
+			u_high = U64.bitwise_xor(I64.to_u64_wrap(high), 0x8000_0000_0000_0000)
+			generated = state.u64_in_inclusive_range(u_low, u_high)
+			{ value: U64.to_i64_wrap(U64.bitwise_xor(generated.value, 0x8000_0000_0000_0000)), state: generated.state }
+		}
+	}
 
 	## Generate an `F32`, biased toward the values that break float code.
 	##
@@ -535,3 +723,51 @@ expect F32.is_finite(Fuzz.f32_in(F32.lowest, F32.highest)(Arbitrary.new([255, 25
 # Bounded generation consumes a constant number of bytes.
 expect Fuzz.f64_in(0.0, 1.0)(Arbitrary.new([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).state.len() == 2
 expect Fuzz.f32_in(0.0, 1.0)(Arbitrary.new([1, 2, 3, 4, 5])).state.len() == 2
+
+# Integer generators cover full bit-widths and negative/positive endpoints cleanly.
+expect Fuzz.u16_in(10, 20)(Arbitrary.new([])).value == 10
+expect Fuzz.u16_in(10, 20)(Arbitrary.new([255])).value <= 20
+expect Fuzz.u32_in(100, 200)(Arbitrary.new([0])).value == 100
+expect Fuzz.u32(Arbitrary.new([0xff, 0xff, 0xff, 0xff])).value == U32.highest
+expect Fuzz.i8(Arbitrary.new([0])).value == I8.lowest
+expect Fuzz.i8_in(-5, 5)(Arbitrary.new([0])).value == -5
+expect Fuzz.i8_in(-5, 5)(Arbitrary.new([10])).value == 5
+expect Fuzz.i16_in(-1000, 1000)(Arbitrary.new([0, 0])).value == -1000
+expect Fuzz.i32_in(-100_000, 100_000)(Arbitrary.new([0, 0, 0])).value == -100_000
+expect Fuzz.i64_in(I64.lowest, I64.highest)(Arbitrary.new([])).value == I64.lowest
+expect Fuzz.i64_in(I64.lowest, I64.highest)(Arbitrary.new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])).value == I64.highest
+
+# Versioned decode errors preserve malformed vs budget vs unsupported version.
+expect decode_input(Fuzz.u8, [82, 70, 90, 2, 1]) == Err(UnsupportedVersion(2))
+expect decode_input(Fuzz.u8, [82, 70, 90, 1, 2]) == Err(MalformedInput)
+expect decode_input(Fuzz.bytes, [82, 70, 90, 1, 1, 20, 255, 255, 255, 255, 255, 255, 255, 255]) == Err(BudgetExceeded)
+
+# Fuzz.saved defaults shown_sha256 to empty and preserves explicit digests.
+expect {
+	t = Fuzz.target_with({
+		name: "saved-sha",
+		examples: [
+			Fuzz.saved({ name: "a", revision: "1", bytes: [1, 2] }),
+			Fuzz.saved({ name: "b", revision: "1", bytes: [3, 4], shown_sha256: "abc123" }),
+		],
+		generator: Fuzz.u8,
+		test: |_| Fuzz.keep,
+		show: Str.inspect,
+		paired_target_name: "spec-a",
+	})
+	t.example(0).shown_sha256 == "" and t.example(1).shown_sha256 == "abc123" and t.paired_target() == "spec-a"
+}
+
+# Fuzz.mutants_target exposes baseline slot 0 and indexed mutant slots.
+expect {
+	base = Fuzz.from_bytes({ name: "base", examples: [], test: |_| 0 })
+	m1 = Fuzz.from_bytes({ name: "off-by-one", examples: [], test: |_| 1 })
+	mt = Fuzz.mutants_target({
+		name: "oracle",
+		baseline: base,
+		mutants: [{ name: "m1", target: m1 }],
+		seconds_per_mutant: 3,
+		paired_target_name: "base",
+	})
+	mt.kind() == FuzzMutants and mt.mutant_count() == 1 and mt.mutant_name(0) == "baseline" and mt.mutant_name(1) == "m1" and mt.mutant_seconds() == 3 and mt.paired_target() == "base" and mt.mutant_target(1).name() == "off-by-one"
+}
