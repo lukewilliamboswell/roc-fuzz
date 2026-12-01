@@ -390,9 +390,17 @@ expect {
 		step: |s, _| s,
 		progress_witness: None,
 	}
-	# Post-merge swap onto `Solve.has_bounded_decls` will also reject tight ranges like `Solve.u8_in(0, 15)`.
 	bounded_inc_hi = Model.symbolic_action_with({
 		event: Solve.map(Solve.u8_in(0, 100), |d| Inc(d)),
+		guard: |s, _| s.lt(10),
+		step: |s, ev| match ev {
+			Inc(d) => s.plus_wrap(d)
+			Reset => s
+		},
+		progress_witness: Witness(|_| Inc(Solve.Uint.from_u8(1))),
+	})
+	bounded_inc_tight = Model.symbolic_action_with({
+		event: Solve.map(Solve.u8_in(0, 15), |d| Inc(d)),
 		guard: |s, _| s.lt(10),
 		step: |s, ev| match ev {
 			Inc(d) => s.plus_wrap(d)
@@ -413,6 +421,7 @@ expect {
 	Model.prove_inductive(tiny_machine([no_witness_inc], rest_rule), {}) == Err(ParameterizedAtRest(0))
 		and Model.prove_inductive(tiny_machine([unit_with_free], []), {}) == Err(ParameterizedAtRest(0))
 		and Model.prove_inductive(tiny_machine([bounded_inc_hi], rest_rule), {}) == Err(ParameterizedBoundedEvent(0))
+		and Model.prove_inductive(tiny_machine([bounded_inc_tight], rest_rule), {}) == Err(ParameterizedBoundedEvent(0))
 		and Model.prove_inductive(tiny_machine([bounded_inc_lo], rest_rule), {}) == Err(ParameterizedBoundedEvent(0))
 }
 

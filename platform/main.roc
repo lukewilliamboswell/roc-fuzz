@@ -44,6 +44,7 @@ platform "roc-star"
 		"roc_star_bench_wants_size": Bench.wants_size!,
 		"roc_star_count": Star.count!,
 		"roc_star_dealloc_count": Star.dealloc_count!,
+		"roc_star_diagnostic_mode": Telemetry.diagnostic_mode!,
 		"roc_star_forbidden": Star.forbidden!,
 		"roc_star_live_alloc_count": Star.live_alloc_count!,
 		"roc_star_mark": Star.mark!,

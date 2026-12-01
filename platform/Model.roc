@@ -757,7 +757,7 @@ Model := [].{
 		examples,
 		generator: Fuzz.raw_bytes,
 		test!: |bytes| {
-			run = walk_run_with_diagnostic!(machine, bytes, Bool.False)
+			run = walk_run_with_diagnostic!(machine, bytes, Telemetry.diagnostic_mode!())
 			fuzz_coverage!(Walk, run.trace.len())
 			match run.verdict {
 				Completed => kept!(run.reached)

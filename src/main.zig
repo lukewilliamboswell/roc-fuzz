@@ -475,8 +475,14 @@ fn hostedTelemetry(tag_number: u32, encoded: abi.RocListWith(u8, false)) callcon
     selectionError("invalid Roc suite telemetry tag");
 }
 
+fn hostedDiagnosticMode() callconv(.c) bool {
+    const val = std.c.getenv("ROC_STAR_WALK_DIAGNOSTIC") orelse return false;
+    return std.mem.eql(u8, std.mem.span(val), "1");
+}
+
 comptime {
     @export(&hostedTelemetry, .{ .name = "roc_star_telemetry_emit", .visibility = .hidden });
+    @export(&hostedDiagnosticMode, .{ .name = "roc_star_diagnostic_mode", .visibility = .hidden });
     @export(&hostedBenchInput, .{ .name = "roc_star_bench_input", .visibility = .hidden });
     @export(&hostedBenchStart, .{ .name = "roc_star_bench_start", .visibility = .hidden });
     @export(&hostedBenchStop, .{ .name = "roc_star_bench_stop", .visibility = .hidden });

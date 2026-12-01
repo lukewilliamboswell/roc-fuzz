@@ -599,40 +599,19 @@ SymbolicModel := [].{
 	}
 }
 
-# -- Solve bridge (temporary 0cff801 shims; swap 1-for-1 to Solve.* at Wave 2 merge) --
+# -- Solve bridge ------------------------------------------------------------
 
-## Swap -> `Solve.pure`
 solve_pure : v -> Solve.Vars(v)
-solve_pure = |val| Solve.map(Solve.several(Solve.bool, 0), |_| val)
+solve_pure = |val| Solve.pure(val)
 
-## Swap -> `Solve.has_bounded_decls`
 solve_has_bounded_decls : Solve.Vars(v) -> Bool
-solve_has_bounded_decls = |vars| match Solve.size(vars, |_| Solve.truth(Bool.True)) {
-	Ok(sz) => sz.clauses > 3
-	Err(_) => Bool.False
-}
+solve_has_bounded_decls = |vars| Solve.has_bounded_decls(vars)
 
-## Swap -> `Solve.prove_detailed`
 solve_prove_detailed : Solve.Vars(v), (v -> Solve.Claim), U64 -> Try({ outcome : [Proved, Refuted(v), Crashes(v), GaveUp(Solve.Effort)], effort : Solve.Effort, bits : U64, vars : U64, clauses : U64, definitions : U64 }, Solve.Problem)
-solve_prove_detailed = |vars, claim, budget| {
-	outcome = Solve.prove_within(vars, claim, budget)?
-	effort = match outcome {
-		GaveUp(spent) => spent
-		_ => zero_effort
-	}
-	Ok({ outcome, effort, bits: 0, vars: 0, clauses: 0, definitions: 0 })
-}
+solve_prove_detailed = |vars, claim, budget| Solve.prove_detailed(vars, claim, budget)
 
-## Swap -> `Solve.find_detailed`
 solve_find_detailed : Solve.Vars(v), (v -> Solve.Claim), U64 -> Try({ outcome : [Found(v), None, GaveUp(Solve.Effort)], effort : Solve.Effort, bits : U64, vars : U64, clauses : U64, definitions : U64 }, Solve.Problem)
-solve_find_detailed = |vars, claim, budget| {
-	outcome = Solve.find_within(vars, claim, budget)?
-	effort = match outcome {
-		GaveUp(spent) => spent
-		_ => zero_effort
-	}
-	Ok({ outcome, effort, bits: 0, vars: 0, clauses: 0, definitions: 0 })
-}
+solve_find_detailed = |vars, claim, budget| Solve.find_detailed(vars, claim, budget)
 
 # -- Budget & effort tracking ------------------------------------------------
 

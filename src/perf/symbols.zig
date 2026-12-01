@@ -44,8 +44,9 @@ pub const LineRow = struct { pc: usize, module: []const u8, line: u32 };
 
 /// Modules that belong to the roc-star platform rather than the user's app.
 pub const platform_modules = [_][]const u8{
-    "Fuzz",   "Star",  "Target", "Arbitrary", "Binary", "Blast",  "Circuit",
-    "Engine", "Bench", "Model",  "Solve",     "Term",   "solver", "main",
+    "Fuzz",     "Star",     "Target",        "Arbitrary", "Binary", "Blast",  "Circuit",
+    "Engine",   "Bench",    "Model",         "Solve",     "Term",   "solver", "main",
+    "RupCheck", "SolveDsl", "SymbolicModel", "Telemetry", "Health",
 };
 
 const none: u32 = std.math.maxInt(u32);
@@ -941,7 +942,7 @@ pub const platform_main_functions = [_][]const u8{
     "mutant_target_for_host", "mutant_seconds_for_host", "paired_target_for_host", "budgets_for_host",
     "plan_for_host",          "bench_floor_for_host!",
 };
-pub const platform_main_lines = [_]u32{ 78, 81, 84, 87, 90, 93, 96, 99, 102, 105, 108, 111, 114, 117, 120, 123, 126, 129 };
+pub const platform_main_lines = [_]u32{ 79, 82, 85, 88, 91, 94, 97, 100, 103, 106, 109, 112, 115, 118, 121, 124, 127, 130 };
 
 /// The kind of a frame of `module` named `name`; see `platform_main_functions`.
 pub fn kindForFrame(module: []const u8, name: []const u8) Kind {
@@ -983,7 +984,7 @@ test "platform main functions match platform/main.roc" {
     }
     try std.testing.expectEqual(platform_main_functions.len, found);
     try std.testing.expectEqual(platform_main_lines.len, found);
-    try std.testing.expect(isPlatformMain("main:99#2"));
+    try std.testing.expect(isPlatformMain("main:100#2"));
     try std.testing.expect(!isPlatformMain("main:18#1"));
     try std.testing.expect(!isPlatformMain("push"));
     try std.testing.expectEqual(Kind.roc, kindForFrame("main", "push"));

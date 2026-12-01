@@ -1070,7 +1070,7 @@ pub const __AnonStruct_d3b6baa918f4ba4e = if (@sizeOf(usize) == 4) extern struct
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
         value.max_growth.decref(roc_host);
-        decrefListOfListOfType35(value.cases, roc_host);
+        decrefListOfListOfType36(value.cases, roc_host);
         value.measure.decref(roc_host);
     }
 
@@ -1089,7 +1089,7 @@ pub const __AnonStruct_d3b6baa918f4ba4e = if (@sizeOf(usize) == 4) extern struct
     pub fn decref(self: @This(), roc_host: *RocHost) void {
         const value = self;
         value.max_growth.decref(roc_host);
-        decrefListOfListOfType35(value.cases, roc_host);
+        decrefListOfListOfType36(value.cases, roc_host);
         value.measure.decref(roc_host);
     }
 
@@ -1805,7 +1805,7 @@ pub fn decrefListOfStr(value: RocList(RocStr), roc_host: *RocHost) void {
 ///
 /// The allocation's final reference is claimed atomically before any element
 /// is read, so concurrent owners cannot skip or duplicate element teardown.
-pub fn decrefListOfListOfType35(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
+pub fn decrefListOfListOfType36(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
     value.deinitWith(RocListSpineRelease(RocListWith(u8, false)), roc_host);
 }
 
@@ -1821,11 +1821,11 @@ pub fn decrefListOfTarget(value: RocList(Target), roc_host: *RocHost) void {
 ///
 /// The allocation's final reference is claimed atomically before any element
 /// is read, so concurrent owners cannot skip or duplicate element teardown.
-pub fn decrefListOfListOfType22(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
+pub fn decrefListOfListOfType23(value: RocList(RocListWith(u8, false)), roc_host: *RocHost) void {
     value.deinitWith(RocListSpineRelease(RocListWith(u8, false)), roc_host);
 }
 
-fn decrefBoxPayloadType27(data_ptr: ?*anyopaque, roc_host: *RocHost) callconv(.c) void {
+fn decrefBoxPayloadType28(data_ptr: ?*anyopaque, roc_host: *RocHost) callconv(.c) void {
     const payload: *Target = @ptrCast(@alignCast(data_ptr orelse return));
     payload.*.decref(roc_host);
 }
@@ -1925,6 +1925,10 @@ pub extern fn roc_star_count(arg0: RocStr, arg1: u64) callconv(.c) void;
 /// Hosted symbol for Star.dealloc_count!
 /// Roc signature: {} => U64
 pub extern fn roc_star_dealloc_count() callconv(.c) u64;
+
+/// Hosted symbol for Telemetry.diagnostic_mode!
+/// Roc signature: {} => Bool
+pub extern fn roc_star_diagnostic_mode() callconv(.c) bool;
 
 /// Hosted symbol for Star.forbidden!
 /// Roc signature: Str => {}
