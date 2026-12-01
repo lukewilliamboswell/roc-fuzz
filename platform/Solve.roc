@@ -507,6 +507,7 @@ Solve := [].{
 	Problem : [
 		Overflow,
 		DivByZero,
+		OutOfBounds,
 		WidthMismatch({ left : U8, right : U8 }),
 		LiteralTooLarge({ literal : U64, width : U8 }),
 		BadWidth(U8),
@@ -516,6 +517,7 @@ Solve := [].{
 		Malformed,
 		GaveUp(Effort),
 		Solver([ZeroLiteral, LiteralOutOfRange(I32), UnknownVariable(I32), VariableLimit]),
+		InvalidProof(U64),
 		Disagreement,
 	]
 
