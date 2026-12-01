@@ -74,23 +74,15 @@ Circuit := [].{
 			(net, b)
 		} else if b == yes {
 			(net, a)
+		} else if a > b {
+			and_gate(net, b, a)
 		} else {
-			lo = if a < b {
-				a
-			} else {
-				b
-			}
-			hi = if a < b {
-				b
-			} else {
-				a
-			}
-			k = key(lo, hi)
+			k = key(a, b)
 			match net.ands.get(k) {
 				Ok(out) => (net, out)
 				Err(_) => {
 					{ clauses, count, next, ands, xors, profile } = net
-					added = clauses.append(-lo).append(-hi).append(next).append(0).append(lo).append(-next).append(0).append(hi).append(-next).append(0)
+					added = clauses.append(-a).append(-b).append(next).append(0).append(a).append(-next).append(0).append(b).append(-next).append(0)
 					({ clauses: added, count: count + 3, next: next + 1, ands: ands.insert(k, next), xors, profile }, next)
 				}
 			}
@@ -117,20 +109,12 @@ Circuit := [].{
 			(net, no)
 		} else if a == -b {
 			(net, yes)
+		} else if a.abs() > b.abs() {
+			xor_gate(net, b, a)
 		} else {
-			pa = a.abs()
-			pb = b.abs()
+			lo = a.abs()
+			hi = b.abs()
 			flipped = (a < 0) != (b < 0)
-			lo = if pa < pb {
-				pa
-			} else {
-				pb
-			}
-			hi = if pa < pb {
-				pb
-			} else {
-				pa
-			}
 			k = key(lo, hi)
 			match net.xors.get(k) {
 				Ok(out) => (
