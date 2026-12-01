@@ -120,6 +120,7 @@ import Term
 import Engine
 import Target
 import Telemetry
+import SolveDsl
 
 Solve := [].{
 
@@ -132,6 +133,20 @@ Solve := [].{
 	## Solve.find(Solve.map(Solve.u8, |x| { x: x }), |v| (v.x * 3).eq(51)) == Ok(Found({ x: 17 }))
 	## ```
 	Uint :: Term.{
+
+		## Compile-time checked DSL literal for a `Uint`.
+		from_quote : Str -> Try(Uint, [BadQuotedBytes(Str)])
+		from_quote = |src| match SolveDsl.compile_uint([src]) {
+			Ok(ast) => Ok(Uint.(SolveDsl.eval_uint(ast, [])))
+			Err(msg) => Err(BadQuotedBytes(msg))
+		}
+
+		## Compile-time checked interpolated DSL literal for a `Uint`.
+		from_interpolation : List(Str) -> Try((Iter(Uint) -> Uint), [InvalidInterpolation(Str)])
+		from_interpolation = |parts| match SolveDsl.compile_uint(parts) {
+			Ok(ast) => Ok(|iter| Uint.(SolveDsl.eval_uint(ast, List.from_iter(iter).map(|Uint.(t)| t))))
+			Err(msg) => Err(InvalidInterpolation(msg))
+		}
 
 		## Lets a number literal stand for a `Uint`, as in `v.x + 1`. The
 		## literal takes the width of the term it meets.
@@ -422,6 +437,20 @@ Solve := [].{
 	## the rest. A claim is what `find` and `prove` take, and a free variable
 	## declared with `Solve.bool` is one too.
 	Claim :: Term.{
+
+		## Compile-time checked DSL literal for a `Claim`.
+		from_quote : Str -> Try(Claim, [BadQuotedBytes(Str)])
+		from_quote = |src| match SolveDsl.compile_claim([src]) {
+			Ok(ast) => Ok(Claim.(SolveDsl.eval_claim(ast, [])))
+			Err(msg) => Err(BadQuotedBytes(msg))
+		}
+
+		## Compile-time checked interpolated DSL literal for a `Claim`.
+		from_interpolation : List(Str) -> Try((Iter(Uint) -> Claim), [InvalidInterpolation(Str)])
+		from_interpolation = |parts| match SolveDsl.compile_claim(parts) {
+			Ok(ast) => Ok(|iter| Claim.(SolveDsl.eval_claim(ast, List.from_iter(iter).map(|Uint.(t)| t))))
+			Err(msg) => Err(InvalidInterpolation(msg))
+		}
 
 		## Two claims are equal when they are the same term. A solved truth
 		## value equals `Solve.truth` of the same `Bool`.
