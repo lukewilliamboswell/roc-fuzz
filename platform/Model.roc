@@ -4389,7 +4389,7 @@ report_symbolic_run! : {
 	state_fields : state -> List(Field),
 } => U8
 report_symbolic_run! = |info| {
-	var $claim_idx = 0
+	var $claim_idx = 0.U64
 	for claim in info.claims {
 		Telemetry.row!(11, [("claim_index", $claim_idx.to_str())])
 		Telemetry.row!(
