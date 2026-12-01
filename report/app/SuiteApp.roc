@@ -8,6 +8,7 @@ import SuiteView
 import BenchSuiteView
 import FuzzView
 import ModelView
+import MutantsView
 import SolveView
 import ProfileView
 import SqlView
@@ -73,7 +74,7 @@ SuiteApp := [].{
 			loaded = SuiteApp.lookup(r.cache, r.loc).map_ok(|entry| entry.revision == r.refresh) ?? False
 			{ path: Route.api(r.loc), token: r.loc.token, revision: r.refresh, needed: !loaded and r.loc.page != Sql and r.loc.page != Unknown }
 		})
-		discipline = page.map(|p| match p { Suite => "suite", Sql => "sql", Bench(_) => "bench", Fuzz(_) => "fuzz", Model(_) => "model", Solve(_) => "solve", Profile(_) => "profile", Unknown => "unknown" })
+		discipline = page.map(|p| match p { Suite => "suite", Sql => "sql", Bench(_) => "bench", Fuzz(_) => "fuzz", Model(_) => "model", Solve(_) => "solve", Profile(_) => "profile", Mutants(_) => "mutants", Unknown => "unknown" })
 		Html.div_attrs([Engine.class("suite-report"), Engine.attr_s("data-suite-theme", cells.theme.signal())], [
 			Engine.watch(Engine.const({}), |_| [Engine.popstate({})], Engine.react(|_, response| match response {
 				Ok(url) => SuiteApp.clear(cells, Route.parse(url))
@@ -86,14 +87,26 @@ SuiteApp := [].{
 			})),
 			SuiteApp.navigation(location, answer.map(Api.contents), cells),
 			SuiteApp.welcome(cells.welcome_dismissed),
-			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "unknown"], |kind| {
+			Engine.remount_on(path, || Engine.switch(discipline, ["suite", "sql", "bench", "fuzz", "model", "solve", "profile", "mutants", "unknown"], |kind| {
 				if kind == "sql" {
 					Html.div("suite-document", [SqlView.view(token)])
 				} else if kind == "unknown" {
 					Html.p("This report link does not identify a suite page.", "status error")
 				} else {
 					Api.display(answer, |document| {
-						target_header = document.map(|d| Decode.first(d, "target"))
+						mutants_id = location.map(|loc| match loc.page { Mutants(id) => id, _ => 0 })
+						target_header = document.map2(mutants_id, |d, mid| {
+							row = Decode.first(d, "target")
+							if !row.is_empty() or mid == 0 {
+								row
+							} else {
+								Decode.rows(d, "targets").find_first(|r| Decode.uint(r, "target_id") == mid) ?? []
+							}
+						})
+						target_notes = document.map2(mutants_id, |d, mid| {
+							rows = Decode.rows(d, "notes")
+							if mid == 0 { rows } else { rows.keep_if(|n| Decode.text(n, "target_id") == mid.to_str()) }
+						})
 						detail = match kind {
 							"suite" => SuiteView.view(document, token)
 							"bench" => Html.div("suite-lenses", [
@@ -103,12 +116,13 @@ SuiteApp := [].{
 							"fuzz" => FuzzView.view(document, token, cells.active)
 							"model" => ModelView.view(document, cells.active, cells.secondary)
 							"solve" => SolveView.view(document, cells.active, cells.secondary)
+							"mutants" => MutantsView.view(mutants_id, token)
 							_ => ProfileView.view(document, token, location.map(Route.probe_id), cells.active, cells.secondary, cells.focus)
 						}
 						Html.div("suite-document", [
 							Engine.when(target_header.map(|r| !r.is_empty()), || SuiteApp.header(target_header), || Engine.text("")),
 							detail,
-							SuiteApp.notes(document.map(|d| Decode.rows(d, "notes")), target_header),
+							SuiteApp.notes(target_notes, target_header),
 						])
 					})
 				}
@@ -141,7 +155,10 @@ SuiteApp := [].{
 		page = location.map(|loc| loc.page)
 		token = location.map(|loc| loc.token)
 		meta = data.map(|doc| Decode.first(doc, "run_meta"))
-		entries = data.map(|doc| Decode.rows(doc, "navigation"))
+		entries = data.map(|doc| {
+			nav = Decode.rows(doc, "navigation")
+			if !nav.is_empty() { nav } else { Decode.rows(doc, "targets") }
+		})
 		Engine.element(
 			"nav",
 			[Engine.class("suite-navigation"), Engine.attr("aria-label", "Suite navigation")],
@@ -178,7 +195,17 @@ SuiteApp := [].{
 							|| Engine.remount_on(
 								page.map(Route.path),
 								|| {
-									current = data.map(|doc| Decode.first(doc, "target"))
+									current = data.map2(location, |doc, loc| {
+										first = Decode.first(doc, "target")
+										if !first.is_empty() {
+											first
+										} else {
+											match loc.page {
+												Mutants(mid) => Decode.rows(doc, "targets").find_first(|r| Decode.uint(r, "target_id") == mid) ?? []
+												_ => []
+											}
+										}
+									})
 									label = current.map(SuiteApp.target_label)
 									Html.div(
 										"suite-crumb",

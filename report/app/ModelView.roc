@@ -78,7 +78,7 @@ ModelView := [].{
 											Html.h2_s(trace.map(|rs| "Shortest recorded trace (${(rs.len().max(1) - 1).to_str()} steps)"), []),
 											Html.p_s(run.lift().map(ModelView.horizon), [Engine.class("bench-section-note"), Engine.test_id("model-horizon")]),
 											SliceUi.pick(options, "shortest_trace_id", "name", "Rule witness", active),
-											ModelView.filmstrip(trace, document.map(|d| Decode.text(Decode.first(d, "target"), "status") == "finding")),
+											ModelView.filmstrip(trace, document.map(|d| Decode.text(Decode.first(d, "target"), "status") == "finding"), run.lift()),
 										],
 									),
 									|| Html.p("No witness trace was recorded.", "muted"),
@@ -143,15 +143,26 @@ ModelView := [].{
 											rule_rows.map(|rs| rs.map(|r| {
 												kind_fmt = match Decode.text(r, "rule_kind") {
 													"invariant" | "always" => "Always holds"
+													"step_always" => "Step always holds"
+													"at_rest" => "At rest when halted"
+													"always_reachable" => "Always reachable"
+													"eventually" => "Must eventually hold"
+													"leads_to" => "Response (leads to)"
+													"weakly_fair" => "Weak fairness assumption"
+													"strongly_fair" => "Strong fairness assumption"
 													"never" => "Must never happen"
-													"goal" | "eventually" | "reach" => "Reachable scenario"
+													"goal" | "sometimes" | "step_sometimes" | "reach" => "Reachable scenario"
 													"liveness" => "Must eventually recover"
 													other => other.replace_each("_", " ")
 												}
 												verdict_fmt = match Decode.text(r, "verdict") {
-													"passed" | "verified" => "✓ Passed"
+													"passed" | "verified" | "held" => "✓ Passed"
+													"reached" => "✓ Reached"
 													"violated" | "failed" | "finding" => "! Violated"
+													"stranded" => "! Stranded"
+													"unfulfilled" => "! Unfulfilled"
 													"unreached" => "! Never reached"
+													"assumption" => "Assumed fair"
 													"bounded" | "passed_bounded" => "◐ Passed within depth limit"
 													other => other.replace_each("_", " ")
 												}
@@ -171,22 +182,90 @@ ModelView := [].{
 	horizon : Decode.Row -> Str
 	horizon = |run| {
 		states = Decode.text(run, "total_states")
-		match Decode.text(run, "extent") {
-			"Exhausted" => "Exhausted · no open states · ${states} unique states"
-			"Bounded" => "Bounded at depth ${Decode.text(run, "depth_limit")} · ${states} unique states · the search made no claim beyond this depth"
-			_ => Decode.text(run, "verdict")
+		mode = Decode.text(run, "mode")
+		verdict_ = Decode.text(run, "verdict")
+		extent = Decode.text(run, "extent")
+		depth_lim = Decode.text(run, "depth_limit")
+		k_bound = Decode.text(run, "k_bound")
+		actions = Decode.text(run, "actions_checked")
+		cycle_start = Decode.text(run, "cycle_start_step")
+		bounded_why = Decode.text(run, "bounded_reason")
+		por_off = Decode.text(run, "por_disabled_reason")
+		dedup = Decode.text(run, "dedup_mode")
+		extras = Str.join_with(
+			[
+				if k_bound.is_empty() { "" } else { "k = ${k_bound}" },
+				if actions.is_empty() { "" } else { "${actions} actions checked" },
+				if bounded_why.is_empty() or bounded_why == "None" { "" } else { "stopped by ${bounded_why}" },
+				if por_off.is_empty() { "" } else { "POR off (${por_off})" },
+				if dedup.is_empty() or dedup == "Exact" { "" } else { "dedup: ${dedup}" },
+			].drop_if(Str.is_empty),
+			" · ",
+		)
+		base = if verdict_ == "Crashed" {
+			"Crashed during verification · pre-crash snapshot recovered"
+		} else if mode.starts_with("symbolic_") {
+			match verdict_ {
+				"Proved" => "Symbolically proved across all reachable states"
+				"Holds" => "Bounded symbolic check held up to k = ${if k_bound.is_empty() { depth_lim } else { k_bound }} · no unbounded proof"
+				"NotInductive" => "Invariant is not inductive · reachable or unreachable spurious predecessor"
+				"Stuck" => "Deadlock candidate in inductive step · verify reachability from init"
+				"StepCrashes" | "InductiveCrashes" | "BaseCrashes" => "Transition crashes under symbolic assignment"
+				"WeakProgressWitness" => "Parameterized progress witness missed a valid step"
+				"GaveUp" => "Symbolic solver reached its conflict budget"
+				_ => "${mode.replace_each("_", " ")} · ${verdict_}"
+			}
+		} else if verdict_ == "Unfulfilled" {
+			if cycle_start.is_empty() {
+				"Unfulfilled liveness · ${states} unique states · finite halting trace"
+			} else {
+				"Unfulfilled liveness · ${states} unique states · repeating lasso cycle starts at step ${cycle_start}"
+			}
+		} else {
+			match extent {
+				"Exhausted" => "Exhausted · no open states · ${states} unique states"
+				"Bounded" => "Bounded at depth ${depth_lim} · ${states} unique states · the search made no claim beyond this depth"
+				_ => verdict_
+			}
 		}
+		if extras.is_empty() { base } else { "${base} · ${extras}" }
 	}
 
-	filmstrip : Signal(ctx, List(Decode.Row)), Signal(ctx, Bool) -> Elem(ctx)
-	filmstrip = |steps, finding| Engine.remount_on(steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state(U64.highest, |cursor| {
+	filmstrip : Signal(ctx, List(Decode.Row)), Signal(ctx, Bool), Signal(ctx, Decode.Row) -> Elem(ctx)
+	filmstrip = |steps, finding, run_row| Engine.remount_on(steps.map(|rs| Decode.text(rs.first() ?? [], "trace_id")), || Engine.state(U64.highest, |cursor| {
 		rows = steps.lift()
+		cycle_start_sig = run_row.lift().map(|r| Decode.uint(r, "cycle_start_step"))
 		position = { rows, finding: finding.lift(), picked: cursor.signal() }.Engine.Signal.map(|r| {
 			last = r.rows.len().max(1) - 1
 			index = if r.picked == U64.highest { if r.finding { last } else { 0 } } else { r.picked.min(last) }
 			{ index, last }
 		})
 		chosen = rows.map2(position, |rs, pos| rs.get(pos.index) ?? [])
+		lasso_info = rows.map2(cycle_start_sig, |rs, cs| {
+			has_cycle = cs > 0 or rs.any(|r| Decode.text(r, "trace_purpose") == "lasso_cycle")
+			has_crash = rs.any(|r| Decode.text(r, "trace_purpose") == "crash_trace")
+			if has_crash {
+				"Recovered pre-crash trace snapshot"
+			} else if has_cycle {
+				effective = if cs > 0 {
+					cs
+				} else {
+					rs.fold({ found: 0.U64, idx: 0.U64 }, |acc, r| if acc.found > 0 { acc } else if acc.idx > 0 and Decode.text(r, "trace_purpose") == "lasso_cycle" { { found: acc.idx, idx: acc.idx + 1 } } else { { ..acc, idx: acc.idx + 1 } }).found
+				}
+				if effective > 0 { "Lasso cycle repeats from Step ${effective.to_str()}" } else { "Fairness lasso counterexample" }
+			} else {
+				""
+			}
+		})
+		loop_target = rows.map2(cycle_start_sig, |rs, cs| {
+			last = rs.len().max(1) - 1
+			effective = if cs > 0 {
+				cs
+			} else {
+				rs.fold({ found: 0.U64, idx: 0.U64 }, |acc, r| if acc.found > 0 { acc } else if acc.idx > 0 and Decode.text(r, "trace_purpose") == "lasso_cycle" { { found: acc.idx, idx: acc.idx + 1 } } else { { ..acc, idx: acc.idx + 1 } }).found
+			}
+			if effective > 0 and effective <= last { Ok(effective) } else { Err(NoLasso) }
+		})
 		left = Engine.Chord.plain("ArrowLeft")
 		right = Engine.Chord.plain("ArrowRight")
 		Html.div_attrs([
@@ -198,7 +277,10 @@ ModelView := [].{
 			)),
 		], [
 			Html.div("suite-trace-toolbar", [
-				Html.p_s(position.map(|pos| "Step ${pos.index.to_str()} of ${pos.last.to_str()}"), [Engine.class("muted")]),
+				Html.div("suite-crumb", [
+					Html.p_s(position.map(|pos| "Step ${pos.index.to_str()} of ${pos.last.to_str()}"), [Engine.class("muted")]),
+					Engine.when(lasso_info.map(|s| !s.is_empty()), || Html.span_s(lasso_info, [Engine.class("suite-event-chip warn"), Engine.test_id("model-lasso-summary")]), || Engine.text("")),
+				]),
 				Html.div("bench-segment", [
 					Html.action_button(Engine.const("← Previous"), position.map(|pos| pos.index == 0), [Engine.attr("aria-label", "Previous step")], cursor.update_by(position, |_, pos| pos.index.max(1) - 1)),
 					Html.action_button(Engine.const("Next →"), position.map(|pos| pos.index == pos.last), [Engine.attr("aria-label", "Next step"), Engine.test_id("model-next-step")], cursor.update_by(position, |_, pos| (pos.index + 1).min(pos.last))),
@@ -209,16 +291,34 @@ ModelView := [].{
 					index = entry.field(|(i, _)| i)
 					current = position.lift_row().map2(index, |pos, i| pos.index == i)
 					transition = entry.field(|(_, r)| Decode.text(r, "event_name"))
+					is_cycle = { cs: cycle_start_sig.lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
+						(i, r) = x.item
+						i > 0 and (Decode.text(r, "trace_purpose") == "lasso_cycle" or (x.cs > 0 and i >= x.cs))
+					})
 					is_fault = { pos: position.lift_row(), fin: finding.lift().lift_row(), item: entry.field(|x| x) }.Engine.Signal.map(|x| {
 						(i, r) = x.item
 						deadlock = i > 0 and Decode.list_text(Decode.text(r, "enabled_events_json")).is_empty() and !Decode.text(r, "enabled_events_json").is_empty()
-						(x.fin and i == x.pos.last) or deadlock
+						crashed = Decode.text(r, "trace_purpose") == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\""
+						(x.fin and i == x.pos.last) or deadlock or crashed
 					})
-					card_cls = current.map2(is_fault, |selected, fault| {
-						if selected and fault { "suite-trace-card active fault" }
-						else if selected { "suite-trace-card active" }
-						else if fault { "suite-trace-card fault" }
+					card_cls = { selected: current, fault: is_fault, cycle: is_cycle }.Engine.Signal.map(|c| {
+						base_ = if c.selected and c.fault { "suite-trace-card active fault" }
+						else if c.selected { "suite-trace-card active" }
+						else if c.fault { "suite-trace-card fault" }
 						else { "suite-trace-card" }
+						if c.cycle { "${base_} lasso-cycle" } else { base_ }
+					})
+					phase_label = entry.field(|(i, r)| {
+						purpose = Decode.text(r, "trace_purpose")
+						if purpose == "crash_trace" and Decode.text(r, "state_after_json") == "\"<crashed>\"" {
+							"Crash"
+						} else if i > 0 and purpose == "lasso_cycle" {
+							"Cycle"
+						} else if i > 0 and purpose == "lasso_stem" {
+							"Stem"
+						} else {
+							""
+						}
 					})
 					Html.div("suite-trace-step", [
 						Engine.when(index.map(|i| i > 0), || Html.span_s(transition.map(|event| "→ ${event} →"), [Engine.class("suite-trace-arrow")]), || Engine.text("")),
@@ -237,9 +337,22 @@ ModelView := [].{
 									if n_ch == 0 { "state unchanged" } else { "${n_ch.to_str()} ${if n_ch == 1 { "field changed" } else { "fields changed" }}" }
 								}
 							}), [Engine.class("suite-trace-step-meta")]),
+							Engine.when(phase_label.map(|lbl| !lbl.is_empty()), || Html.span_s(phase_label, [Engine.class("suite-event-chip warn")]), || Engine.text("")),
 						]),
 					])
 				}),
+				Engine.when(
+					loop_target.map(|res| match res { Ok(_) => True, Err(_) => False }),
+					|| Engine.element("button", [
+						Engine.attr("type", "button"),
+						Engine.class("suite-lasso-loop"),
+						Engine.test_id("model-lasso-loop"),
+						Engine.on_click(cursor.set_value_by(loop_target, |_, res, _| match res { Ok(step) => step, Err(_) => 0 })),
+					], [
+						Engine.text_s(loop_target.map(|res| match res { Ok(step) => "↻ Loops back to Step ${step.to_str()}", Err(_) => "" })),
+					]),
+					|| Engine.text(""),
+				),
 			]),
 			Html.div("suite-split-equal suite-trace-evidence", [
 				ModelView.state_change(chosen),

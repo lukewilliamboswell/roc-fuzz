@@ -11,7 +11,9 @@ SuiteView := [].{
 	kind_name = |kind| match kind {
 		"solve" => "Proof"
 		"model_explore" => "State machine"
+		"model_mutants" => "Model mutants"
 		"fuzz" => "Fuzz"
+		"fuzz_mutants" => "Fuzz mutants"
 		"bench_workload" => "Benchmark"
 		"bench_scenario" => "Benchmark scenario"
 		"profile" => "Profile"
@@ -372,6 +374,8 @@ SuiteView := [].{
 		"fuzz_to_bench" => "Fuzz input benchmarked"
 		"solve_to_fuzz" => "Proof example fuzzed"
 		"model_to_fuzz" => "Model witness fuzzed"
+		"mutants_to_spec" => "Mutants audit spec"
+		"symbolic_to_model" => "Symbolic proof checks model"
 		_ => kind.replace_each("_", " ")
 	}
 

@@ -364,7 +364,11 @@ fn hostedScopeFinish(id: u64) callconv(.c) abi.StarScope_finish {
     if (return_box.scope != null) invalidMetric(error.UnfinishedReturnBox);
     const stats = engine.finish(id) catch |err| observationFailure(err);
     // A completed child region is an event in its parent, as a mark is.
-    if (goal_tracker.count != 0 and engine.depth != 0) goal_tracker.event(engine.regionName(id));
+    if (goal_tracker.count != 0 and engine.depth != 0) {
+        const region_name = engine.regionName(id);
+        if (goal_tracker.find(region_name) == null) quality.healthUnmatchedMark(region_name);
+        goal_tracker.event(region_name);
+    }
     var result: abi.StarScope_finish = undefined;
     inline for (@typeInfo(observation.Stats).@"struct".field_names) |name| {
         @field(result, name) = @field(stats, name);
@@ -387,8 +391,10 @@ fn hostedScopeFinishReturn(id: u64, value: abi.RocBox) callconv(.c) abi.StarScop
 
 fn hostedMark(label: abi.RocStr) callconv(.c) void {
     defer label.decref(&roc_host);
-    engine.mark(label.asSlice()) catch |err| observationFailure(err);
-    goal_tracker.event(label.asSlice());
+    const slice = label.asSlice();
+    engine.mark(slice) catch |err| observationFailure(err);
+    if (goal_tracker.count != 0 and goal_tracker.find(slice) == null) quality.healthUnmatchedMark(slice);
+    goal_tracker.event(slice);
 }
 
 fn hostedBefore(first: abi.RocStr, second: abi.RocStr) callconv(.c) void {
@@ -846,7 +852,18 @@ fn dispatchSuite(argc: *c_int, argv: *[*][*:0]u8) void {
         argc.* -= 1;
     } else if (std.mem.eql(u8, command, "suite")) {
         initHost();
-        suite.run(@intCast(argc.*), argv.*, .{ .count = &benchTargetCount, .name = &benchName, .kind = &suiteKind, .instrumented = perf_capture.sancov().counters.len > 0 });
+        suite.run(@intCast(argc.*), argv.*, .{
+            .count = &benchTargetCount,
+            .name = &benchName,
+            .kind = &suiteKind,
+            .instrumented = perf_capture.sancov().counters.len > 0,
+            .mutant_count = &suiteMutantCount,
+            .mutant_name = &suiteMutantName,
+            .mutant_seconds = &suiteMutantSeconds,
+            .paired_target = &suitePairedTarget,
+        });
+    } else if (std.mem.eql(u8, command, "report")) {
+        suite.reportSaved(@intCast(argc.*), argv.*);
     } else if (std.mem.eql(u8, command, "serve")) {
         suite.serveSaved(@intCast(argc.*), argv.*, false);
     } else if (std.mem.eql(u8, command, "__suite_live")) {
@@ -894,6 +911,26 @@ fn benchTargetCount() u64 {
 
 fn benchName(allocator: std.mem.Allocator, index: u64) []const u8 {
     const name = abi.roc_star_name(heldTarget(), index);
+    defer name.decref(&roc_host);
+    return allocator.dupe(u8, name.asSlice()) catch outOfMemory();
+}
+
+fn suiteMutantCount(index: u64) u64 {
+    return abi.roc_star_mutant_count(heldTarget(), index);
+}
+
+fn suiteMutantName(allocator: std.mem.Allocator, index: u64, slot: u64) []const u8 {
+    const name = abi.roc_star_mutant_name(heldTarget(), index, slot);
+    defer name.decref(&roc_host);
+    return allocator.dupe(u8, name.asSlice()) catch outOfMemory();
+}
+
+fn suiteMutantSeconds(index: u64) u64 {
+    return abi.roc_star_mutant_seconds(heldTarget(), index);
+}
+
+fn suitePairedTarget(allocator: std.mem.Allocator, index: u64) []const u8 {
+    const name = abi.roc_star_paired_target(heldTarget(), index);
     defer name.decref(&roc_host);
     return allocator.dupe(u8, name.asSlice()) catch outOfMemory();
 }
@@ -1063,8 +1100,10 @@ fn printHelp() void {
         \\                                     exit 1 when a cost grows faster than its declared max_growth
         \\                                     (profile, bench --serve [--port=N] [--no-open]: then serve the
         \\                                     interactive report on 127.0.0.1; bench re-runs workloads from it)
-        \\  TARGET suite [--db=PATH] [--only=DISCIPLINES] [--target=NAME] [--serve]
+        \\  TARGET suite [--db=PATH] [--only=DISCIPLINES] [--target=NAME] [--serve] [--agent]
         \\                                     run the suite in series and record evidence in SQLite
+        \\  TARGET report RESULTS.sqlite [--agent] [--format=json|md] [--target=NAME]
+        \\                                     render a saved suite database for an agent or script
         \\  TARGET serve RESULTS.sqlite [--port=N] [--no-open]
         \\                                     open a saved suite report
         \\  TARGET raw [LIBFUZZER_ARG...]       advanced native controls

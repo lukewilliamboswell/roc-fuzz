@@ -88,8 +88,8 @@ SolveView := [].{
 														Chart.view("solve-portfolio", "All properties by formula size and solver effort", properties.map2(property, |cs, sel| SolveView.portfolio(cs, Decode.text(sel, "claim_id"))), |id| [active.set(id)]),
 														Html.div("suite-plot-legend", [
 															Html.p("Proved", "plot-key shape-square accepted"),
-															Html.p("Found / listed", "plot-key shape-circle typical"),
-															Html.p("Refuted or crashes", "plot-key shape-cross worst"),
+															Html.p("Found / listed / UNSAT", "plot-key shape-circle typical"),
+															Html.p("Refuted, vacuous, crashes, or invalid", "plot-key shape-cross worst"),
 															Html.p("Budget exhausted", "plot-key shape-triangle budget"),
 														]),
 													],
@@ -106,6 +106,14 @@ SolveView := [].{
 																wall = match Decode.number(r, "wall_ns") { Ok(ns) => Fmt.unit(ns, "ns"), Err(_) => "—" }
 																assump = Decode.list_text(Decode.text(r, "assumptions_json"))
 																assump_txt = if assump.is_empty() { "None" } else { Str.join_with(assump, ", ") }
+																proof_steps_raw = Decode.text(r, "proof_steps")
+																proof_fmt = if Decode.text(r, "certified") == "1" {
+																	if proof_steps_raw.is_empty() { "Certified (0 steps)" } else { "Certified (${Fmt.grouped(Decode.uint(r, "proof_steps"))} steps)" }
+																} else {
+																	"Not requested"
+																}
+																expect_raw = Decode.text(r, "expect_mode")
+																expect_fmt = if expect_raw.is_empty() { "Either" } else { expect_raw }
 																r.concat([
 																	("clauses_fmt", grp("clauses")),
 																	("bits_fmt", grp("input_bits")),
@@ -115,6 +123,8 @@ SolveView := [].{
 																	("rest_fmt", grp("restarts")),
 																	("wall_fmt", wall),
 																	("assump_fmt", assump_txt),
+																	("proof_fmt", proof_fmt),
+																	("expect_fmt", expect_fmt),
 																])
 															}),
 															[
@@ -126,6 +136,8 @@ SolveView := [].{
 																SolveView.col("rest_fmt", "Restarts"),
 																SolveView.col("wall_fmt", "Wall time"),
 																SolveView.col("assump_fmt", "Assumptions"),
+																SolveView.col("proof_fmt", "DRUP certificate"),
+																SolveView.col("expect_fmt", "Expectation"),
 															],
 														),
 													],
@@ -158,13 +170,44 @@ SolveView := [].{
 									|| Html.div(
 										"suite-panel suite-proof-result",
 										[
-											Html.h2_s(property.map(|c| {
-															name = Decode.text(c, "name")
-															result = Decode.text(c, "verdict")
-															if ["Refuted", "Crashes"].contains(result) { "Counterexample for ${name}" } else { "${name} · ${result}" }
-														}), [Engine.test_id("solve-verdict")]),
+											Html.div("suite-title-row", [
+												Html.h2_s(property.map(|c| {
+																name = Decode.text(c, "name")
+																result = Decode.text(c, "verdict")
+																if ["Refuted", "Crashes"].contains(result) { "Counterexample for ${name}" } else { "${name} · ${result}" }
+															}), [Engine.test_id("solve-verdict")]),
+												Engine.when(
+													property.map(|c| Decode.text(c, "certified") == "1"),
+													|| Html.span_s(property.map(|c| {
+														steps = Decode.text(c, "proof_steps")
+														if steps.is_empty() { "✓ DRUP-certified" } else { "✓ DRUP-certified · ${Fmt.grouped(Decode.uint(c, "proof_steps"))} steps" }
+													}), [Engine.class("suite-badge pass"), Engine.test_id("solve-certified-badge")]),
+													|| Engine.text(""),
+												),
+												Engine.when(
+													property.map(|c| Decode.text(c, "vacuous") == "1" or Decode.text(c, "verdict") == "Vacuous"),
+													|| Engine.element("span", [Engine.class("suite-badge problem"), Engine.test_id("solve-vacuous-badge")], [Engine.text("! Vacuous premise")]),
+													|| Engine.text(""),
+												),
+												Engine.when(
+													property.map(|c| ["InvalidProof", "Disagreement"].contains(Decode.text(c, "verdict"))),
+													|| Html.span_s(property.map(|c| "× Solver defect (${Decode.text(c, "verdict")})"), [Engine.class("suite-badge problem"), Engine.test_id("solve-defect-badge")]),
+													|| Engine.text(""),
+												),
+												Engine.when(
+													property.map(|c| {
+														em = Decode.text(c, "expect_mode")
+														!em.is_empty() and em != "Either"
+													}),
+													|| Html.span_s(property.map(|c| "Expect: ${Decode.text(c, "expect_mode")}"), [Engine.class("suite-badge"), Engine.test_id("solve-expect-badge")]),
+													|| Engine.text(""),
+												),
+											]),
 											Html.p_s(property.map(SolveView.verdict), [Engine.class("bench-section-note")]),
 											Html.p_s(property.map(|c| Decode.text(c, "error_message")), [Engine.class("muted")]),
+											SolveView.json_list_panel("Minimal unsatisfiable core (UNSAT core)", "solve-unsat-core", "bad", property, "unsat_core_json"),
+											SolveView.json_list_panel("Unused / dropped hypotheses", "solve-dropped-hypotheses", "warn", property, "dropped_hypotheses_json"),
+											SolveView.diagnostic_panel(property),
 											Engine.when(
 												variables.map(|rs| !rs.is_empty()),
 												|| Html.section(
@@ -226,8 +269,12 @@ SolveView := [].{
 				"Proved" => 1
 				"Found" => 0
 				"Listed" => 0
+				"None" => if Decode.text(r, "expect_mode") == "Satisfiable" { 4 } else { 0 }
 				"Refuted" => 4
 				"Crashes" => 4
+				"Vacuous" => 4
+				"InvalidProof" => 4
+				"Disagreement" => 4
 				"GaveUp" => 3
 				_ => 2
 			}
@@ -293,15 +340,59 @@ SolveView := [].{
 	}
 
 	verdict : Decode.Row -> Str
-	verdict = |r| match Decode.text(r, "verdict") {
-		"Proved" => "The solver found no counterexample in the declared input range."
-		"None" => "No solution exists in the declared range."
-		"Refuted" => "This assignment makes the claim false."
-		"Crashes" => "This assignment makes the claim undefined."
-		"GaveUp" => "The solver stopped at its conflict budget. The claim remains unresolved."
-		"Disagreement" => "The concrete evaluator rejected the solver’s model. Treat this result as a tool defect."
-		"Problem" => "The solver could not construct this query."
-		_ => "The solver found a concrete assignment."
+	verdict = |r| {
+		em = Decode.text(r, "expect_mode")
+		match Decode.text(r, "verdict") {
+			"Proved" => "The solver found no counterexample in the declared input range."
+			"None" => if em == "Satisfiable" {
+				"No solution exists in the declared range (unexpected UNSAT against expect: Satisfiable)."
+			} else {
+				"No solution exists in the declared range."
+			}
+			"Refuted" => "This assignment makes the claim false."
+			"Crashes" => "This assignment makes the claim undefined."
+			"Vacuous" => "The preconditions are mutually unsatisfiable; the claim holds vacuously over zero valid inputs."
+			"GaveUp" => "The solver stopped at its conflict budget. The claim remains unresolved."
+			"InvalidProof" => "The DRUP proof certificate failed independent verification. Treat this result as a solver defect."
+			"Disagreement" => "The concrete evaluator rejected the solver’s model. Treat this result as a tool defect."
+			"Problem" => "The solver could not construct this query."
+			_ => "The solver found a concrete assignment."
+		}
+	}
+
+	json_list_panel : Str, Str, Str, Signal(ctx, Decode.Row), Str -> Elem(ctx)
+	json_list_panel = |heading, tid, tone, claim, field| {
+		raw_sig = claim.map(|c| Decode.text(c, field))
+		items_sig = raw_sig.map(|raw| Decode.list_text(raw))
+		has_content = raw_sig.map(|raw| !raw.is_empty() and !["[]", "null"].contains(raw))
+		Engine.when(
+			has_content,
+			|| Engine.element("section", [Engine.attr("aria-label", heading), Engine.class("suite-panel"), Engine.test_id(tid)], [
+				Html.h3(heading, ""),
+				Engine.when(
+					items_sig.map(|xs| !xs.is_empty()),
+					|| Html.div("suite-chip-row", [
+						Engine.each(items_sig, |item| item, |item| Html.span_s(item.field(|v| v), [Engine.class("suite-event-chip ${tone}")])),
+					]),
+					|| Html.pre_s(raw_sig, [Engine.class("suite-source")]),
+				),
+			]),
+			|| Engine.text(""),
+		)
+	}
+
+	diagnostic_panel : Signal(ctx, Decode.Row) -> Elem(ctx)
+	diagnostic_panel = |claim| {
+		raw_sig = claim.map(|c| Decode.text(c, "diagnostic_json"))
+		has_content = raw_sig.map(|raw| !raw.is_empty() and !["{}", "null"].contains(raw))
+		Engine.when(
+			has_content,
+			|| Engine.element("section", [Engine.attr("aria-label", "Solver diagnostics"), Engine.class("suite-panel"), Engine.test_id("solve-diagnostic")], [
+				Html.h3("Solver diagnostics", ""),
+				Html.pre_s(raw_sig, [Engine.class("suite-source")]),
+			]),
+			|| Engine.text(""),
+		)
 	}
 
 	budget : Decode.Row -> Str
